@@ -122,6 +122,7 @@ export class JsonFileChallengeStore implements ChallengeStore {
 
     const challenge: Challenge = {
       id,
+      ...(input.ownerId ? { ownerId: input.ownerId } : {}),
       title: input.title.trim(),
       category: input.category,
       difficulty: input.difficulty,

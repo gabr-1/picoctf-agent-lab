@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpRight,
   FileText,
-  FolderKanban,
-  Layers,
   Menu,
-  Moon,
   Plus,
   Search,
   ShieldCheck,
-  Sun,
   X,
 } from 'lucide-react';
 import {
@@ -17,23 +14,38 @@ import {
   type Challenge,
   type ChallengeCategory,
   type ChallengeCreateInput,
+  type ChallengeFile,
   type ChallengeStatus,
   type ChallengeUpdateInput,
 } from '@shared/types';
 import {
+  analyzeChallenge,
   createChallenge,
   deleteChallenge,
   deleteChallengeFile,
   fetchArchitectureOverview,
   fetchChallenges,
+  fetchModelsCatalogue,
+  refreshModelsCatalogue,
   updateChallenge,
   uploadChallengeFile,
 } from './api/client';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ChallengeDetailPanel } from './components/ChallengeDetailPanel';
 import { ChallengeFormModal } from './components/ChallengeFormModal';
+import {
+  HeroComposer,
+  type ComposerSubmitPayload,
+  type ExecutionMode,
+} from './components/HeroComposer';
+import type {
+  AgentAnalyzeResponse,
+  ModelCapability,
+  ModelsCatalogueResponse,
+  PublicModelDescriptor,
+} from '@shared/types';
 
-type NavSection = 'challenges' | 'architecture';
+type NavSection = 'composer' | 'workspaces' | 'architecture';
 
 const STATUS_LABEL: Record<ChallengeStatus, string> = {
   unsolved: 'Unsolved',
@@ -42,21 +54,36 @@ const STATUS_LABEL: Record<ChallengeStatus, string> = {
 };
 
 const STATUS_TEXT_CLASS: Record<ChallengeStatus, string> = {
-  unsolved: 'text-slate-600 dark:text-slate-400',
-  in_progress: 'text-amber-700 dark:text-amber-400',
-  solved: 'text-emerald-700 dark:text-emerald-400',
+  unsolved: 'text-slate-400',
+  in_progress: 'text-amber-300',
+  solved: 'text-emerald-400',
 };
 
+function deriveChallengeTitle(description: string, category: ChallengeCategory): string {
+  const firstLine = description.split(/\r?\n/)[0]?.trim() ?? '';
+  if (!firstLine) {
+    return `${category} Investigation`;
+  }
+  return firstLine.length > 54 ? `${firstLine.slice(0, 51)}...` : firstLine;
+}
+
 export function App() {
-  const [darkMode, setDarkMode] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeNav, setActiveNav] = useState<NavSection>('challenges');
+  const [activeNav, setActiveNav] = useState<NavSection>('composer');
 
   const [challenges, setChallenges] = useState<Challenge[]>([]);
   const [loadingChallenges, setLoadingChallenges] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedChallengeId, setSelectedChallengeId] = useState<string | null>(null);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('guided');
+  const [selectedModelId, setSelectedModelId] = useState<string>('auto');
+  const [selectedModelDescriptor, setSelectedModelDescriptor] =
+    useState<PublicModelDescriptor | null>(null);
+
+  const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'All' | ChallengeCategory>('All');
   const [statusFilter, setStatusFilter] = useState<'all' | ChallengeStatus>('all');
@@ -67,12 +94,24 @@ export function App() {
   const [modalError, setModalError] = useState<string | null>(null);
 
   const [architecture, setArchitecture] = useState<ArchitectureOverviewResponse | null>(null);
-  const [loadingArch, setLoadingArch] = useState(false);
+  const [loadingArch, setLoadingArch] = useState(true);
   const [archError, setArchError] = useState<string | null>(null);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
+  const [modelsCatalogue, setModelsCatalogue] = useState<ModelsCatalogueResponse | null>(null);
+  const [loadingModels, setLoadingModels] = useState(true);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [modelSearch, setModelSearch] = useState('');
+  const [freeOnlyModels, setFreeOnlyModels] = useState(true);
+  const [modelCapabilityFilter, setModelCapabilityFilter] = useState<ModelCapability | ''>('');
+
+  const [analysisByChallengeId, setAnalysisByChallengeId] = useState<
+    Record<string, AgentAnalyzeResponse>
+  >({});
+  const [analyzingChallengeId, setAnalyzingChallengeId] = useState<string | null>(null);
+  const [analysisErrorByChallengeId, setAnalysisErrorByChallengeId] = useState<
+    Record<string, string | null>
+  >({});
 
   const loadChallenges = useCallback(async () => {
     setLoadingChallenges(true);
@@ -99,6 +138,31 @@ export function App() {
       setLoadingArch(false);
     }
   }, []);
+
+  const handleRefreshModels = useCallback(async () => {
+    setRefreshingModels(true);
+    setModelsError(null);
+    try {
+      const refreshed = await refreshModelsCatalogue({
+        search: modelSearch,
+        freeOnly: freeOnlyModels,
+        capability: modelCapabilityFilter,
+        limit: 60,
+      });
+      setModelsCatalogue(refreshed);
+      if (refreshed.warnings.length > 0) {
+        setModelsError(refreshed.warnings[0]);
+      }
+      const overview = await fetchArchitectureOverview().catch(() => null);
+      if (overview) {
+        setArchitecture(overview);
+      }
+    } catch (err) {
+      setModelsError(err instanceof Error ? err.message : 'Failed to refresh model catalogue.');
+    } finally {
+      setRefreshingModels(false);
+    }
+  }, [modelSearch, freeOnlyModels, modelCapabilityFilter]);
 
   useEffect(() => {
     let active = true;
@@ -145,6 +209,45 @@ export function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    const timer = setTimeout(() => {
+      if (active) {
+        setLoadingModels(true);
+      }
+      fetchModelsCatalogue({
+        search: modelSearch,
+        freeOnly: freeOnlyModels,
+        capability: modelCapabilityFilter,
+        limit: 60,
+      })
+        .then((catalogue) => {
+          if (!active) return;
+          setModelsCatalogue(catalogue);
+          const providerWarn = catalogue.providers.find((p) => p.lastError)?.lastError ?? null;
+          setModelsError(providerWarn);
+        })
+        .catch((err) => {
+          if (active) {
+            setModelsError(
+              err instanceof Error ? err.message : 'Failed to load model catalogue.'
+            );
+          }
+        })
+        .finally(() => {
+          if (active) {
+            setLoadingModels(false);
+          }
+        });
+    }, 150);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [modelSearch, freeOnlyModels, modelCapabilityFilter]);
 
   const selectedChallenge = useMemo(
     () => challenges.find((c) => c.id === selectedChallengeId) ?? null,
@@ -196,6 +299,118 @@ export function App() {
     setModalOpen(true);
   };
 
+  const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
+    setComposerSubmitting(true);
+    setComposerError(null);
+
+    try {
+      setExecutionMode(payload.executionMode);
+      setSelectedModelId(payload.modelChoice);
+      setSelectedModelDescriptor(payload.selectedModel ?? null);
+
+      let targetId: string;
+      let targetChallenge: Challenge;
+
+      if (payload.targetChallengeId === 'new') {
+        const cleanDesc =
+          payload.description.trim() ||
+          `Workspace created for ${payload.category} file inspection.`;
+        const cleanTitle =
+          payload.title.trim() || deriveChallengeTitle(cleanDesc, payload.category);
+
+        targetChallenge = await createChallenge({
+          title: cleanTitle,
+          category: payload.category,
+          difficulty: 'easy',
+          points: 100,
+          status: 'in_progress',
+          source: 'Authorized Workspace',
+          description: cleanDesc,
+        });
+        targetId = targetChallenge.id;
+        setChallenges((prev) => [targetChallenge, ...prev]);
+      } else {
+        const existing = challenges.find((c) => c.id === payload.targetChallengeId);
+        if (!existing) {
+          throw new Error('Selected challenge workspace was not found.');
+        }
+        targetId = existing.id;
+        targetChallenge = existing;
+
+        if (payload.description.trim()) {
+          const appendedNotes = existing.notes
+            ? `${existing.notes}\n\n${payload.description.trim()}`
+            : payload.description.trim();
+          targetChallenge = await updateChallenge(existing.id, {
+            notes: appendedNotes,
+            status: existing.status === 'unsolved' ? 'in_progress' : existing.status,
+          });
+          setChallenges((prev) =>
+            prev.map((c) => (c.id === targetChallenge.id ? targetChallenge : c))
+          );
+        }
+      }
+
+      if (payload.files.length > 0) {
+        const uploadedFiles: ChallengeFile[] = [];
+        for (const file of payload.files) {
+          const uploaded = await uploadChallengeFile(targetId, file);
+          uploadedFiles.push(uploaded);
+        }
+        setChallenges((prev) =>
+          prev.map((c) =>
+            c.id === targetId
+              ? {
+                  ...c,
+                  files: [...c.files, ...uploadedFiles],
+                  updatedAt: new Date().toISOString(),
+                }
+              : c
+          )
+        );
+      }
+
+      setSelectedChallengeId(targetId);
+      setActiveNav('workspaces');
+
+      void handleAnalyzeChallenge(
+        targetId,
+        payload.modelChoice,
+        payload.description.trim() || undefined,
+        true
+      );
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : 'Unable to start workspace analysis.');
+    } finally {
+      setComposerSubmitting(false);
+    }
+  };
+
+  const handleAnalyzeChallenge = async (
+    challengeId: string,
+    modelChoice?: string,
+    userPrompt?: string,
+    includeFiles = true
+  ) => {
+    setAnalyzingChallengeId(challengeId);
+    setAnalysisErrorByChallengeId((prev) => ({ ...prev, [challengeId]: null }));
+    try {
+      const result = await analyzeChallenge({
+        challengeId,
+        modelChoice: modelChoice || selectedModelId || 'auto',
+        userPrompt,
+        includeFiles,
+      });
+      setAnalysisByChallengeId((prev) => ({ ...prev, [challengeId]: result }));
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to complete server-side challenge analysis.';
+      setAnalysisErrorByChallengeId((prev) => ({ ...prev, [challengeId]: msg }));
+    } finally {
+      setAnalyzingChallengeId((current) => (current === challengeId ? null : current));
+    }
+  };
+
   const handleModalSubmit = async (payload: ChallengeCreateInput) => {
     setSubmittingModal(true);
     setModalError(null);
@@ -207,7 +422,7 @@ export function App() {
         const created = await createChallenge(payload);
         setChallenges((prev) => [created, ...prev]);
         setSelectedChallengeId(created.id);
-        setActiveNav('challenges');
+        setActiveNav('workspaces');
       }
       setModalOpen(false);
     } catch (err) {
@@ -256,361 +471,427 @@ export function App() {
     );
   };
 
-  const breadcrumb =
-    activeNav === 'architecture'
-      ? 'Workspace / Platform Architecture'
-      : selectedChallenge
-        ? `Workspace / Challenges / ${selectedChallenge.title}`
-        : 'Workspace / Challenges';
+  const renderChallengeTable = (secondary = false) => (
+    <section
+      className={`overflow-hidden rounded-2xl border backdrop-blur-md transition-colors duration-150 ${
+        secondary
+          ? 'border-white/[0.06] bg-[#080e1c]/50'
+          : 'border-white/10 bg-[#0b1120]/85'
+      }`}
+    >
+      {loadError ? (
+        <div className="p-6 text-sm text-red-300">
+          <p>{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void loadChallenges()}
+            className="mt-3 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+          >
+            Retry
+          </button>
+        </div>
+      ) : loadingChallenges ? (
+        <div className="divide-y divide-white/5">
+          {[0, 1, 2].map((row) => (
+            <div key={row} className="h-14 animate-pulse px-6 py-4" />
+          ))}
+        </div>
+      ) : filteredChallenges.length === 0 ? (
+        <div className="px-6 py-12 text-center">
+          <p className="text-sm font-medium text-slate-200">
+            {challenges.length === 0
+              ? 'No challenge workspaces created yet'
+              : 'No challenges match your active filters'}
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            {challenges.length === 0
+              ? 'Use the composer above or create a challenge to stage artifacts and open the terminal.'
+              : 'Adjust your search query, category, or status filter.'}
+          </p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-white/10 text-xs font-medium text-slate-400">
+                <th className="px-6 py-3">Challenge Workspace</th>
+                <th className="px-4 py-3">Category</th>
+                <th className="px-4 py-3">Difficulty</th>
+                <th className="px-4 py-3 text-right">Points</th>
+                <th className="px-4 py-3 text-right">Files</th>
+                <th className="px-6 py-3">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/5">
+              {filteredChallenges.map((challenge) => (
+                <tr
+                  key={challenge.id}
+                  onClick={() => {
+                    setSelectedChallengeId(challenge.id);
+                    setActiveNav('workspaces');
+                  }}
+                  className="cursor-pointer transition-colors duration-150 hover:bg-white/[0.035]"
+                >
+                  <td className="px-6 py-3.5">
+                    <div className="flex items-center gap-2 font-medium text-slate-200">
+                      <span>{challenge.title}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5 text-slate-500" />
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-500">{challenge.source}</div>
+                  </td>
+                  <td className="px-4 py-3.5 text-cyan-300/90 whitespace-nowrap">
+                    {challenge.category}
+                  </td>
+                  <td className="px-4 py-3.5 capitalize text-slate-400 whitespace-nowrap">
+                    {challenge.difficulty}
+                  </td>
+                  <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                    {challenge.points}
+                  </td>
+                  <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1">
+                      <FileText className="h-3.5 w-3.5 text-slate-500" />
+                      {challenge.files.length}
+                    </span>
+                  </td>
+                  <td
+                    className={`px-6 py-3.5 text-xs font-medium whitespace-nowrap ${
+                      STATUS_TEXT_CLASS[challenge.status]
+                    }`}
+                  >
+                    {STATUS_LABEL[challenge.status]}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <div className="flex min-h-screen">
-        {/* Desktop Sidebar */}
-        <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex h-16 items-center border-b border-slate-200 px-6 dark:border-slate-800">
-            <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap dark:text-slate-100">
-              PicoCTF Agent Lab
-            </span>
-          </div>
+    <div className="lab-ambient-backdrop flex min-h-screen flex-col text-slate-100">
+      <div aria-hidden="true" className="lab-grid-overlay pointer-events-none fixed inset-0 z-0" />
 
-          <nav className="flex-1 space-y-1 p-4" aria-label="Primary navigation">
+      {/* Top Navigation Bar (Compact, Transparent, Visually Secondary 3-Zone Contract) */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.05] bg-gradient-to-b from-[#050811]/85 via-[#050811]/55 to-transparent backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-8">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedChallengeId(null);
+              setActiveNav('composer');
+            }}
+            className="inline-flex items-center gap-2 rounded-md font-display text-sm font-semibold tracking-tight text-slate-200 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="h-4 w-4 text-cyan-400/85" />
+            <span>PicoCTF Agent Lab</span>
+          </button>
+
+          <nav
+            className="hidden items-center gap-6 text-[13px] font-medium md:flex"
+            aria-label="Main navigation"
+          >
             <button
               type="button"
               onClick={() => {
-                setActiveNav('challenges');
                 setSelectedChallengeId(null);
+                setActiveNav('composer');
               }}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
-                activeNav === 'challenges'
-                  ? 'bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
+                activeNav === 'composer' && !selectedChallenge
+                  ? 'text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <FolderKanban className="h-4 w-4 shrink-0" />
-              Challenges
+              Solve
             </button>
-
             <button
               type="button"
-              onClick={() => setActiveNav('architecture')}
-              className={`flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
-                activeNav === 'architecture'
-                  ? 'bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+              onClick={() => {
+                setSelectedChallengeId(null);
+                setActiveNav('workspaces');
+              }}
+              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
+                activeNav === 'workspaces' || Boolean(selectedChallenge)
+                  ? 'text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Layers className="h-4 w-4 shrink-0" />
+              Workspaces ({challenges.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedChallengeId(null);
+                setActiveNav('architecture');
+              }}
+              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
+                activeNav === 'architecture'
+                  ? 'text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
               Architecture
             </button>
           </nav>
 
-          <div className="border-t border-slate-200 p-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-            <div className="flex items-start gap-2">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-              <span>Authorized educational CTF workspaces only.</span>
-            </div>
-          </div>
-        </aside>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="hidden h-8 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-3 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/35 hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 sm:inline-flex whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5 text-cyan-300/90" />
+              New Challenge
+            </button>
 
-        {/* Mobile Drawer */}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 md:hidden"
+              aria-label="Toggle navigation menu"
+            >
+              {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Nav Menu */}
         {mobileMenuOpen ? (
-          <div className="fixed inset-0 z-40 flex lg:hidden">
-            <div
-              className="fixed inset-0 bg-slate-950/40"
-              onClick={() => setMobileMenuOpen(false)}
-            />
-            <aside className="relative z-50 flex w-64 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
-                <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
-                  PicoCTF Agent Lab
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setMobileMenuOpen(false)}
-                  className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-                  aria-label="Close navigation menu"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <nav className="space-y-1 p-4">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('challenges');
-                    setSelectedChallengeId(null);
-                    setMobileMenuOpen(false);
-                  }}
-                  className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <FolderKanban className="h-4 w-4" />
-                  Challenges
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveNav('architecture');
-                    setMobileMenuOpen(false);
-                  }}
-                  className="flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <Layers className="h-4 w-4" />
-                  Architecture
-                </button>
-              </nav>
-            </aside>
-          </div>
-        ) : null}
-
-        {/* Main Workspace */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-8 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex min-w-0 items-center gap-3">
+          <div className="border-t border-white/10 bg-[#080d17] px-4 py-3 md:hidden">
+            <div className="flex flex-col gap-1">
               <button
                 type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
-                aria-label="Open navigation menu"
+                onClick={() => {
+                  setSelectedChallengeId(null);
+                  setActiveNav('composer');
+                  setMobileMenuOpen(false);
+                }}
+                className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
               >
-                <Menu className="h-4 w-4" />
+                Solve
               </button>
-              <span className="truncate text-sm font-medium text-slate-600 dark:text-slate-300">
-                {breadcrumb}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-3 shrink-0">
               <button
                 type="button"
-                onClick={() => setDarkMode((prev) => !prev)}
-                className="rounded-md border border-slate-300 bg-white p-2 text-slate-600 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-                aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+                onClick={() => {
+                  setSelectedChallengeId(null);
+                  setActiveNav('workspaces');
+                  setMobileMenuOpen(false);
+                }}
+                className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
               >
-                {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                Workspaces ({challenges.length})
               </button>
-
               <button
                 type="button"
-                onClick={openCreateModal}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+                onClick={() => {
+                  setSelectedChallengeId(null);
+                  setActiveNav('architecture');
+                  setMobileMenuOpen(false);
+                }}
+                className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
+              >
+                Architecture
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  openCreateModal();
+                  setMobileMenuOpen(false);
+                }}
+                className="mt-1 inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-cyan-200"
               >
                 <Plus className="h-4 w-4" />
                 New Challenge
               </button>
             </div>
-          </header>
+          </div>
+        ) : null}
+      </header>
 
-          <main className="mx-auto w-full max-w-[1200px] flex-1 p-4 sm:p-8">
-            {activeNav === 'architecture' ? (
-              <ArchitectureView
-                overview={architecture}
-                loading={loadingArch}
-                error={archError}
-                onRetry={() => void loadArchitecture()}
-              />
-            ) : selectedChallenge ? (
-              <ChallengeDetailPanel
-                key={selectedChallenge.id}
-                challenge={selectedChallenge}
-                onBack={() => setSelectedChallengeId(null)}
-                onEdit={openEditModal}
-                onUpdate={handleChallengeUpdate}
-                onDelete={handleChallengeDelete}
-                onUploadFile={handleFileUpload}
-                onDeleteFile={handleFileDelete}
-              />
-            ) : (
-              <div className="space-y-6">
-                {/* Summary Strip */}
-                <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                  <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      Total Challenges
-                    </div>
-                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {stats.total}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      In Progress
-                    </div>
-                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-700 dark:text-amber-400">
-                      {stats.inProgress}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">Solved</div>
-                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                      {stats.solved}
-                    </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      Workspace Files
-                    </div>
-                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {stats.files}
-                    </div>
-                  </div>
-                </section>
-
-                {/* Filter Controls */}
-                <section className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                  <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                    <div className="relative flex-1">
-                      <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
-                      <input
-                        type="search"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search challenges by title, category, or description..."
-                        className="w-full rounded-md border border-slate-300 bg-white py-2 pr-3 pl-9 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      />
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={categoryFilter}
-                        onChange={(e) =>
-                          setCategoryFilter(e.target.value as 'All' | ChallengeCategory)
-                        }
-                        aria-label="Filter by category"
-                        className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-                      >
-                        <option value="All">All Categories</option>
-                        {CHALLENGE_CATEGORIES.map((cat) => (
-                          <option key={cat} value={cat}>
-                            {cat}
-                          </option>
-                        ))}
-                      </select>
-
-                      <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
-                        {(['all', 'unsolved', 'in_progress', 'solved'] as const).map((st) => (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() => setStatusFilter(st)}
-                            className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                              statusFilter === st
-                                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100'
-                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                            }`}
-                          >
-                            {st === 'all' ? 'All' : STATUS_LABEL[st]}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
-                {/* Challenge Table */}
-                <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                  {loadError ? (
-                    <div className="p-6 text-sm text-red-700 dark:text-red-300">
-                      <p>{loadError}</p>
-                      <button
-                        type="button"
-                        onClick={() => void loadChallenges()}
-                        className="mt-3 rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  ) : loadingChallenges ? (
-                    <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                      {[0, 1, 2].map((row) => (
-                        <div key={row} className="h-14 animate-pulse px-6 py-4" />
-                      ))}
-                    </div>
-                  ) : filteredChallenges.length === 0 ? (
-                    <div className="px-6 py-14 text-center">
-                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {challenges.length === 0
-                          ? 'No challenges created yet'
-                          : 'No challenges match the active filters'}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        {challenges.length === 0
-                          ? 'Create an authorized educational CTF challenge to organize notes and workspace artifacts.'
-                          : 'Adjust your search query, category, or status filter.'}
-                      </p>
-                      {challenges.length === 0 ? (
-                        <button
-                          type="button"
-                          onClick={openCreateModal}
-                          className="mt-4 inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
-                        >
-                          <Plus className="h-4 w-4" />
-                          Create First Challenge
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full border-collapse text-left text-sm">
-                        <thead>
-                          <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                            <th className="px-6 py-3">Challenge</th>
-                            <th className="px-4 py-3">Category</th>
-                            <th className="px-4 py-3">Difficulty</th>
-                            <th className="px-4 py-3 text-right">Points</th>
-                            <th className="px-4 py-3 text-right">Files</th>
-                            <th className="px-6 py-3">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                          {filteredChallenges.map((challenge) => (
-                            <tr
-                              key={challenge.id}
-                              onClick={() => setSelectedChallengeId(challenge.id)}
-                              className="cursor-pointer transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
-                            >
-                              <td className="px-6 py-3.5">
-                                <div className="font-medium text-slate-900 dark:text-slate-100">
-                                  {challenge.title}
-                                </div>
-                                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                                  {challenge.source}
-                                </div>
-                              </td>
-                              <td className="px-4 py-3.5 text-slate-700 whitespace-nowrap dark:text-slate-300">
-                                {challenge.category}
-                              </td>
-                              <td className="px-4 py-3.5 capitalize text-slate-600 whitespace-nowrap dark:text-slate-400">
-                                {challenge.difficulty}
-                              </td>
-                              <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap dark:text-slate-300">
-                                {challenge.points}
-                              </td>
-                              <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap dark:text-slate-400">
-                                <span className="inline-flex items-center gap-1">
-                                  <FileText className="h-3.5 w-3.5 text-slate-400" />
-                                  {challenge.files.length}
-                                </span>
-                              </td>
-                              <td
-                                className={`px-6 py-3.5 text-xs font-medium whitespace-nowrap ${
-                                  STATUS_TEXT_CLASS[challenge.status]
-                                }`}
-                              >
-                                {STATUS_LABEL[challenge.status]}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
+      {/* Main Content */}
+      <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-8 sm:py-8">
+        {activeNav === 'architecture' ? (
+          <ArchitectureView
+            overview={architecture}
+            loading={loadingArch}
+            error={archError}
+            onRetry={() => void loadArchitecture()}
+            modelsCatalogue={modelsCatalogue}
+            loadingModels={loadingModels}
+            refreshingModels={refreshingModels}
+            modelsError={modelsError}
+            freeOnlyModels={freeOnlyModels}
+            modelSearch={modelSearch}
+            onFreeOnlyChange={setFreeOnlyModels}
+            onModelSearchChange={setModelSearch}
+            onRefreshModels={() => void handleRefreshModels()}
+          />
+        ) : selectedChallenge ? (
+          <ChallengeDetailPanel
+            key={selectedChallenge.id}
+            challenge={selectedChallenge}
+            architecture={architecture}
+            availableModels={modelsCatalogue?.models}
+            selectedModelDescriptor={selectedModelDescriptor}
+            executionMode={executionMode}
+            selectedModelId={selectedModelId}
+            analysisResult={analysisByChallengeId[selectedChallenge.id] ?? null}
+            analyzing={analyzingChallengeId === selectedChallenge.id}
+            analysisError={analysisErrorByChallengeId[selectedChallenge.id] ?? null}
+            onAnalyze={handleAnalyzeChallenge}
+            onBack={() => {
+              setSelectedChallengeId(null);
+              setActiveNav('composer');
+            }}
+            onEdit={openEditModal}
+            onUpdate={handleChallengeUpdate}
+            onDelete={handleChallengeDelete}
+            onUploadFile={handleFileUpload}
+            onDeleteFile={handleFileDelete}
+          />
+        ) : activeNav === 'workspaces' ? (
+          <div className="space-y-6">
+            <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                <div className="text-xs text-slate-400">Total Workspaces</div>
+                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                  {stats.total}
+                </div>
               </div>
-            )}
-          </main>
+              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                <div className="text-xs text-slate-400">In Progress</div>
+                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-300">
+                  {stats.inProgress}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                <div className="text-xs text-slate-400">Solved</div>
+                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-400">
+                  {stats.solved}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                <div className="text-xs text-slate-400">Workspace Files</div>
+                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-cyan-300">
+                  {stats.files}
+                </div>
+              </div>
+            </section>
+
+            {/* Filter Controls */}
+            <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search challenge workspaces..."
+                    className="w-full rounded-lg border border-white/10 bg-slate-950/70 py-2 pr-3 pl-9 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) =>
+                      setCategoryFilter(e.target.value as 'All' | ChallengeCategory)
+                    }
+                    aria-label="Filter by category"
+                    className="rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-slate-200 focus:border-cyan-400/50 focus:outline-none"
+                  >
+                    <option value="All" className="bg-slate-900">
+                      All Categories
+                    </option>
+                    {CHALLENGE_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat} className="bg-slate-900">
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/70 p-1">
+                    {(['all', 'unsolved', 'in_progress', 'solved'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setStatusFilter(st)}
+                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          statusFilter === st
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {st === 'all' ? 'All' : STATUS_LABEL[st]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {renderChallengeTable(false)}
+          </div>
+        ) : (
+          <div className="space-y-16 pb-6 sm:space-y-20">
+            <HeroComposer
+              challenges={challenges}
+              modelsCatalogue={modelsCatalogue}
+              loadingModels={loadingModels}
+              refreshingModels={refreshingModels}
+              modelsError={modelsError}
+              modelSearch={modelSearch}
+              freeOnlyModels={freeOnlyModels}
+              modelCapabilityFilter={modelCapabilityFilter}
+              onModelSearchChange={setModelSearch}
+              onFreeOnlyChange={setFreeOnlyModels}
+              onCapabilityFilterChange={setModelCapabilityFilter}
+              onRefreshModels={() => void handleRefreshModels()}
+              submitting={composerSubmitting}
+              error={composerError}
+              onSubmit={handleComposerSubmit}
+            />
+
+            {/* Visually Secondary Existing Workspaces Section Below Hero */}
+            <section className="mx-auto w-full max-w-4xl space-y-4 border-t border-white/[0.06] pt-8">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-sm font-semibold tracking-tight text-slate-200">
+                    Recent Challenge Workspaces
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Resume an isolated challenge workspace or inspect staged files and terminal history.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('workspaces')}
+                  className="rounded-md px-1 py-0.5 text-xs font-medium text-cyan-300/85 transition-colors duration-150 hover:text-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0"
+                >
+                  View all workspaces ({challenges.length})
+                </button>
+              </div>
+
+              {renderChallengeTable(true)}
+            </section>
+          </div>
+        )}
+      </main>
+
+      <footer className="relative z-10 border-t border-white/[0.05] py-5 text-center text-xs text-slate-500">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 sm:px-8">
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck className="h-3.5 w-3.5 text-teal-400/75" />
+            <span>Authorized educational CTF challenges and isolated workspaces only.</span>
+          </span>
+          <span className="font-mono text-slate-600">PicoCTF Agent Lab</span>
         </div>
-      </div>
+      </footer>
 
       {modalOpen ? (
         <ChallengeFormModal

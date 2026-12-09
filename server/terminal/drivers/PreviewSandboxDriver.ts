@@ -3,10 +3,18 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { TerminalResourceLimits, TerminalToolStatus } from '../../../shared/types.js';
 import type {
+  ExecutionRequest,
+  NetworkPolicySpec,
+  RunnerHealthStatus,
+  RunnerSessionConfig,
+  WorkspaceSyncBundle,
+} from '../../interfaces/executionRunner.js';
+import type {
   SandboxCommandOutcome,
   SandboxDriver,
   SandboxSession,
 } from '../../interfaces/terminal.js';
+import { createOfflineNetworkPolicy } from '../networkPolicy.js';
 import { PLANNED_CTF_TOOLS } from '../toolAvailability.js';
 import { resolveConfinedWorkspacePath } from '../workspacePathGuard.js';
 
@@ -234,6 +242,7 @@ export class PreviewSandboxDriver implements SandboxDriver {
   public readonly kind = 'preview-sandbox' as const;
   public readonly displayName = 'Preview Workspace Sandbox (No Host Shell)';
   public readonly executesHostCommands = false;
+  public readonly requiresWorkspaceSync = false;
   private readonly limits: TerminalResourceLimits;
 
   constructor(limits: TerminalResourceLimits) {
@@ -244,18 +253,58 @@ export class PreviewSandboxDriver implements SandboxDriver {
     return true;
   }
 
+  public async healthCheck(): Promise<RunnerHealthStatus> {
+    return {
+      available: true,
+      driver: this.kind,
+      executesHostCommands: false,
+      detail: 'Workspace-confined preview sandbox operational (host shell disabled).',
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  public async probeTools(): Promise<Record<string, boolean>> {
+    const map: Record<string, boolean> = {};
+    for (const tool of PLANNED_CTF_TOOLS) {
+      map[tool.name] = BUILTIN_SUPPORTED_TOOLS.has(tool.name);
+    }
+    return map;
+  }
+
+  public async syncWorkspace(_bundle: WorkspaceSyncBundle): Promise<void> {
+    // PreviewSandboxDriver reads confined local workspace directory directly
+  }
+
+  public async openSession(config: RunnerSessionConfig): Promise<SandboxSession> {
+    if (config.workspaceSource.kind !== 'local-directory') {
+      throw new Error('PreviewSandboxDriver requires a local-directory workspace source.');
+    }
+    return this.createSession(
+      config.challengeId,
+      config.workspaceSource.hostPath,
+      config.ownerId,
+      config.networkPolicy
+    );
+  }
+
   public async createSession(
     challengeId: string,
-    workspacePath: string
+    workspacePath: string,
+    ownerId = 'local-dev',
+    networkPolicy: NetworkPolicySpec = createOfflineNetworkPolicy()
   ): Promise<SandboxSession> {
+    const now = new Date().toISOString();
     return {
       sessionId: `term_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       challengeId,
+      ownerId,
       workspacePath,
       virtualCwd: '/workspace',
       cols: 80,
       rows: 24,
-      createdAt: new Date().toISOString(),
+      networkMode: networkPolicy.mode,
+      createdAt: now,
+      lastActivityAt: now,
     };
   }
 
@@ -264,11 +313,18 @@ export class PreviewSandboxDriver implements SandboxDriver {
     session.rows = Math.max(5, Math.min(120, Math.floor(rows)));
   }
 
+  public resizeSession(session: SandboxSession, cols: number, rows: number): void {
+    this.resize(session, cols, rows);
+  }
+
   public async closeSession(_session: SandboxSession): Promise<void> {
     // No child processes are spawned by PreviewSandboxDriver
   }
 
-  public getToolStatuses(hostAvailability: Record<string, boolean>): TerminalToolStatus[] {
+  public getToolStatuses(
+    hostAvailability: Record<string, boolean>,
+    _runnerToolAvailability?: Record<string, boolean>
+  ): TerminalToolStatus[] {
     return PLANNED_CTF_TOOLS.map((tool) => {
       const hostInstalled = Boolean(hostAvailability[tool.name]);
       if (BUILTIN_SUPPORTED_TOOLS.has(tool.name)) {
@@ -288,18 +344,38 @@ export class PreviewSandboxDriver implements SandboxDriver {
         hostInstalled,
         availableInActiveDriver: false,
         availabilityNote: hostInstalled
-          ? 'Installed on host, disabled in preview (requires container driver)'
-          : 'Not installed on host; requires container driver',
+          ? 'Installed on host, disabled in preview (requires container or remote runner)'
+          : 'Not installed on host; requires container or remote runner',
       };
     });
   }
 
   public async runCommand(
     session: SandboxSession,
-    rawCommand: string
+    commandOrRequest: string | ExecutionRequest,
+    signal?: AbortSignal
   ): Promise<SandboxCommandOutcome> {
     const start = Date.now();
+    const rawCommand =
+      typeof commandOrRequest === 'string' ? commandOrRequest : commandOrRequest.command;
+    const effectiveTimeoutMs =
+      typeof commandOrRequest === 'string'
+        ? this.limits.maxCommandTimeoutMs
+        : Math.min(this.limits.maxCommandTimeoutMs, commandOrRequest.limits.maxCommandTimeoutMs);
     const trimmed = rawCommand.trim();
+    session.lastActivityAt = new Date().toISOString();
+
+    if (signal?.aborted) {
+      return {
+        exitCode: 124,
+        stdout: '',
+        stderr: 'Command execution aborted.\n',
+        timedOut: true,
+        truncated: false,
+        durationMs: 0,
+        virtualCwd: session.virtualCwd,
+      };
+    }
 
     if (!trimmed) {
       return {
@@ -331,11 +407,11 @@ export class PreviewSandboxDriver implements SandboxDriver {
       let clearScreen = false;
 
       for (const segment of pipeline) {
-        if (Date.now() - start > this.limits.maxCommandTimeoutMs) {
+        if (signal?.aborted || Date.now() - start > effectiveTimeoutMs) {
           return {
             exitCode: 124,
             stdout: '',
-            stderr: `Execution timed out after ${this.limits.maxCommandTimeoutMs}ms.\n`,
+            stderr: `Execution timed out after ${effectiveTimeoutMs}ms.\n`,
             timedOut: true,
             truncated: false,
             durationMs: Date.now() - start,

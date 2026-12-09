@@ -1,5 +1,9 @@
 import express from 'express';
 import type { ChallengeStore } from '../interfaces/storage.js';
+import {
+  getRequestTerminalAuth,
+  type TerminalAccessController,
+} from '../security/terminalAccessControl.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 
 function paramStr(value: string | string[] | undefined): string {
@@ -8,12 +12,42 @@ function paramStr(value: string | string[] | undefined): string {
 
 export function createTerminalRouter(
   store: ChallengeStore,
-  terminalService: SandboxTerminalService
+  terminalService: SandboxTerminalService,
+  accessController: TerminalAccessController
 ): express.Router {
   const router = express.Router();
 
+  router.use(accessController.requireHttpAuth);
+
   router.get('/status', (_req, res) => {
     res.json(terminalService.getStatus());
+  });
+
+  router.post('/ws-ticket', async (req, res) => {
+    const challengeId =
+      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+    if (!challengeId) {
+      res.status(400).json({ error: 'Missing challengeId.' });
+      return;
+    }
+
+    const challenge = await store.getById(challengeId);
+    if (!challenge) {
+      res.status(404).json({ error: 'Challenge not found.' });
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    const ticket = accessController.issueWsTicket({
+      ownerId: auth.ownerId,
+      challengeId,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+
+    res.status(201).json({
+      ticket,
+      expiresInMs: 30_000,
+    });
   });
 
   router.get('/:challengeId/history', async (req, res) => {
@@ -24,7 +58,8 @@ export function createTerminalRouter(
       return;
     }
 
-    const history = await terminalService.getHistory(challengeId);
+    const auth = getRequestTerminalAuth(req);
+    const history = await terminalService.getHistory(challengeId, auth.ownerId);
     res.json({ history });
   });
 

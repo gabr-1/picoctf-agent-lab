@@ -15,6 +15,77 @@ function toVirtualPath(realRoot: string, resolvedAbsolute: string): string {
   return `/workspace/${posixRel}`;
 }
 
+export async function auditWorkspaceSymlinks(
+  workspaceRoot: string,
+  options: { removeBlockedSymlinks?: boolean } = {}
+): Promise<{ clean: boolean; blockedPaths: string[] }> {
+  const realRoot = await fs.realpath(path.resolve(workspaceRoot));
+  const blockedPaths: string[] = [];
+
+  const scanDir = async (dir: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const stat = await fs.lstat(fullPath);
+
+      if (stat.isSymbolicLink()) {
+        let escapes = false;
+        try {
+          const resolved = await fs.realpath(fullPath);
+          if (resolved !== realRoot && !resolved.startsWith(realRoot + path.sep)) {
+            escapes = true;
+          }
+        } catch {
+          // Broken or dangling symlink inside workspace is also rejected
+          escapes = true;
+        }
+        // Reject all symlinks created inside workspace so host/container tools cannot pivot
+        if (escapes || stat.isSymbolicLink()) {
+          blockedPaths.push(toVirtualPath(realRoot, fullPath));
+          if (options.removeBlockedSymlinks) {
+            await fs.rm(fullPath, { force: true });
+          }
+        }
+        continue;
+      }
+
+      if (stat.isDirectory()) {
+        await scanDir(fullPath);
+      }
+    }
+  };
+
+  await scanDir(realRoot);
+  return {
+    clean: blockedPaths.length === 0,
+    blockedPaths,
+  };
+}
+
+export async function measureWorkspaceBytes(workspaceRoot: string): Promise<number> {
+  const realRoot = await fs.realpath(path.resolve(workspaceRoot));
+  let total = 0;
+
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const stat = await fs.lstat(fullPath);
+      if (stat.isSymbolicLink()) {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        await walk(fullPath);
+      } else if (stat.isFile()) {
+        total += stat.size;
+      }
+    }
+  };
+
+  await walk(realRoot);
+  return total;
+}
+
 export async function resolveConfinedWorkspacePath(
   workspaceRoot: string,
   currentVirtualCwd: string,

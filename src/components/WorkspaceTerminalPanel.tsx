@@ -11,10 +11,18 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { TerminalHistoryEntry, TerminalStatusResponse } from '@shared/types';
-import { fetchTerminalHistory, fetchTerminalStatus } from '@/api/client';
+import {
+  createTerminalWsTicket,
+  fetchTerminalHistory,
+  fetchTerminalStatus,
+} from '@/api/client';
 
 interface WorkspaceTerminalPanelProps {
   challengeId: string;
+  onMetadataSync?: (
+    status: TerminalStatusResponse | null,
+    history: TerminalHistoryEntry[]
+  ) => void;
 }
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected' | 'error';
@@ -58,7 +66,10 @@ function normalizeTerminalText(text: string): string {
   return text.replace(/\r?\n/g, '\r\n');
 }
 
-export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelProps) {
+export function WorkspaceTerminalPanel({
+  challengeId,
+  onMetadataSync,
+}: WorkspaceTerminalPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -79,40 +90,60 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
   const [terminalStatus, setTerminalStatus] = useState<TerminalStatusResponse | null>(null);
   const [historyEntries, setHistoryEntries] = useState<TerminalHistoryEntry[]>([]);
   const [reconnectToken, setReconnectToken] = useState(0);
+  const [authPromptNeeded, setAuthPromptNeeded] = useState(false);
+  const [authTokenDraft, setAuthTokenDraft] = useState('');
+  const [activeAuthToken, setActiveAuthToken] = useState('');
+
+  const onMetadataSyncRef = useRef(onMetadataSync);
+  useEffect(() => {
+    onMetadataSyncRef.current = onMetadataSync;
+  }, [onMetadataSync]);
 
   const refreshMetadata = useCallback(async () => {
     try {
+      const token = activeAuthToken || undefined;
       const [status, history] = await Promise.all([
-        fetchTerminalStatus(),
-        fetchTerminalHistory(challengeId),
+        fetchTerminalStatus(token),
+        fetchTerminalHistory(challengeId, token),
       ]);
+      setAuthPromptNeeded(false);
       setTerminalStatus(status);
       setHistoryEntries(history);
-    } catch {
-      // Metadata drawer handles missing data gracefully
+      onMetadataSyncRef.current?.(status, history);
+    } catch (err) {
+      if (err instanceof Error && /unauthorized/i.test(err.message)) {
+        setAuthPromptNeeded(true);
+        setConnectionState('error');
+      }
     }
-  }, [challengeId]);
+  }, [challengeId, activeAuthToken]);
 
   useEffect(() => {
     let active = true;
-    Promise.all([fetchTerminalStatus(), fetchTerminalHistory(challengeId)])
+    const token = activeAuthToken || undefined;
+    Promise.all([fetchTerminalStatus(token), fetchTerminalHistory(challengeId, token)])
       .then(([status, history]) => {
         if (active) {
+          setAuthPromptNeeded(false);
           setTerminalStatus(status);
           setHistoryEntries(history);
+          onMetadataSyncRef.current?.(status, history);
         }
       })
-      .catch(() => {
-        // Metadata drawer handles missing data gracefully
+      .catch((err) => {
+        if (active && err instanceof Error && /unauthorized/i.test(err.message)) {
+          setAuthPromptNeeded(true);
+          setConnectionState('error');
+        }
       });
     return () => {
       active = false;
     };
-  }, [challengeId]);
+  }, [challengeId, activeAuthToken]);
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || authPromptNeeded) return;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -147,13 +178,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
     historyIdxRef.current = -1;
     busyRef.current = false;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/terminal?challengeId=${encodeURIComponent(
-      challengeId
-    )}`;
-
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    let cancelled = false;
 
     const writePrompt = () => {
       term.write(formatPrompt(cwdRef.current));
@@ -168,77 +193,105 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
       term.write(nextLine);
     };
 
-    ws.addEventListener('open', () => {
-      setConnectionState('connected');
-      fitAddon.fit();
-      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-    });
-
-    ws.addEventListener('message', (event) => {
-      let msg: ServerWsMessage;
-      try {
-        msg = JSON.parse(String(event.data)) as ServerWsMessage;
-      } catch {
-        return;
-      }
-
-      if (msg.type === 'ready') {
-        cwdRef.current = msg.virtualCwd;
-        setVirtualCwd(msg.virtualCwd);
-        setDriverLabel(msg.driverName);
-        setExecutesHost(msg.executesHostCommands);
-        historyRef.current = msg.historyCommands ?? [];
-        historyIdxRef.current = -1;
-
-        term.writeln(`\x1b[1;34mPicoCTF Agent Lab\x1b[0m · ${msg.driverName}`);
-        term.writeln(
-          `Workspace: \x1b[36m${msg.challengeId}\x1b[0m (${msg.virtualCwd}) · Type \x1b[33mhelp\x1b[0m for commands.`
-        );
-        writePrompt();
-        return;
-      }
-
-      if (msg.type === 'clear') {
-        term.clear();
-        return;
-      }
-
-      if (msg.type === 'output') {
-        const text = normalizeTerminalText(msg.data);
-        if (msg.stream === 'stderr') {
-          term.write(`\x1b[31m${text}\x1b[0m`);
-        } else {
-          term.write(text);
+    const connectSocket = async () => {
+      let ticketSuffix = '';
+      if (activeAuthToken) {
+        try {
+          const issued = await createTerminalWsTicket(challengeId, activeAuthToken);
+          if (cancelled) return;
+          ticketSuffix = `&ticket=${encodeURIComponent(issued.ticket)}`;
+        } catch {
+          if (!cancelled) {
+            setAuthPromptNeeded(true);
+            setConnectionState('error');
+          }
+          return;
         }
-        return;
       }
 
-      if (msg.type === 'prompt') {
+      if (cancelled) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws/terminal?challengeId=${encodeURIComponent(
+        challengeId
+      )}${ticketSuffix}`;
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.addEventListener('open', () => {
+        setConnectionState('connected');
+        fitAddon.fit();
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      });
+
+      ws.addEventListener('message', (event) => {
+        let msg: ServerWsMessage;
+        try {
+          msg = JSON.parse(String(event.data)) as ServerWsMessage;
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ready') {
+          cwdRef.current = msg.virtualCwd;
+          setVirtualCwd(msg.virtualCwd);
+          setDriverLabel(msg.driverName);
+          setExecutesHost(msg.executesHostCommands);
+          historyRef.current = msg.historyCommands ?? [];
+          historyIdxRef.current = -1;
+
+          term.writeln(`\x1b[1;34mPicoCTF Agent Lab\x1b[0m · ${msg.driverName}`);
+          term.writeln(
+            `Workspace: \x1b[36m${msg.challengeId}\x1b[0m (${msg.virtualCwd}) · Type \x1b[33mhelp\x1b[0m for commands.`
+          );
+          writePrompt();
+          return;
+        }
+
+        if (msg.type === 'clear') {
+          term.clear();
+          return;
+        }
+
+        if (msg.type === 'output') {
+          const text = normalizeTerminalText(msg.data);
+          if (msg.stream === 'stderr') {
+            term.write(`\x1b[31m${text}\x1b[0m`);
+          } else {
+            term.write(text);
+          }
+          return;
+        }
+
+        if (msg.type === 'prompt') {
+          busyRef.current = false;
+          cwdRef.current = msg.virtualCwd;
+          setVirtualCwd(msg.virtualCwd);
+          writePrompt();
+          void refreshMetadata();
+          return;
+        }
+
+        if (msg.type === 'error') {
+          busyRef.current = false;
+          term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
+          writePrompt();
+        }
+      });
+
+      ws.addEventListener('close', () => {
         busyRef.current = false;
-        cwdRef.current = msg.virtualCwd;
-        setVirtualCwd(msg.virtualCwd);
-        writePrompt();
-        void refreshMetadata();
-        return;
-      }
+        setConnectionState((prev) => (prev === 'error' ? 'error' : 'disconnected'));
+        term.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
+      });
 
-      if (msg.type === 'error') {
+      ws.addEventListener('error', () => {
         busyRef.current = false;
-        term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
-        writePrompt();
-      }
-    });
+        setConnectionState('error');
+      });
+    };
 
-    ws.addEventListener('close', () => {
-      busyRef.current = false;
-      setConnectionState((prev) => (prev === 'error' ? 'error' : 'disconnected'));
-      term.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
-    });
-
-    ws.addEventListener('error', () => {
-      busyRef.current = false;
-      setConnectionState('error');
-    });
+    void connectSocket();
 
     term.attachCustomKeyEventHandler((ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'c') {
@@ -252,7 +305,8 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
     });
 
     const dataDispose = term.onData((data) => {
-      if (ws.readyState !== WebSocket.OPEN || busyRef.current) {
+      const activeWs = wsRef.current;
+      if (!activeWs || activeWs.readyState !== WebSocket.OPEN || busyRef.current) {
         return;
       }
 
@@ -268,7 +322,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
         }
 
         busyRef.current = true;
-        ws.send(JSON.stringify({ type: 'command', command }));
+        activeWs.send(JSON.stringify({ type: 'command', command }));
         return;
       }
 
@@ -340,24 +394,27 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
 
     const resizeObserver = new ResizeObserver(() => {
       fitAddon.fit();
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      const activeWs = wsRef.current;
+      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+        activeWs.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       }
     });
     resizeObserver.observe(container);
 
     return () => {
+      cancelled = true;
       resizeObserver.disconnect();
       dataDispose.dispose();
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close();
+      const activeWs = wsRef.current;
+      if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+        activeWs.close();
       }
       wsRef.current = null;
       term.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
-  }, [challengeId, reconnectToken, refreshMetadata]);
+  }, [challengeId, reconnectToken, refreshMetadata, activeAuthToken, authPromptNeeded]);
 
   const handleClear = () => {
     const term = terminalRef.current;
@@ -390,16 +447,16 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
   };
 
   return (
-    <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <section className="overflow-hidden rounded-xl border border-white/10 bg-[#0b1120]/90 backdrop-blur-md">
       {/* Terminal Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <TerminalSquare className="h-4 w-4 text-slate-600 dark:text-slate-300" />
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <TerminalSquare className="h-4 w-4 text-cyan-300" />
+            <h2 className="font-display text-base font-semibold text-white">
               Educational Workspace Terminal
             </h2>
-            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+            <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
             <span
@@ -408,18 +465,18 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
               <span
                 className={`h-2 w-2 rounded-full ${
                   connectionState === 'connected'
-                    ? 'bg-emerald-500'
+                    ? 'bg-emerald-400'
                     : connectionState === 'connecting'
                       ? 'bg-amber-400'
                       : connectionState === 'error'
-                        ? 'bg-red-500'
-                        : 'bg-slate-400'
+                        ? 'bg-red-400'
+                        : 'bg-slate-500'
                 }`}
               />
               {CONNECTION_LABELS[connectionState]}
             </span>
           </div>
-          <p className="truncate font-mono text-xs text-slate-500 dark:text-slate-400">
+          <p className="truncate font-mono text-xs text-slate-400">
             Workspace: {challengeId} · CWD: {virtualCwd} · Driver: {driverLabel}
             {executesHost ? '' : ' (No host shell)'}
           </p>
@@ -431,10 +488,10 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
             onClick={() =>
               setActiveSubPanel((prev) => (prev === 'tools' ? 'none' : 'tools'))
             }
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               activeSubPanel === 'tools'
-                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
-                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800'
+                ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                : 'border-white/10 bg-white/5 text-slate-200 hover:bg-white/10'
             }`}
           >
             <Wrench className="h-3.5 w-3.5" />
@@ -446,10 +503,10 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
             onClick={() =>
               setActiveSubPanel((prev) => (prev === 'history' ? 'none' : 'history'))
             }
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               activeSubPanel === 'history'
-                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
-                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800'
+                ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                : 'border-white/10 bg-white/5 text-slate-200 hover:bg-white/10'
             }`}
           >
             <History className="h-3.5 w-3.5" />
@@ -459,7 +516,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
           <button
             type="button"
             onClick={() => void handleCopySelection()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
           >
             <Copy className="h-3.5 w-3.5" />
             {copyFeedback ?? 'Copy'}
@@ -468,7 +525,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
           <button
             type="button"
             onClick={handleClear}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
             Clear
@@ -477,7 +534,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
           <button
             type="button"
             onClick={handleReconnect}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Reconnect
@@ -487,10 +544,10 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
 
       {/* Optional Tools or History Inspection Drawer */}
       {activeSubPanel === 'tools' && terminalStatus ? (
-        <div className="border-b border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+        <div className="border-b border-white/10 bg-[#060911]/80 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <span>
-              Active Driver: <strong className="text-slate-900 dark:text-slate-100">{terminalStatus.driverName}</strong>
+              Active Driver: <strong className="text-slate-100">{terminalStatus.driverName}</strong>
             </span>
             <span className="font-mono tabular-nums">
               Timeout {terminalStatus.resourceLimits.maxCommandTimeoutMs} ms · Output cap{' '}
@@ -502,21 +559,15 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
             {terminalStatus.tools.map((tool) => (
               <div
                 key={tool.name}
-                className="flex items-start justify-between gap-2 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900"
+                className="flex items-start justify-between gap-2 rounded-lg border border-white/10 bg-[#0b1120] px-3 py-2 text-xs"
               >
                 <div className="min-w-0">
-                  <div className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                    {tool.name}
-                  </div>
-                  <div className="text-slate-500 dark:text-slate-400">
-                    {tool.availabilityNote}
-                  </div>
+                  <div className="font-mono font-medium text-slate-100">{tool.name}</div>
+                  <div className="text-slate-400">{tool.availabilityNote}</div>
                 </div>
                 <span
                   className={`shrink-0 font-medium ${
-                    tool.availableInActiveDriver
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-slate-500 dark:text-slate-400'
+                    tool.availableInActiveDriver ? 'text-emerald-400' : 'text-slate-500'
                   }`}
                 >
                   {tool.availableInActiveDriver ? 'Ready' : 'Container Only'}
@@ -528,24 +579,20 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
       ) : null}
 
       {activeSubPanel === 'history' ? (
-        <div className="max-h-56 overflow-y-auto border-b border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
+        <div className="max-h-56 overflow-y-auto border-b border-white/10 bg-[#060911]/80 p-4">
           {historyEntries.length === 0 ? (
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-400">
               No commands recorded for this challenge workspace yet.
             </p>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="divide-y divide-white/5">
               {[...historyEntries].reverse().slice(0, 20).map((entry) => (
                 <div key={entry.id} className="flex items-center justify-between gap-4 py-2 text-xs">
                   <div className="min-w-0">
-                    <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                      {entry.command}
-                    </span>
-                    <span className="ml-2 font-mono text-slate-500 dark:text-slate-400">
-                      ({entry.cwd})
-                    </span>
+                    <span className="font-mono font-medium text-slate-100">{entry.command}</span>
+                    <span className="ml-2 font-mono text-slate-400">({entry.cwd})</span>
                   </div>
-                  <div className="shrink-0 font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  <div className="shrink-0 font-mono tabular-nums text-slate-400">
                     exit {entry.exitCode} · {entry.durationMs} ms
                   </div>
                 </div>
@@ -555,8 +602,42 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
         </div>
       ) : null}
 
+      {/* Optional Terminal Auth Prompt when TERMINAL_ACCESS_TOKEN is configured */}
+      {authPromptNeeded ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!authTokenDraft.trim()) return;
+            setActiveAuthToken(authTokenDraft.trim());
+            setAuthPromptNeeded(false);
+            setConnectionState('connecting');
+            setReconnectToken((n) => n + 1);
+          }}
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/20 bg-amber-950/20 px-5 py-3 text-xs"
+        >
+          <span className="text-amber-200">
+            Terminal access authentication is enabled. Enter your operator access token (stored in memory only).
+          </span>
+          <div className="flex items-center gap-2">
+            <input
+              type="password"
+              value={authTokenDraft}
+              onChange={(e) => setAuthTokenDraft(e.target.value)}
+              placeholder="Terminal access token"
+              className="rounded-lg border border-white/15 bg-slate-950/80 px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-cyan-400 px-3 py-1.5 font-semibold text-slate-950 hover:brightness-110"
+            >
+              Unlock Terminal
+            </button>
+          </div>
+        </form>
+      ) : null}
+
       {/* Dark Linux xterm.js Canvas */}
-      <div className="bg-[#0b111a] p-3">
+      <div className="bg-[#060a12] p-3">
         <div
           ref={containerRef}
           className="h-80 w-full overflow-hidden"
@@ -564,7 +645,7 @@ export function WorkspaceTerminalPanel({ challengeId }: WorkspaceTerminalPanelPr
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#070b14] px-5 py-2.5 text-xs text-slate-400">
         <span>
           Manual workspace inspection only. AI-proposed command execution remains disabled until Stage 4 approval gating.
         </span>

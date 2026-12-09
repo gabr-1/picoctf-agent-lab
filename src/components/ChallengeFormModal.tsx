@@ -68,20 +68,20 @@ export function ChallengeFormModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="challenge-modal-title"
     >
-      <div className="w-full max-w-2xl rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
-          <h2 id="challenge-modal-title" className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+      <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#0b1120] shadow-[0_0_50px_-15px_rgba(34,211,238,0.2)]">
+        <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
+          <h2 id="challenge-modal-title" className="font-display text-lg font-semibold text-white">
             {editingChallenge ? 'Edit Challenge' : 'New CTF Challenge'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-2 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-cyan-400"
             aria-label="Close modal"
           >
             <X className="h-4 w-4" />
@@ -90,14 +90,14 @@ export function ChallengeFormModal({
 
         <form onSubmit={handleFormSubmit} className="space-y-4 p-6">
           {error ? (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+            <div className="rounded-lg border border-red-500/30 bg-red-950/40 px-3 py-2 text-sm text-red-200">
               {error}
             </div>
           ) : null}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-slate-300">
                 Challenge Title
               </label>
               <input
@@ -107,21 +107,19 @@ export function ChallengeFormModal({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="e.g. RSA Small Exponent"
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Category
-              </label>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Category</label>
               <select
                 value={category}
                 onChange={(e) => setCategory(e.target.value as ChallengeCategory)}
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               >
                 {CHALLENGE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
+                  <option key={cat} value={cat} className="bg-slate-900">
                     {cat}
                   </option>
                 ))}
@@ -129,16 +127,14 @@ export function ChallengeFormModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Difficulty
-              </label>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Difficulty</label>
               <select
                 value={difficulty}
                 onChange={(e) => setDifficulty(e.target.value as ChallengeDifficulty)}
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm capitalize text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm capitalize text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               >
                 {CHALLENGE_DIFFICULTIES.map((diff) => (
-                  <option key={diff} value={diff}>
+                  <option key={diff} value={diff} className="bg-slate-900">
                     {diff}
                   </option>
                 ))}
@@ -146,9 +142,7 @@ export function ChallengeFormModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Points
-              </label>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Points</label>
               <input
                 type="number"
                 min={0}
@@ -156,21 +150,19 @@ export function ChallengeFormModal({
                 required
                 value={points}
                 onChange={(e) => setPoints(e.target.value)}
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 font-mono text-sm tabular-nums text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Status
-              </label>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Status</label>
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as ChallengeStatus)}
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               >
                 {CHALLENGE_STATUSES.map((st) => (
-                  <option key={st} value={st}>
+                  <option key={st} value={st} className="bg-slate-900">
                     {STATUS_LABELS[st]}
                   </option>
                 ))}
@@ -178,7 +170,7 @@ export function ChallengeFormModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-slate-300">
                 Authorized Source
               </label>
               <input
@@ -187,12 +179,12 @@ export function ChallengeFormModal({
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
                 placeholder="picoCTF / University Lab"
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-slate-300">
                 Expected Flag Format
               </label>
               <input
@@ -201,13 +193,13 @@ export function ChallengeFormModal({
                 value={flagFormat}
                 onChange={(e) => setFlagFormat(e.target.value)}
                 placeholder="picoCTF{...}"
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 font-mono text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-medium text-slate-300">
               Challenge Prompt & Objectives
             </label>
             <textarea
@@ -217,12 +209,12 @@ export function ChallengeFormModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Describe the authorized educational challenge problem statement..."
-              className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-medium text-slate-300">
               Research Notes
             </label>
             <textarea
@@ -231,22 +223,22 @@ export function ChallengeFormModal({
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Observations, hypotheses, or educational hints..."
-              className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-300 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
             />
           </div>
 
-          <div className="flex items-center justify-end gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+          <div className="flex items-center justify-end gap-3 border-t border-white/10 pt-4">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-lg border border-white/10 bg-white/5 px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="rounded-lg bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-sm font-semibold text-slate-950 transition-all hover:brightness-110 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               {submitting
                 ? 'Saving...'

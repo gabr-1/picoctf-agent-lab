@@ -6,6 +6,25 @@ import type { TerminalHistoryEntry } from '../../shared/types.js';
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_HISTORY_ENTRIES = 200;
 
+interface StoredHistoryEntry extends TerminalHistoryEntry {
+  ownerId?: string;
+}
+
+function toPublicEntry(entry: StoredHistoryEntry): TerminalHistoryEntry {
+  return {
+    id: entry.id,
+    challengeId: entry.challengeId,
+    command: entry.command,
+    cwd: entry.cwd,
+    driver: entry.driver,
+    exitCode: entry.exitCode,
+    durationMs: entry.durationMs,
+    outputPreview: entry.outputPreview,
+    truncated: entry.truncated,
+    executedAt: entry.executedAt,
+  };
+}
+
 export class TerminalHistoryStore {
   private readonly historyDir: string;
   private writeQueue: Promise<void> = Promise.resolve();
@@ -18,33 +37,29 @@ export class TerminalHistoryStore {
     await fs.mkdir(this.historyDir, { recursive: true });
   }
 
-  public async list(challengeId: string): Promise<TerminalHistoryEntry[]> {
-    if (!SAFE_ID_REGEX.test(challengeId)) {
-      return [];
-    }
-    const filePath = this.resolveHistoryPath(challengeId);
-    try {
-      const raw = await fs.readFile(filePath, 'utf-8');
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? (parsed as TerminalHistoryEntry[]) : [];
-    } catch {
-      return [];
-    }
+  public async list(challengeId: string, ownerId?: string): Promise<TerminalHistoryEntry[]> {
+    const raw = await this.readRaw(challengeId);
+    const filtered = ownerId
+      ? raw.filter((entry) => !entry.ownerId || entry.ownerId === ownerId)
+      : raw;
+    return filtered.map(toPublicEntry);
   }
 
-  public async append(entry: Omit<TerminalHistoryEntry, 'id' | 'executedAt'>): Promise<TerminalHistoryEntry> {
+  public async append(
+    entry: Omit<TerminalHistoryEntry, 'id' | 'executedAt'> & { ownerId?: string }
+  ): Promise<TerminalHistoryEntry> {
     if (!SAFE_ID_REGEX.test(entry.challengeId)) {
       throw new Error('Invalid challenge identifier');
     }
 
-    const record: TerminalHistoryEntry = {
+    const record: StoredHistoryEntry = {
       ...entry,
       id: `hist_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       executedAt: new Date().toISOString(),
     };
 
     const next = this.writeQueue.then(async () => {
-      const current = await this.list(entry.challengeId);
+      const current = await this.readRaw(entry.challengeId);
       const updated = [...current, record].slice(-MAX_HISTORY_ENTRIES);
       const filePath = this.resolveHistoryPath(entry.challengeId);
       const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -54,7 +69,21 @@ export class TerminalHistoryStore {
     this.writeQueue = next.catch(() => {});
     await next;
 
-    return record;
+    return toPublicEntry(record);
+  }
+
+  private async readRaw(challengeId: string): Promise<StoredHistoryEntry[]> {
+    if (!SAFE_ID_REGEX.test(challengeId)) {
+      return [];
+    }
+    const filePath = this.resolveHistoryPath(challengeId);
+    try {
+      const raw = await fs.readFile(filePath, 'utf-8');
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as StoredHistoryEntry[]) : [];
+    } catch {
+      return [];
+    }
   }
 
   private resolveHistoryPath(challengeId: string): string {

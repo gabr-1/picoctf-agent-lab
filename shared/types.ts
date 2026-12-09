@@ -27,6 +27,7 @@ export interface ChallengeFile {
 
 export interface Challenge {
   id: string;
+  ownerId?: string;
   title: string;
   category: ChallengeCategory;
   difficulty: ChallengeDifficulty;
@@ -43,6 +44,7 @@ export interface Challenge {
 }
 
 export interface ChallengeCreateInput {
+  ownerId?: string;
   title: string;
   category: ChallengeCategory;
   difficulty: ChallengeDifficulty;
@@ -77,6 +79,13 @@ export type ModelCapability =
   | 'verification'
   | 'vision';
 
+export interface ModelPricingSummary {
+  prompt: string;
+  completion: string;
+  promptPerMillionUsd?: number;
+  completionPerMillionUsd?: number;
+}
+
 export interface PublicModelDescriptor {
   id: string;
   providerId: string;
@@ -85,6 +94,16 @@ export interface PublicModelDescriptor {
   capabilities: ModelCapability[];
   enabled: boolean;
   notes: string;
+  contextLength?: number;
+  isFree?: boolean;
+  pricing?: ModelPricingSummary;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsStreaming?: boolean;
+  supportsTools?: boolean;
+  supportsReasoning?: boolean;
+  providerConfigured?: boolean;
+  taskSuitabilityNote?: string;
 }
 
 export interface PublicProviderSummary {
@@ -95,7 +114,34 @@ export interface PublicProviderSummary {
   modelsCount: number;
 }
 
-export type TerminalDriverKind = 'preview-sandbox' | 'container-docker';
+export interface ProviderCatalogueStatus extends PublicProviderSummary {
+  lastUpdatedAt: string | null;
+  stale: boolean;
+  cacheTtlMs: number;
+  lastError: string | null;
+}
+
+export interface ModelsCatalogueResponse {
+  models: PublicModelDescriptor[];
+  totalCount: number;
+  filteredCount: number;
+  limit: number;
+  offset: number;
+  freeOnlyDefault: boolean;
+  lastUpdatedAt: string | null;
+  stale: boolean;
+  providers: ProviderCatalogueStatus[];
+}
+
+export interface ModelsRefreshResponse extends ModelsCatalogueResponse {
+  refreshed: boolean;
+  fromCache: boolean;
+  warnings: string[];
+}
+
+export type TerminalDriverKind = 'preview-sandbox' | 'container-docker' | 'remote-sandbox';
+
+export type NetworkPolicyMode = 'offline' | 'restricted-competition';
 
 export interface TerminalToolStatus {
   name: string;
@@ -123,6 +169,10 @@ export interface TerminalResourceLimits {
   maxCommandTimeoutMs: number;
   maxOutputBytes: number;
   maxFileReadBytes: number;
+  maxWorkspaceBytes: number;
+  maxFileDescriptors: number;
+  maxFileWriteBytes: number;
+  maxSessionIdleMs: number;
   cpus: string;
   memoryMb: number;
   pidsLimit: number;
@@ -134,6 +184,8 @@ export interface TerminalStatusResponse {
   executesHostCommands: boolean;
   containerRuntimeAvailable: boolean;
   aiCommandExecutionEnabled: boolean;
+  authRequired: boolean;
+  networkMode: NetworkPolicyMode;
   resourceLimits: TerminalResourceLimits;
   tools: TerminalToolStatus[];
 }
@@ -143,6 +195,7 @@ export interface SandboxPolicySummary {
   activeDriver: TerminalDriverKind;
   workspaceIsolated: boolean;
   networkRestricted: boolean;
+  networkMode: NetworkPolicyMode;
   requireUserApprovalForAI: boolean;
   maxCommandTimeoutMs: number;
   maxOutputBytes: number;
@@ -164,4 +217,94 @@ export interface ArchitectureOverviewResponse {
     status: 'planned';
   }>;
   sandboxPolicy: SandboxPolicySummary;
+}
+
+export interface AgentAnalyzeRequest {
+  challengeId: string;
+  modelChoice?: string;
+  userPrompt?: string;
+  includeFiles?: boolean;
+  maxOutputTokens?: number;
+}
+
+export interface StructuredCtfAnalysis {
+  challengeUnderstanding: string;
+  relevantObservations: string[];
+  hypotheses: string[];
+  investigationStrategy: string[];
+  possibleCategoryOrVulnerability: string;
+  recommendedNextSteps: string[];
+  confidenceAndUncertainty: string;
+  evidenceReferences: string[];
+}
+
+export interface AnalyzedChallengeFileSummary {
+  id: string;
+  name: string;
+  included: boolean;
+  note: string;
+}
+
+export const ROUTING_TASK_CATEGORIES = [
+  'cryptography',
+  'web_exploitation',
+  'digital_forensics',
+  'reverse_engineering',
+  'binary_exploitation',
+  'steganography',
+  'general_problem_solving',
+] as const;
+
+export type RoutingTaskCategory = (typeof ROUTING_TASK_CATEGORIES)[number];
+
+export interface ContextEstimateSummary {
+  estimatedInputTokens: number;
+  reservedOutputTokens: number;
+  safetyMarginTokens: number;
+  totalRequiredTokens: number;
+  estimationMethod: 'conservative_char_heuristic';
+  isExactTokenCount: false;
+}
+
+export interface RoutingAttemptRecord {
+  attemptNumber: number;
+  modelId: string;
+  providerId: string;
+  tier: ModelTier;
+  status: 'succeeded' | 'failed';
+  durationMs: number;
+  errorStatusCode?: number;
+  errorSummary?: string;
+  retryable?: boolean;
+}
+
+export interface AgentAnalyzeResponse {
+  challengeId: string;
+  requestedModel: string;
+  selectedModel: string;
+  providerId: string;
+  routingReason: string;
+  taskCategory: RoutingTaskCategory;
+  fallbackUsed: boolean;
+  attempts: RoutingAttemptRecord[];
+  contextEstimate: ContextEstimateSummary;
+  modelPricingClass: ModelTier;
+  modelUsed: {
+    id: string;
+    providerId: string;
+    displayName: string;
+    tier: ModelTier;
+    selectionMode: 'auto' | 'explicit';
+    selectionReason: string;
+  };
+  analysis: StructuredCtfAnalysis;
+  analyzedFiles: AnalyzedChallengeFileSummary[];
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  finishReason: string;
+  warnings: string[];
+  analyzedAt: string;
 }

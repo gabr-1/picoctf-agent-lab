@@ -13,13 +13,19 @@ export function buildDefaultSandboxPolicy(
     activeDriver,
     workspaceIsolated: true,
     networkRestricted: true,
+    networkMode: 'offline',
     requireUserApprovalForAI: true,
     maxCommandTimeoutMs: DEFAULT_TERMINAL_RESOURCE_LIMITS.maxCommandTimeoutMs,
     maxOutputBytes: DEFAULT_TERMINAL_RESOURCE_LIMITS.maxOutputBytes,
     commandExecutionEnabled: false,
     manualTerminalEnabled: true,
     allowedWorkspaceRoot: workspacesRoot,
-    blockedEnvKeys: ['GEMINI_API_KEY', 'MODEL_PROVIDER_CONFIG'],
+    blockedEnvKeys: [
+      'GEMINI_API_KEY',
+      'OPENROUTER_API_KEY',
+      'MODEL_PROVIDER_CONFIG',
+      'TERMINAL_ACCESS_TOKEN',
+    ],
     resourceLimits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
   };
 }
@@ -64,6 +70,7 @@ export function getArchitectureOverview(
       activeDriver: sandboxPolicy.activeDriver,
       workspaceIsolated: sandboxPolicy.workspaceIsolated,
       networkRestricted: sandboxPolicy.networkRestricted,
+      networkMode: sandboxPolicy.networkMode,
       requireUserApprovalForAI: sandboxPolicy.requireUserApprovalForAI,
       maxCommandTimeoutMs: sandboxPolicy.maxCommandTimeoutMs,
       maxOutputBytes: sandboxPolicy.maxOutputBytes,

@@ -1,12 +1,50 @@
 import type {
+  AgentAnalyzeRequest,
+  AgentAnalyzeResponse,
   ArchitectureOverviewResponse,
   Challenge,
   ChallengeCreateInput,
   ChallengeFile,
   ChallengeUpdateInput,
+  ModelCapability,
+  ModelsCatalogueResponse,
+  ModelsRefreshResponse,
   TerminalHistoryEntry,
   TerminalStatusResponse,
 } from '@shared/types';
+
+export interface ModelsCatalogueQuery {
+  search?: string;
+  freeOnly?: boolean;
+  capability?: ModelCapability | '';
+  providerId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function buildModelsQueryString(query: ModelsCatalogueQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.search?.trim()) {
+    params.set('search', query.search.trim());
+  }
+  if (query.freeOnly !== undefined) {
+    params.set('freeOnly', String(query.freeOnly));
+  }
+  if (query.capability) {
+    params.set('capability', query.capability);
+  }
+  if (query.providerId) {
+    params.set('providerId', query.providerId);
+  }
+  if (query.limit !== undefined) {
+    params.set('limit', String(query.limit));
+  }
+  if (query.offset !== undefined) {
+    params.set('offset', String(query.offset));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
 
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
@@ -87,15 +125,80 @@ export async function fetchArchitectureOverview(): Promise<ArchitectureOverviewR
   return parseJsonResponse<ArchitectureOverviewResponse>(res);
 }
 
-export async function fetchTerminalStatus(): Promise<TerminalStatusResponse> {
-  const res = await fetch('/api/terminal/status');
+export async function fetchModelsCatalogue(
+  query: ModelsCatalogueQuery = {},
+  authToken?: string
+): Promise<ModelsCatalogueResponse> {
+  const qs = buildModelsQueryString(query);
+  const res = await fetch(`/api/models${qs}`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+  });
+  return parseJsonResponse<ModelsCatalogueResponse>(res);
+}
+
+export async function refreshModelsCatalogue(
+  query: ModelsCatalogueQuery = {},
+  authToken?: string
+): Promise<ModelsRefreshResponse> {
+  const qs = buildModelsQueryString(query);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+  const res = await fetch(`/api/models/refresh${qs}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse<ModelsRefreshResponse>(res);
+}
+
+export async function fetchTerminalStatus(authToken?: string): Promise<TerminalStatusResponse> {
+  const res = await fetch('/api/terminal/status', {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+  });
   return parseJsonResponse<TerminalStatusResponse>(res);
 }
 
 export async function fetchTerminalHistory(
-  challengeId: string
+  challengeId: string,
+  authToken?: string
 ): Promise<TerminalHistoryEntry[]> {
-  const res = await fetch(`/api/terminal/${encodeURIComponent(challengeId)}/history`);
+  const res = await fetch(`/api/terminal/${encodeURIComponent(challengeId)}/history`, {
+    headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+  });
   const data = await parseJsonResponse<{ history: TerminalHistoryEntry[] }>(res);
   return data.history;
+}
+
+export async function createTerminalWsTicket(
+  challengeId: string,
+  authToken?: string
+): Promise<{ ticket: string; expiresInMs: number }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+  const res = await fetch('/api/terminal/ws-ticket', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ challengeId }),
+  });
+  return parseJsonResponse<{ ticket: string; expiresInMs: number }>(res);
+}
+
+export async function analyzeChallenge(
+  input: AgentAnalyzeRequest,
+  authToken?: string
+): Promise<AgentAnalyzeResponse> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+  const res = await fetch('/api/agents/analyze', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse<AgentAnalyzeResponse>(res);
 }

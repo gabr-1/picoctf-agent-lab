@@ -5,6 +5,12 @@ import type {
   TerminalResourceLimits,
   TerminalToolStatus,
 } from '../../shared/types.js';
+import type {
+  ExecutionRunner,
+  ExecutionRunnerOutcome,
+  ExecutionRunnerSession,
+  NetworkPolicySpec,
+} from './executionRunner.js';
 
 export interface SandboxPolicy extends SandboxPolicySummary {
   allowedWorkspaceRoot: string;
@@ -15,52 +21,61 @@ export interface SandboxPolicy extends SandboxPolicySummary {
 export interface TerminalSessionSpec {
   sessionId: string;
   challengeId: string;
+  ownerId: string;
   workspacePath: string;
   virtualCwd: string;
   driver: TerminalDriverKind;
+  networkMode: NetworkPolicySpec['mode'];
   createdAt: string;
 }
 
-export interface SandboxSession {
-  sessionId: string;
-  challengeId: string;
-  workspacePath: string;
-  virtualCwd: string;
-  cols: number;
-  rows: number;
-  createdAt: string;
-}
+export type SandboxSession = ExecutionRunnerSession;
+export type SandboxCommandOutcome = ExecutionRunnerOutcome;
 
-export interface SandboxCommandOutcome {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  truncated: boolean;
-  durationMs: number;
-  virtualCwd: string;
-  clearScreen?: boolean;
-}
-
-export interface SandboxDriver {
-  readonly kind: TerminalDriverKind;
-  readonly displayName: string;
-  readonly executesHostCommands: boolean;
+export interface SandboxDriver extends ExecutionRunner {
   isAvailable(): Promise<boolean>;
-  createSession(challengeId: string, workspacePath: string): Promise<SandboxSession>;
-  runCommand(session: SandboxSession, command: string): Promise<SandboxCommandOutcome>;
+  createSession(
+    challengeId: string,
+    workspacePath: string,
+    ownerId?: string,
+    networkPolicy?: NetworkPolicySpec
+  ): Promise<SandboxSession>;
+  runCommand(
+    session: SandboxSession,
+    commandOrRequest: string | import('./executionRunner.js').ExecutionRequest,
+    signal?: AbortSignal
+  ): Promise<SandboxCommandOutcome>;
   resize(session: SandboxSession, cols: number, rows: number): void;
   closeSession(session: SandboxSession): Promise<void>;
-  getToolStatuses(hostAvailability: Record<string, boolean>): TerminalToolStatus[];
+  getToolStatuses(
+    hostAvailability: Record<string, boolean>,
+    runnerToolAvailability?: Record<string, boolean>
+  ): TerminalToolStatus[];
 }
 
 export interface CommandApprovalRequest {
-  requestId: string;
+  approvalId: string;
   challengeId: string;
   proposedByRole: 'command_proposer' | 'analyst';
   command: string;
   rationale: string;
   approved: boolean;
+}
+
+export interface CommandApprovalRecord {
+  approvalId: string;
+  challengeId: string;
+  sessionId: string;
+  ownerId: string;
+  proposedByRole: 'command_proposer' | 'analyst';
+  commandHash: string;
+  rationale: string;
+  approved: boolean;
+  used: boolean;
+  createdAt: string;
+  expiresAt: string;
+  approvedAt?: string;
+  usedAt?: string;
 }
 
 export interface CommandExecutionResult {
@@ -75,17 +90,19 @@ export interface CommandExecutionResult {
 
 export interface TerminalService {
   getPolicy(): SandboxPolicy;
-  getActiveDriver(): SandboxDriver;
-  createSession(challengeId: string): Promise<TerminalSessionSpec>;
+  getActiveDriver(): ExecutionRunner;
+  createSession(challengeId: string, ownerId?: string): Promise<TerminalSessionSpec>;
   executeManualCommand(
     sessionId: string,
-    command: string
+    command: string,
+    ownerId?: string
   ): Promise<CommandExecutionResult & { clearScreen?: boolean }>;
   executeApprovedCommand(
     sessionId: string,
-    approval: CommandApprovalRequest
+    approval: CommandApprovalRequest,
+    ownerId?: string
   ): Promise<CommandExecutionResult>;
-  resizeSession(sessionId: string, cols: number, rows: number): void;
-  getHistory(challengeId: string): Promise<TerminalHistoryEntry[]>;
-  closeSession(sessionId: string): Promise<void>;
+  resizeSession(sessionId: string, cols: number, rows: number, ownerId?: string): void;
+  getHistory(challengeId: string, ownerId?: string): Promise<TerminalHistoryEntry[]>;
+  closeSession(sessionId: string, ownerId?: string): Promise<void>;
 }

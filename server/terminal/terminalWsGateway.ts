@@ -1,6 +1,10 @@
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  TerminalAccessController,
+  type TerminalAuthContext,
+} from '../security/terminalAccessControl.js';
 import type { SandboxTerminalService } from './SandboxTerminalService.js';
 
 interface ClientCommandMessage {
@@ -23,15 +27,38 @@ type IncomingClientMessage =
   | ClientResizeMessage
   | ClientPingMessage;
 
+interface AuthenticatedSocket extends WebSocket {
+  terminalAuth?: TerminalAuthContext;
+  challengeId?: string;
+}
+
 function sendJson(ws: WebSocket, payload: unknown): void {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
 }
 
+function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void {
+  const statusText =
+    statusCode === 401
+      ? 'Unauthorized'
+      : statusCode === 403
+        ? 'Forbidden'
+        : statusCode === 503
+          ? 'Service Unavailable'
+          : 'Bad Request';
+  if (!socket.destroyed) {
+    socket.write(
+      `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${reason}\n`
+    );
+    socket.destroy();
+  }
+}
+
 export function attachTerminalWebSocket(
   httpServer: HttpServer,
-  terminalService: SandboxTerminalService
+  terminalService: SandboxTerminalService,
+  accessController: TerminalAccessController = new TerminalAccessController()
 ): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -42,17 +69,33 @@ export function attachTerminalWebSocket(
       return;
     }
 
+    const challengeId = parsedUrl.searchParams.get('challengeId')?.trim() ?? '';
+    if (!challengeId) {
+      rejectUpgrade(socket, 400, 'Missing challengeId query parameter.');
+      return;
+    }
+
+    const ticketParam = parsedUrl.searchParams.get('ticket')?.trim() ?? null;
+    const decision = accessController.authorizeWebSocketUpgrade(req, challengeId, ticketParam);
+    if (!decision.ok) {
+      rejectUpgrade(socket, decision.statusCode, decision.reason);
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
+      const authedWs = ws as AuthenticatedSocket;
+      authedWs.terminalAuth = decision.context;
+      authedWs.challengeId = challengeId;
+      wss.emit('connection', authedWs, req);
     });
   });
 
-  wss.on('connection', async (ws: WebSocket, req: IncomingMessage) => {
-    const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
-    const challengeId = parsedUrl.searchParams.get('challengeId')?.trim() ?? '';
+  wss.on('connection', async (ws: AuthenticatedSocket) => {
+    const challengeId = ws.challengeId ?? '';
+    const ownerId = ws.terminalAuth?.ownerId ?? 'local-dev';
 
     if (!challengeId) {
-      sendJson(ws, { type: 'error', message: 'Missing challengeId query parameter.' });
+      sendJson(ws, { type: 'error', message: 'Missing challengeId.' });
       ws.close(1008, 'Missing challengeId');
       return;
     }
@@ -61,10 +104,10 @@ export function attachTerminalWebSocket(
     let commandQueue = Promise.resolve();
 
     try {
-      const session = await terminalService.createSession(challengeId);
+      const session = await terminalService.createSession(challengeId, ownerId);
       sessionId = session.sessionId;
 
-      const pastEntries = await terminalService.getHistory(challengeId);
+      const pastEntries = await terminalService.getHistory(challengeId, ownerId);
       const historyCommands = pastEntries.map((entry) => entry.command).slice(-50);
       const status = terminalService.getStatus();
 
@@ -76,6 +119,7 @@ export function attachTerminalWebSocket(
         driver: status.activeDriver,
         driverName: status.driverName,
         executesHostCommands: status.executesHostCommands,
+        networkMode: status.networkMode,
         historyCommands,
       });
 
@@ -99,7 +143,7 @@ export function attachTerminalWebSocket(
 
         if (msg.type === 'resize' && sessionId) {
           if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
-            terminalService.resizeSession(sessionId, msg.cols, msg.rows);
+            terminalService.resizeSession(sessionId, msg.cols, msg.rows, ownerId);
           }
           return;
         }
@@ -110,7 +154,12 @@ export function attachTerminalWebSocket(
 
           commandQueue = commandQueue
             .then(async () => {
-              const result = await terminalService.executeManualCommand(activeSessionId, cmd);
+              const result = await terminalService.executeManualCommand(
+                activeSessionId,
+                cmd,
+                ownerId,
+                challengeId
+              );
               if (result.clearScreen) {
                 sendJson(ws, { type: 'clear' });
               }
@@ -139,7 +188,7 @@ export function attachTerminalWebSocket(
         if (sessionId) {
           const closingId = sessionId;
           sessionId = null;
-          void terminalService.closeSession(closingId);
+          void terminalService.closeSession(closingId, ownerId);
         }
       });
     } catch (err) {

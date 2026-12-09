@@ -2,10 +2,15 @@ import http from 'node:http';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OpenRouterProvider } from './server/providers/OpenRouterProvider.js';
 import { ProviderRegistry } from './server/providers/ProviderRegistry.js';
+import { createAgentsRouter } from './server/routes/agentsRouter.js';
 import { createChallengesRouter } from './server/routes/challengesRouter.js';
+import { createModelsRouter } from './server/routes/modelsRouter.js';
 import { createSystemRouter } from './server/routes/systemRouter.js';
 import { createTerminalRouter } from './server/routes/terminalRouter.js';
+import { TerminalAccessController } from './server/security/terminalAccessControl.js';
+import { AgentAnalysisService } from './server/services/AgentAnalysisService.js';
 import { JsonFileChallengeStore } from './server/storage/JsonFileChallengeStore.js';
 import { SandboxTerminalService } from './server/terminal/SandboxTerminalService.js';
 import { attachTerminalWebSocket } from './server/terminal/terminalWsGateway.js';
@@ -22,10 +27,15 @@ async function startServer(): Promise<void> {
   await store.init();
 
   const providerRegistry = new ProviderRegistry();
+  providerRegistry.registerProvider(new OpenRouterProvider());
   providerRegistry.loadFromEnvironment();
 
+  const accessController = new TerminalAccessController();
+  const analysisService = new AgentAnalysisService(store, providerRegistry);
   const workspacesRoot = path.join(DATA_DIR, 'workspaces');
-  const terminalService = new SandboxTerminalService(store, DATA_DIR, workspacesRoot);
+  const terminalService = new SandboxTerminalService(store, DATA_DIR, workspacesRoot, {
+    authRequired: accessController.isAuthRequired(),
+  });
   await terminalService.init();
 
   const sandboxPolicy = terminalService.getPolicy();
@@ -42,14 +52,16 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '1mb' }));
 
   app.use('/api/challenges', createChallengesRouter(store));
-  app.use('/api/terminal', createTerminalRouter(store, terminalService));
+  app.use('/api/models', createModelsRouter(providerRegistry, accessController));
+  app.use('/api/agents', createAgentsRouter(analysisService, accessController));
+  app.use('/api/terminal', createTerminalRouter(store, terminalService, accessController));
   app.use('/api/system', createSystemRouter(store, providerRegistry, sandboxPolicy));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  attachTerminalWebSocket(httpServer, terminalService);
+  attachTerminalWebSocket(httpServer, terminalService, accessController);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -65,6 +77,14 @@ async function startServer(): Promise<void> {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  const handleShutdown = () => {
+    void terminalService.shutdown().finally(() => {
+      httpServer.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGTERM', handleShutdown);
+  process.once('SIGINT', handleShutdown);
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`PicoCTF Agent Lab server running on http://${HOST}:${PORT}`);

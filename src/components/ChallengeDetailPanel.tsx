@@ -1,22 +1,48 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Download,
   FileUp,
+  Loader2,
   Pencil,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
   CHALLENGE_STATUSES,
+  type AgentAnalyzeResponse,
+  type ArchitectureOverviewResponse,
   type Challenge,
   type ChallengeStatus,
   type ChallengeUpdateInput,
+  type PublicModelDescriptor,
+  type TerminalHistoryEntry,
+  type TerminalStatusResponse,
 } from '@shared/types';
 import { getChallengeFileDownloadUrl } from '@/api/client';
+import { AgentActivityFeed } from '@/components/AgentActivityFeed';
+import type { ExecutionMode } from '@/components/HeroComposer';
 import { WorkspaceTerminalPanel } from '@/components/WorkspaceTerminalPanel';
 
 interface ChallengeDetailPanelProps {
   challenge: Challenge;
+  architecture: ArchitectureOverviewResponse | null;
+  availableModels?: PublicModelDescriptor[];
+  selectedModelDescriptor?: PublicModelDescriptor | null;
+  executionMode: ExecutionMode;
+  selectedModelId: string;
+  analysisResult?: AgentAnalyzeResponse | null;
+  analyzing?: boolean;
+  analysisError?: string | null;
+  onAnalyze: (
+    challengeId: string,
+    modelChoice?: string,
+    userPrompt?: string,
+    includeFiles?: boolean
+  ) => Promise<void>;
   onBack: () => void;
   onEdit: (challenge: Challenge) => void;
   onUpdate: (id: string, patch: ChallengeUpdateInput) => Promise<void>;
@@ -39,6 +65,15 @@ function formatBytes(bytes: number): string {
 
 export function ChallengeDetailPanel({
   challenge,
+  architecture,
+  availableModels,
+  selectedModelDescriptor,
+  executionMode,
+  selectedModelId,
+  analysisResult = null,
+  analyzing = false,
+  analysisError = null,
+  onAnalyze,
   onBack,
   onEdit,
   onUpdate,
@@ -52,7 +87,36 @@ export function ChallengeDetailPanel({
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [terminalStatus, setTerminalStatus] = useState<TerminalStatusResponse | null>(null);
+  const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryEntry[]>([]);
+
+  const [analysisModelChoice, setAnalysisModelChoice] = useState<string>(selectedModelId || 'auto');
+  const [analysisFocusPrompt, setAnalysisFocusPrompt] = useState<string>('');
+  const [includeFiles, setIncludeFiles] = useState<boolean>(true);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const selectableModels = useMemo(() => {
+    const base = availableModels ?? architecture?.models ?? [];
+    const enabled = base.filter((m) => m.enabled);
+    if (
+      analysisModelChoice !== 'auto' &&
+      !enabled.some((m) => m.id === analysisModelChoice) &&
+      selectedModelDescriptor &&
+      selectedModelDescriptor.id === analysisModelChoice
+    ) {
+      return [selectedModelDescriptor, ...enabled];
+    }
+    return enabled;
+  }, [availableModels, architecture?.models, analysisModelChoice, selectedModelDescriptor]);
+
+  const handleMetadataSync = useCallback(
+    (status: TerminalStatusResponse | null, history: TerminalHistoryEntry[]) => {
+      setTerminalStatus(status);
+      setTerminalHistory(history);
+    },
+    []
+  );
 
   const handleStatusChange = async (status: ChallengeStatus) => {
     setLocalError(null);
@@ -114,23 +178,33 @@ export function ChallengeDetailPanel({
     }
   };
 
+  const triggerAnalysis = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    await onAnalyze(
+      challenge.id,
+      analysisModelChoice,
+      analysisFocusPrompt.trim() || undefined,
+      includeFiles
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3.5 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
         >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Challenges
+          <ArrowLeft className="h-4 w-4 text-cyan-300" />
+          Back to Workspace Hub
         </button>
 
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => onEdit(challenge)}
-            className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3.5 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
           >
             <Pencil className="h-4 w-4" />
             Edit Details
@@ -140,7 +214,7 @@ export function ChallengeDetailPanel({
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-2 rounded-md border border-red-200 bg-white px-3 py-2 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 whitespace-nowrap shrink-0 dark:border-red-900/60 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/40"
+              className="inline-flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-950/30 px-3.5 py-2 text-sm font-medium text-red-300 transition-colors hover:bg-red-950/50 whitespace-nowrap shrink-0"
             >
               <Trash2 className="h-4 w-4" />
               Delete
@@ -150,14 +224,14 @@ export function ChallengeDetailPanel({
               <button
                 type="button"
                 onClick={handleDeleteChallenge}
-                className="rounded-md bg-red-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0"
+                className="rounded-lg bg-red-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0"
               >
                 Confirm Delete
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
-                className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                className="rounded-lg border border-white/10 bg-white/5 px-3.5 py-2 text-sm font-medium text-slate-300 hover:bg-white/10 whitespace-nowrap shrink-0"
               >
                 Cancel
               </button>
@@ -167,19 +241,18 @@ export function ChallengeDetailPanel({
       </div>
 
       {localError ? (
-        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+        <div className="rounded-lg border border-red-500/30 bg-red-950/40 px-4 py-3 text-sm text-red-200">
           {localError}
         </div>
       ) : null}
 
-      <section className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+      {/* Challenge Overview Header Card */}
+      <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
         <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
           <div className="space-y-2">
-            <h1 className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
-              {challenge.title}
-            </h1>
-            <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
-              <span>{challenge.category}</span>
+            <h1 className="font-display text-2xl font-semibold text-white">{challenge.title}</h1>
+            <div className="flex flex-wrap items-center gap-2 text-sm text-slate-400">
+              <span className="text-cyan-300">{challenge.category}</span>
               <span aria-hidden="true">·</span>
               <span className="capitalize">{challenge.difficulty}</span>
               <span aria-hidden="true">·</span>
@@ -187,11 +260,11 @@ export function ChallengeDetailPanel({
               <span aria-hidden="true">·</span>
               <span>{challenge.source}</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono text-xs">{challenge.id}</span>
+              <span className="font-mono text-xs text-slate-500">{challenge.id}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+          <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/70 p-1">
             {CHALLENGE_STATUSES.map((st) => (
               <button
                 key={st}
@@ -199,8 +272,8 @@ export function ChallengeDetailPanel({
                 onClick={() => handleStatusChange(st)}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   challenge.status === st
-                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {STATUS_LABELS[st]}
@@ -209,19 +282,356 @@ export function ChallengeDetailPanel({
           </div>
         </div>
 
-        <p className="mt-5 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
-          {challenge.description}
-        </p>
+        <p className="mt-5 text-sm leading-relaxed text-slate-300">{challenge.description}</p>
       </section>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <section className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Challenge Files
+      {/* Stage 3B: Server-Side AI Challenge Analysis */}
+      <section className="rounded-2xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-xl sm:p-6">
+        <div className="flex flex-col gap-4 border-b border-white/[0.08] pb-4 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-cyan-300" />
+              <h2 className="font-display text-base font-semibold text-white">
+                AI Challenge Analysis
               </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            </div>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Server-side free-first CTF guidance using authorized challenge metadata and bounded workspace file previews.
+            </p>
+          </div>
+
+          <form
+            onSubmit={(e) => void triggerAnalysis(e)}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <select
+              value={analysisModelChoice}
+              onChange={(e) => setAnalysisModelChoice(e.target.value)}
+              disabled={analyzing}
+              aria-label="Select AI analysis model"
+              className="max-w-[260px] rounded-lg border border-white/10 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none disabled:opacity-60"
+            >
+              <option value="auto" className="bg-slate-900">
+                Auto (Free-First Policy)
+              </option>
+              {selectableModels.map((model) => (
+                <option key={`${model.providerId}:${model.id}`} value={model.id} className="bg-slate-900">
+                  {model.displayName} [{model.isFree ? 'free' : model.tier}]
+                </option>
+              ))}
+            </select>
+
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={includeFiles}
+                onChange={(e) => setIncludeFiles(e.target.checked)}
+                disabled={analyzing}
+                className="accent-cyan-400"
+              />
+              <span>Include files</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={analyzing}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-all hover:brightness-110 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {analyzing ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Analyzing...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {analysisResult ? 'Re-run Analysis' : 'Analyze Challenge'}
+                </>
+              )}
+            </button>
+          </form>
+        </div>
+
+        <div className="mt-4">
+          <input
+            type="text"
+            value={analysisFocusPrompt}
+            onChange={(e) => setAnalysisFocusPrompt(e.target.value)}
+            disabled={analyzing}
+            maxLength={2000}
+            placeholder="Optional focus question (e.g., inspect binary header or explain cipher structure)..."
+            aria-label="Optional analysis focus question"
+            className="w-full rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none disabled:opacity-60"
+          />
+        </div>
+
+        {analyzing ? (
+          <div className="mt-5 flex items-center gap-3 rounded-xl border border-cyan-400/20 bg-cyan-950/20 px-4 py-5 text-sm text-cyan-100">
+            <Loader2 className="h-4 w-4 animate-spin text-cyan-300 shrink-0" />
+            <div>
+              <p className="font-medium">Running server-side challenge analysis...</p>
+              <p className="mt-0.5 text-xs text-cyan-200/75">
+                Validating model policy, staging bounded workspace artifacts, and waiting for OpenRouter completion.
+              </p>
+            </div>
+          </div>
+        ) : analysisError ? (
+          <div className="mt-5 rounded-xl border border-red-500/30 bg-red-950/35 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 text-red-300 shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-red-200">AI analysis could not be completed</p>
+                  <p className="mt-1 text-xs leading-relaxed text-red-200/85">{analysisError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void triggerAnalysis()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-400/30 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-100 transition-colors hover:bg-red-500/25 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+            </div>
+          </div>
+        ) : analysisResult ? (
+          <div className="mt-5 space-y-5">
+            {/* Execution Metadata & Routing Decision Summary */}
+            <div className="rounded-xl border border-white/10 bg-slate-950/70 p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-3">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-300">
+                  <span className="font-medium text-cyan-300">
+                    {analysisResult.modelUsed.displayName}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="font-mono text-slate-400">{analysisResult.selectedModel}</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className="capitalize">
+                    {analysisResult.modelPricingClass} tier ·{' '}
+                    {analysisResult.modelUsed.selectionMode === 'auto'
+                      ? 'Automatic selection'
+                      : 'Explicit selection'}
+                  </span>
+                  {analysisResult.usage?.totalTokens !== undefined ? (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="font-mono tabular-nums text-slate-400">
+                        {analysisResult.usage.totalTokens} actual tokens
+                      </span>
+                    </>
+                  ) : null}
+                </div>
+                <span className="font-mono tabular-nums text-slate-500">
+                  {new Date(analysisResult.analyzedAt).toLocaleTimeString()}
+                </span>
+              </div>
+
+              <dl className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <dt className="text-[11px] text-slate-500">Requested Model</dt>
+                  <dd className="mt-0.5 truncate font-mono text-slate-200">
+                    {analysisResult.requestedModel}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] text-slate-500">Actual Model Used</dt>
+                  <dd className="mt-0.5 truncate font-mono text-cyan-300">
+                    {analysisResult.selectedModel}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] text-slate-500">Task Category & Fallback</dt>
+                  <dd className="mt-0.5 capitalize text-slate-200">
+                    {analysisResult.taskCategory.replace(/_/g, ' ')} ·{' '}
+                    <span
+                      className={
+                        analysisResult.fallbackUsed ? 'text-amber-300' : 'text-emerald-300'
+                      }
+                    >
+                      {analysisResult.fallbackUsed ? 'Fallback used' : 'Primary succeeded'}
+                    </span>
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] text-slate-500">Context Estimate (Heuristic)</dt>
+                  <dd className="mt-0.5 font-mono tabular-nums text-slate-300">
+                    ~{analysisResult.contextEstimate.estimatedInputTokens} in +{' '}
+                    {analysisResult.contextEstimate.reservedOutputTokens} out
+                  </dd>
+                </div>
+              </dl>
+
+              <p className="mt-3 border-t border-white/5 pt-2.5 leading-relaxed text-slate-300">
+                <span className="font-medium text-slate-200">Routing decision: </span>
+                {analysisResult.routingReason}
+              </p>
+
+              {analysisResult.attempts.length > 1 ? (
+                <div className="mt-2.5 border-t border-white/5 pt-2.5">
+                  <p className="text-[11px] font-medium text-slate-400">
+                    Execution Attempts ({analysisResult.attempts.length})
+                  </p>
+                  <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-400">
+                    {analysisResult.attempts.map((attempt) => (
+                      <li key={`${attempt.attemptNumber}-${attempt.modelId}`}>
+                        #{attempt.attemptNumber} {attempt.modelId} ({attempt.tier}) —{' '}
+                        <span
+                          className={
+                            attempt.status === 'succeeded' ? 'text-emerald-300' : 'text-amber-300'
+                          }
+                        >
+                          {attempt.status}
+                        </span>{' '}
+                        ({attempt.durationMs} ms)
+                        {attempt.errorSummary ? ` · ${attempt.errorSummary}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+
+            {analysisResult.warnings.length > 0 ? (
+              <div className="rounded-lg border border-amber-400/25 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
+                {analysisResult.warnings.join(' · ')}
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                  Challenge Understanding
+                </h3>
+                <p className="mt-2 text-sm leading-relaxed text-slate-200">
+                  {analysisResult.analysis.challengeUnderstanding}
+                </p>
+                <div className="mt-3 border-t border-white/5 pt-2.5 text-xs text-slate-400">
+                  <span className="font-medium text-slate-300">Likely Category / Class: </span>
+                  {analysisResult.analysis.possibleCategoryOrVulnerability}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-teal-300">
+                  Confidence & Uncertainty
+                </h3>
+                <p className="mt-2 text-sm leading-relaxed text-slate-200">
+                  {analysisResult.analysis.confidenceAndUncertainty}
+                </p>
+                {analysisResult.analyzedFiles.length > 0 ? (
+                  <div className="mt-3 border-t border-white/5 pt-2.5">
+                    <p className="text-xs font-medium text-slate-300">Analyzed Workspace Files</p>
+                    <ul className="mt-1 space-y-1 text-xs text-slate-400">
+                      {analysisResult.analyzedFiles.map((file) => (
+                        <li key={file.id} className="truncate font-mono">
+                          {file.included ? '[included]' : '[skipped]'} {file.name} — {file.note}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-emerald-400/20 bg-emerald-950/15 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                  Confirmed Observations (From Evidence)
+                </h3>
+                <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs leading-relaxed text-slate-200">
+                  {analysisResult.analysis.relevantObservations.map((obs, idx) => (
+                    <li key={idx}>{obs}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="rounded-xl border border-amber-400/20 bg-amber-950/15 p-4">
+                <div className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                    Hypotheses (Unconfirmed Leads)
+                  </h3>
+                </div>
+                {analysisResult.analysis.hypotheses.length > 0 ? (
+                  <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs leading-relaxed text-slate-200">
+                    {analysisResult.analysis.hypotheses.map((hyp, idx) => (
+                      <li key={idx}>{hyp}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-400">No unconfirmed hypotheses listed.</p>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                  Investigation Strategy
+                </h3>
+                <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-slate-200">
+                  {analysisResult.analysis.investigationStrategy.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ol>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-blue-300">
+                  Recommended Safe Next Steps
+                </h3>
+                <ol className="mt-2 list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-slate-200">
+                  {analysisResult.analysis.recommendedNextSteps.map((step, idx) => (
+                    <li key={idx}>{step}</li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+
+            {analysisResult.analysis.evidenceReferences.length > 0 ? (
+              <div className="rounded-xl border border-white/10 bg-slate-950/60 px-4 py-3 text-xs text-slate-400">
+                <span className="font-medium text-slate-300">Evidence References: </span>
+                <span className="font-mono">
+                  {analysisResult.analysis.evidenceReferences.join(' · ')}
+                </span>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="mt-4 rounded-xl border border-dashed border-white/10 bg-slate-950/40 px-4 py-5 text-center">
+            <p className="text-xs font-medium text-slate-300">
+              No AI analysis run yet for this workspace.
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              Select a model above (free-first by default) and click Analyze Challenge to inspect the challenge description and authorized files.
+            </p>
+          </div>
+        )}
+      </section>
+
+      {/* Live Agent Activity Feed */}
+      <AgentActivityFeed
+        challenge={challenge}
+        architecture={architecture}
+        availableModels={availableModels}
+        selectedModelDescriptor={selectedModelDescriptor}
+        terminalStatus={terminalStatus}
+        terminalHistory={terminalHistory}
+        executionMode={executionMode}
+        selectedModelId={selectedModelId}
+        analysisResult={analysisResult}
+        analyzing={analyzing}
+        analysisError={analysisError}
+      />
+
+      {/* Files & Notes Grid */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
+          <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-white">Challenge Files</h2>
+              <p className="mt-0.5 text-xs text-slate-400">
                 Isolated per-challenge workspace artifacts (max 25 MB per file)
               </p>
             </div>
@@ -235,7 +645,7 @@ export function ChallengeDetailPanel({
               />
               <label
                 htmlFor="challenge-file-upload"
-                className={`inline-flex cursor-pointer items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 ${
+                className={`inline-flex cursor-pointer items-center gap-2 rounded-lg bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-all hover:brightness-110 whitespace-nowrap shrink-0 ${
                   uploading ? 'pointer-events-none opacity-60' : ''
                 }`}
               >
@@ -247,25 +657,20 @@ export function ChallengeDetailPanel({
 
           {challenge.files.length === 0 ? (
             <div className="py-10 text-center">
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                No challenge files uploaded yet.
-              </p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-500">
-                Upload binaries, packet captures, ciphertext, or source bundles to store them in this challenge workspace.
+              <p className="text-sm text-slate-300">No challenge files uploaded yet.</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Upload binaries, packet captures, ciphertext, or source bundles into this challenge workspace.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="divide-y divide-white/5">
               {challenge.files.map((file) => (
-                <div
-                  key={file.id}
-                  className="flex items-center justify-between gap-4 py-3"
-                >
+                <div key={file.id} className="flex items-center justify-between gap-4 py-3">
                   <div className="min-w-0">
-                    <p className="truncate font-mono text-sm font-medium text-slate-900 dark:text-slate-100">
+                    <p className="truncate font-mono text-sm font-medium text-slate-100">
                       {file.originalName}
                     </p>
-                    <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                    <p className="mt-0.5 font-mono text-xs tabular-nums text-slate-400">
                       {formatBytes(file.sizeBytes)} · sha256:{file.sha256.slice(0, 12)}
                     </p>
                   </div>
@@ -273,7 +678,7 @@ export function ChallengeDetailPanel({
                   <div className="flex items-center gap-2 shrink-0">
                     <a
                       href={getChallengeFileDownloadUrl(challenge.id, file.id)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
                     >
                       <Download className="h-3.5 w-3.5" />
                       Download
@@ -281,7 +686,7 @@ export function ChallengeDetailPanel({
                     <button
                       type="button"
                       onClick={() => handleDeleteFile(file.id)}
-                      className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-500 transition-colors hover:border-red-300 hover:text-red-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400 dark:hover:border-red-800 dark:hover:text-red-400"
+                      className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-400 transition-colors hover:border-red-500/40 hover:text-red-300"
                       aria-label={`Delete ${file.originalName}`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -293,14 +698,14 @@ export function ChallengeDetailPanel({
           )}
         </section>
 
-        <section className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-          <h2 className="border-b border-slate-200 pb-4 text-base font-semibold text-slate-900 dark:border-slate-800 dark:text-slate-100">
+        <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
+          <h2 className="border-b border-white/10 pb-4 font-display text-base font-semibold text-white">
             Workspace Notes & Flag Tracking
           </h2>
 
           <form onSubmit={handleSaveNotesAndFlag} className="mt-4 space-y-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-slate-300">
                 Recorded Flag ({challenge.flagFormat})
               </label>
               <input
@@ -309,12 +714,12 @@ export function ChallengeDetailPanel({
                 value={flagDraft}
                 onChange={(e) => setFlagDraft(e.target.value)}
                 placeholder={challenge.flagFormat}
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 font-mono text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-slate-300">
                 Investigation Notes
               </label>
               <textarea
@@ -322,19 +727,19 @@ export function ChallengeDetailPanel({
                 maxLength={10000}
                 value={notesDraft}
                 onChange={(e) => setNotesDraft(e.target.value)}
-                placeholder="Document observations, decoding steps, or questions for future agent analysis..."
-                className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                placeholder="Document observations, decoding steps, or hypotheses..."
+                className="w-full rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-slate-100 focus:border-cyan-400/60 focus:outline-none"
               />
             </div>
 
             <div className="flex items-center justify-between gap-4 pt-1">
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                AI-assisted agent orchestration unlocks in Stages 3–4.
+              <span className="text-xs text-slate-400">
+                AI triage is active above; autonomous terminal command execution remains disabled.
               </span>
               <button
                 type="submit"
                 disabled={savingNotes}
-                className="rounded-md bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0 dark:bg-blue-600 dark:hover:bg-blue-700"
+                className="rounded-lg bg-white/10 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/15 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {savingNotes ? 'Saving...' : 'Save Workspace'}
               </button>
@@ -343,7 +748,12 @@ export function ChallengeDetailPanel({
         </section>
       </div>
 
-      <WorkspaceTerminalPanel key={challenge.id} challengeId={challenge.id} />
+      {/* Integrated Educational Linux Terminal */}
+      <WorkspaceTerminalPanel
+        key={challenge.id}
+        challengeId={challenge.id}
+        onMetadataSync={handleMetadataSync}
+      />
     </div>
   );
 }
