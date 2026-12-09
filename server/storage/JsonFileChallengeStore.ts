@@ -1,0 +1,385 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  Challenge,
+  ChallengeCreateInput,
+  ChallengeFile,
+  ChallengeUpdateInput,
+} from '../../shared/types.js';
+import type { ChallengeStore, StoredFileInput } from '../interfaces/storage.js';
+
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+
+function sanitizeFilename(rawName: string): string {
+  const base = path.basename(rawName).replace(/\0/g, '').trim();
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (!cleaned) {
+    return 'attachment.bin';
+  }
+  return cleaned.slice(0, 120);
+}
+
+function createInitialStarterChallenges(now: string): Challenge[] {
+  return [
+    {
+      id: 'starter-caesar-warmup',
+      title: 'Caesar Shift Warmup',
+      category: 'Cryptography',
+      difficulty: 'easy',
+      points: 50,
+      status: 'unsolved',
+      source: 'picoCTF Educational Starter',
+      description:
+        'Analyze a classical substitution ciphertext file and recover the hidden educational flag format.',
+      notes: 'Upload the challenge ciphertext file here to organize artifacts for analysis.',
+      flagFormat: 'picoCTF{...}',
+      submittedFlag: '',
+      files: [],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'starter-cookie-inspector',
+      title: 'Cookie Jar Inspection',
+      category: 'Web Exploitation',
+      difficulty: 'easy',
+      points: 100,
+      status: 'in_progress',
+      source: 'picoCTF Educational Starter',
+      description:
+        'Inspect captured HTTP response headers and encoded session payloads from a local training lab.',
+      notes: 'Store captured request/response traces and notes in this challenge workspace.',
+      flagFormat: 'picoCTF{...}',
+      submittedFlag: '',
+      files: [],
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'starter-pcap-beacon',
+      title: 'Packet Capture Triage',
+      category: 'Forensics',
+      difficulty: 'medium',
+      points: 200,
+      status: 'unsolved',
+      source: 'picoCTF Educational Starter',
+      description:
+        'Examine an authorized training packet capture to trace protocol metadata and extract an embedded artifact.',
+      notes: '',
+      flagFormat: 'picoCTF{...}',
+      submittedFlag: '',
+      files: [],
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
+export class JsonFileChallengeStore implements ChallengeStore {
+  public readonly driverName = 'local-json-filesystem';
+  private readonly dataDir: string;
+  private readonly dbFilePath: string;
+  private readonly workspacesDir: string;
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor(dataDir: string) {
+    this.dataDir = path.resolve(dataDir);
+    this.dbFilePath = path.join(this.dataDir, 'challenges.json');
+    this.workspacesDir = path.resolve(this.dataDir, 'workspaces');
+  }
+
+  public async init(): Promise<void> {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    await fs.mkdir(this.workspacesDir, { recursive: true });
+
+    try {
+      await fs.access(this.dbFilePath);
+    } catch {
+      const now = new Date().toISOString();
+      const starter = createInitialStarterChallenges(now);
+      await this.writeAll(starter);
+    }
+  }
+
+  public async list(): Promise<Challenge[]> {
+    const items = await this.readAll();
+    return [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  public async getById(id: string): Promise<Challenge | null> {
+    if (!SAFE_ID_REGEX.test(id)) {
+      return null;
+    }
+    const items = await this.readAll();
+    return items.find((item) => item.id === id) ?? null;
+  }
+
+  public async create(input: ChallengeCreateInput): Promise<Challenge> {
+    const now = new Date().toISOString();
+    const id = `chal_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    const challenge: Challenge = {
+      id,
+      title: input.title.trim(),
+      category: input.category,
+      difficulty: input.difficulty,
+      points: input.points,
+      status: input.status ?? 'unsolved',
+      source: input.source?.trim() || 'Authorized Lab',
+      description: input.description.trim(),
+      notes: input.notes?.trim() ?? '',
+      flagFormat: input.flagFormat?.trim() || 'picoCTF{...}',
+      submittedFlag: input.submittedFlag?.trim() ?? '',
+      files: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      items.push(challenge);
+      await this.writeAll(items);
+    });
+
+    await this.ensureChallengeWorkspace(id);
+    return challenge;
+  }
+
+  public async update(id: string, patch: ChallengeUpdateInput): Promise<Challenge | null> {
+    if (!SAFE_ID_REGEX.test(id)) {
+      return null;
+    }
+
+    let updated: Challenge | null = null;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const index = items.findIndex((item) => item.id === id);
+      if (index === -1) {
+        return;
+      }
+
+      const current = items[index];
+      updated = {
+        ...current,
+        title: patch.title !== undefined ? patch.title.trim() : current.title,
+        category: patch.category ?? current.category,
+        difficulty: patch.difficulty ?? current.difficulty,
+        points: patch.points ?? current.points,
+        status: patch.status ?? current.status,
+        source: patch.source !== undefined ? patch.source.trim() : current.source,
+        description:
+          patch.description !== undefined ? patch.description.trim() : current.description,
+        notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
+        flagFormat:
+          patch.flagFormat !== undefined ? patch.flagFormat.trim() : current.flagFormat,
+        submittedFlag:
+          patch.submittedFlag !== undefined
+            ? patch.submittedFlag.trim()
+            : current.submittedFlag,
+        updatedAt: new Date().toISOString(),
+      };
+
+      items[index] = updated;
+      await this.writeAll(items);
+    });
+
+    return updated;
+  }
+
+  public async delete(id: string): Promise<boolean> {
+    if (!SAFE_ID_REGEX.test(id)) {
+      return false;
+    }
+
+    let removed = false;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const next = items.filter((item) => item.id !== id);
+      if (next.length !== items.length) {
+        removed = true;
+        await this.writeAll(next);
+      }
+    });
+
+    if (removed) {
+      const workspaceDir = this.resolveWorkspaceDir(id);
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+
+    return removed;
+  }
+
+  public async attachFile(challengeId: string, file: StoredFileInput): Promise<ChallengeFile> {
+    if (!SAFE_ID_REGEX.test(challengeId)) {
+      throw new Error('Invalid challenge identifier');
+    }
+    if (file.buffer.byteLength === 0) {
+      throw new Error('Uploaded file cannot be empty');
+    }
+    if (file.buffer.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error('Uploaded file exceeds the 25 MB limit');
+    }
+
+    const existing = await this.getById(challengeId);
+    if (!existing) {
+      throw new Error('Challenge not found');
+    }
+
+    const workspaceDir = await this.ensureChallengeWorkspace(challengeId);
+    const fileId = `file_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const safeOriginal = sanitizeFilename(file.originalName);
+    const storedName = `${fileId}_${safeOriginal}`;
+    const targetPath = this.resolveSafeFilePath(workspaceDir, storedName);
+
+    const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+    await fs.writeFile(targetPath, file.buffer);
+
+    const record: ChallengeFile = {
+      id: fileId,
+      originalName: safeOriginal,
+      storedName,
+      sizeBytes: file.buffer.byteLength,
+      mimeType: file.mimeType || 'application/octet-stream',
+      sha256,
+      uploadedAt: new Date().toISOString(),
+    };
+
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const index = items.findIndex((item) => item.id === challengeId);
+      if (index === -1) {
+        await fs.rm(targetPath, { force: true });
+        throw new Error('Challenge not found');
+      }
+      items[index] = {
+        ...items[index],
+        files: [...items[index].files, record],
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeAll(items);
+    });
+
+    return record;
+  }
+
+  public async removeFile(challengeId: string, fileId: string): Promise<boolean> {
+    if (!SAFE_ID_REGEX.test(challengeId) || !SAFE_ID_REGEX.test(fileId)) {
+      return false;
+    }
+
+    let removedRecord: ChallengeFile | null = null;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const index = items.findIndex((item) => item.id === challengeId);
+      if (index === -1) {
+        return;
+      }
+      const target = items[index].files.find((f) => f.id === fileId);
+      if (!target) {
+        return;
+      }
+      removedRecord = target;
+      items[index] = {
+        ...items[index],
+        files: items[index].files.filter((f) => f.id !== fileId),
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeAll(items);
+    });
+
+    if (!removedRecord) {
+      return false;
+    }
+
+    const workspaceDir = this.resolveWorkspaceDir(challengeId);
+    const filePath = this.resolveSafeFilePath(workspaceDir, (removedRecord as ChallengeFile).storedName);
+    await fs.rm(filePath, { force: true });
+    return true;
+  }
+
+  public async resolveFileDownload(
+    challengeId: string,
+    fileId: string
+  ): Promise<{ file: ChallengeFile; absolutePath: string } | null> {
+    if (!SAFE_ID_REGEX.test(challengeId) || !SAFE_ID_REGEX.test(fileId)) {
+      return null;
+    }
+
+    const challenge = await this.getById(challengeId);
+    if (!challenge) {
+      return null;
+    }
+
+    const file = challenge.files.find((f) => f.id === fileId);
+    if (!file) {
+      return null;
+    }
+
+    const workspaceDir = this.resolveWorkspaceDir(challengeId);
+    const absolutePath = this.resolveSafeFilePath(workspaceDir, file.storedName);
+
+    try {
+      await fs.access(absolutePath);
+      return { file, absolutePath };
+    } catch {
+      return null;
+    }
+  }
+
+  public async resolveWorkspacePath(challengeId: string): Promise<string | null> {
+    const challenge = await this.getById(challengeId);
+    if (!challenge) {
+      return null;
+    }
+    return this.ensureChallengeWorkspace(challengeId);
+  }
+
+  private resolveWorkspaceDir(challengeId: string): string {
+    if (!SAFE_ID_REGEX.test(challengeId)) {
+      throw new Error('Invalid challenge identifier');
+    }
+    const resolved = path.resolve(this.workspacesDir, challengeId);
+    if (!resolved.startsWith(this.workspacesDir + path.sep)) {
+      throw new Error('Workspace path escapes base directory');
+    }
+    return resolved;
+  }
+
+  private resolveSafeFilePath(workspaceDir: string, storedName: string): string {
+    const resolved = path.resolve(workspaceDir, path.basename(storedName));
+    if (!resolved.startsWith(workspaceDir + path.sep)) {
+      throw new Error('File path escapes workspace directory');
+    }
+    return resolved;
+  }
+
+  private async ensureChallengeWorkspace(challengeId: string): Promise<string> {
+    const workspaceDir = this.resolveWorkspaceDir(challengeId);
+    await fs.mkdir(workspaceDir, { recursive: true });
+    return workspaceDir;
+  }
+
+  private async readAll(): Promise<Challenge[]> {
+    try {
+      const raw = await fs.readFile(this.dbFilePath, 'utf-8');
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as Challenge[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeAll(items: Challenge[]): Promise<void> {
+    const tmpPath = `${this.dbFilePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(items, null, 2), 'utf-8');
+    await fs.rename(tmpPath, this.dbFilePath);
+  }
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.then(task);
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
+}
