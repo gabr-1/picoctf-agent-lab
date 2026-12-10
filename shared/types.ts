@@ -308,3 +308,38 @@ export interface AgentAnalyzeResponse {
   warnings: string[];
   analyzedAt: string;
 }
+
+export type AgentRunState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export interface AgentRunTaskStatus {
+  stage: string;
+  message: string;
+  progress: number;
+  updatedAt: string;
+}
+export interface AgentRunSummary {
+  id: string;
+  challengeId: string;
+  state: AgentRunState;
+  request: Pick<AgentAnalyzeRequest, 'modelChoice' | 'userPrompt' | 'includeFiles' | 'maxOutputTokens'>;
+  task: AgentRunTaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  result?: AgentAnalyzeResponse;
+  attempts: RoutingAttemptRecord[];
+  error?: string;
+  recoveryNote?: string;
+}
+export interface ModelUsageEventView {
+  id: string;
+  runId: string;
+  providerId: string;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  providerReportedCostUsd?: number;
+  estimatedCostUsd?: number;
+  timestamp: string;
+}

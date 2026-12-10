@@ -19,16 +19,20 @@ import {
   type ChallengeUpdateInput,
 } from '@shared/types';
 import {
-  analyzeChallenge,
+  cancelAgentRun,
+  createAgentRun,
   createChallenge,
   deleteChallenge,
   deleteChallengeFile,
   fetchArchitectureOverview,
+  fetchAgentRun,
+  fetchAgentRuns,
   fetchChallenges,
   fetchModelsCatalogue,
   refreshModelsCatalogue,
   updateChallenge,
   uploadChallengeFile,
+  setConfiguredAccessToken,
 } from './api/client';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ChallengeDetailPanel } from './components/ChallengeDetailPanel';
@@ -40,6 +44,7 @@ import {
 } from './components/HeroComposer';
 import type {
   AgentAnalyzeResponse,
+  AgentRunSummary,
   ModelCapability,
   ModelsCatalogueResponse,
   PublicModelDescriptor,
@@ -112,6 +117,9 @@ export function App() {
   const [analysisErrorByChallengeId, setAnalysisErrorByChallengeId] = useState<
     Record<string, string | null>
   >({});
+  const [runsByChallengeId, setRunsByChallengeId] = useState<Record<string, AgentRunSummary[]>>({});
+  const [activeRunByChallengeId, setActiveRunByChallengeId] = useState<Record<string, string | null>>({});
+  const [accessTokenDraft, setAccessTokenDraft] = useState('');
 
   const loadChallenges = useCallback(async () => {
     setLoadingChallenges(true);
@@ -204,6 +212,18 @@ export function App() {
           setLoadingArch(false);
         }
       });
+
+    fetchAgentRuns(100, 0).then(({ runs }) => {
+      if (!active) return;
+      const byChallenge: Record<string, AgentRunSummary[]> = {};
+      for (const run of runs) (byChallenge[run.challengeId] ??= []).push(run);
+      setRunsByChallengeId(byChallenge);
+      for (const run of runs) {
+        if (run.state === 'completed' && run.result) {
+          setAnalysisByChallengeId((prev) => ({ ...prev, [run.challengeId]: run.result! }));
+        }
+      }
+    }).catch(() => {});
 
     return () => {
       active = false;
@@ -395,20 +415,40 @@ export function App() {
     setAnalyzingChallengeId(challengeId);
     setAnalysisErrorByChallengeId((prev) => ({ ...prev, [challengeId]: null }));
     try {
-      const result = await analyzeChallenge({
+      const created = await createAgentRun({
         challengeId,
         modelChoice: modelChoice || selectedModelId || 'auto',
         userPrompt,
         includeFiles,
+        idempotencyKey: globalThis.crypto.randomUUID(),
       });
-      setAnalysisByChallengeId((prev) => ({ ...prev, [challengeId]: result }));
+      let run = created.run;
+      setActiveRunByChallengeId((prev) => ({ ...prev, [challengeId]: run.id }));
+      const upsertRun = (item: AgentRunSummary) => setRunsByChallengeId((prev) => ({
+        ...prev,
+        [challengeId]: [item, ...(prev[challengeId] ?? []).filter((old) => old.id !== item.id)].slice(0, 100),
+      }));
+      upsertRun(run);
+      while (run.state === 'queued' || run.state === 'running') {
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        run = (await fetchAgentRun(run.id)).run;
+        upsertRun(run);
+      }
+      if (run.state === 'completed' && run.result) setAnalysisByChallengeId((prev) => ({ ...prev, [challengeId]: run.result! }));
+      if (run.state === 'failed' || run.state === 'cancelled') throw new Error(run.error || 'Analysis run did not complete.');
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Unable to complete server-side challenge analysis.';
       setAnalysisErrorByChallengeId((prev) => ({ ...prev, [challengeId]: msg }));
     } finally {
       setAnalyzingChallengeId((current) => (current === challengeId ? null : current));
+      setActiveRunByChallengeId((prev) => ({ ...prev, [challengeId]: null }));
     }
+  };
+
+  const handleCancelAgentRun = async (challengeId: string) => {
+    const runId = activeRunByChallengeId[challengeId];
+    if (runId) await cancelAgentRun(runId);
   };
 
   const handleModalSubmit = async (payload: ChallengeCreateInput) => {

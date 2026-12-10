@@ -18,6 +18,7 @@ export interface TerminalAccessConfig {
   requireOrigin?: boolean;
   nodeEnv?: string;
   signingKey?: Buffer;
+  localOwnerId?: string;
 }
 
 interface WsTicketPayload {
@@ -75,6 +76,7 @@ export class TerminalAccessController {
   private readonly allowedOrigins: Set<string>;
   private readonly requireOrigin: boolean;
   private readonly signingKey: Buffer;
+  private readonly localOwnerId: string;
   private readonly activeWsTickets = new Map<string, number>();
 
   constructor(config: TerminalAccessConfig = {}) {
@@ -106,6 +108,7 @@ export class TerminalAccessController {
     // Ephemeral per-process HMAC key used only for short-lived tickets or scoped dev tokens;
     // never a hardcoded production secret.
     this.signingKey = config.signingKey ?? crypto.randomBytes(32);
+    this.localOwnerId = config.localOwnerId && OWNER_ID_REGEX.test(config.localOwnerId) ? config.localOwnerId : 'local-dev';
   }
 
   public isAuthRequired(): boolean {
@@ -181,13 +184,12 @@ export class TerminalAccessController {
 
     if (bearer) {
       if (this.configuredToken && safeStringEqual(bearer, this.configuredToken)) {
-        const requestedOwner = sanitizeOwnerId(headers['x-workspace-owner']) ?? 'operator';
-        return { authenticated: true, ownerId: requestedOwner, via: 'bearer-token' };
+        return { authenticated: true, ownerId: this.localOwnerId, via: 'bearer-token' };
       }
 
       const scopedOwner = this.verifyScopedBearerToken(bearer);
       if (scopedOwner) {
-        return { authenticated: true, ownerId: scopedOwner, via: 'scoped-token' };
+        return { authenticated: true, ownerId: this.localOwnerId, via: 'scoped-token' };
       }
 
       // Invalid credentials are always rejected, even in local dev
@@ -198,8 +200,7 @@ export class TerminalAccessController {
       return null;
     }
 
-    const devOwner = sanitizeOwnerId(headers['x-workspace-owner']) ?? 'local-dev';
-    return { authenticated: true, ownerId: devOwner, via: 'local-dev' };
+    return { authenticated: true, ownerId: this.localOwnerId, via: 'local-dev' };
   }
 
   public issueWsTicket(params: {
@@ -276,7 +277,7 @@ export class TerminalAccessController {
 
       // Single-use consumption
       this.activeWsTickets.delete(payload.nonce);
-      return { authenticated: true, ownerId: cleanOwner, via: 'ws-ticket' };
+      return { authenticated: true, ownerId: this.localOwnerId, via: 'ws-ticket' };
     } catch {
       return null;
     }
