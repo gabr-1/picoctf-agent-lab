@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { ModelCompletionMessage } from '../interfaces/models.js';
+import type { ModelAttemptHooks } from './IntelligentModelRouter.js';
 import {
   MAX_COMPLETION_INPUT_CHARS,
   ProviderExecutionError,
@@ -63,6 +64,7 @@ export interface AnalyzeChallengeInput {
   requiredCapabilities?: ModelCapability[];
   requireTools?: boolean;
   signal?: AbortSignal;
+  attemptHooks?: ModelAttemptHooks;
 }
 
 function escapeUntrustedTag(raw: string): string {
@@ -319,7 +321,8 @@ export class AgentAnalysisService {
           temperature: 0.2,
           maxOutputTokens,
         }),
-        input.signal
+        input.signal,
+        input.attemptHooks
       );
 
       const structured = parseStructuredCtfAnalysis(execution.completion.text);

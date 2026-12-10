@@ -15,6 +15,8 @@ import type {
   PublicModelDescriptor,
   TerminalHistoryEntry,
   TerminalStatusResponse,
+  AgentRunSummary,
+  ModelUsageEventView,
 } from '@shared/types';
 import type { ExecutionMode } from './HeroComposer';
 
@@ -30,6 +32,10 @@ interface AgentActivityFeedProps {
   analysisResult?: AgentAnalyzeResponse | null;
   analyzing?: boolean;
   analysisError?: string | null;
+  runs?: AgentRunSummary[];
+  activeRunId?: string | null;
+  runUsage?: ModelUsageEventView[];
+  onCancelRun?: () => void;
 }
 
 type StepState = 'completed' | 'active' | 'gated';
@@ -80,6 +86,10 @@ export function AgentActivityFeed({
   analysisResult,
   analyzing = false,
   analysisError = null,
+  runs = [],
+  activeRunId,
+  runUsage = [],
+  onCancelRun,
 }: AgentActivityFeedProps) {
   const readyTools =
     terminalStatus?.tools.filter((t) => t.availableInActiveDriver).map((t) => t.name) ?? [];
@@ -263,6 +273,32 @@ export function AgentActivityFeed({
           </li>
         ))}
       </ol>
+      <div className="mt-5 border-t border-white/[0.08] pt-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-100">Analysis run history</h3>
+          {activeRunId ? <button type="button" onClick={onCancelRun} className="rounded-md border border-amber-400/30 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-400/10">Cancel run</button> : null}
+        </div>
+        {runs.length === 0 ? <p className="text-xs text-slate-500">No saved analysis runs yet.</p> : (
+          <ol className="divide-y divide-white/5">
+            {runs.slice(0, 8).map((run) => {
+              const usage = runUsage.filter((event) => event.runId === run.id);
+              const estimated = usage.reduce((sum, event) => sum + (event.estimatedCostUsd ?? 0), 0);
+              const reported = usage.reduce((sum, event) => sum + (event.providerReportedCostUsd ?? 0), 0);
+              const model = run.result?.modelUsed;
+              return <li key={run.id} className="py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium capitalize text-slate-200">{run.state} · {run.task.message}</span>
+                  <time className="font-mono text-slate-500">{formatTime(run.updatedAt)}</time>
+                </div>
+                {(run.state === 'queued' || run.state === 'running') ? <div className="mt-2 h-1.5 overflow-hidden rounded bg-slate-800"><div className="h-full bg-cyan-400 transition-all" style={{ width: `${run.task.progress}%` }} /></div> : null}
+                <div className="mt-1 text-[11px] text-slate-500">{model ? `${model.displayName} · ${model.providerId}` : `${run.attempts.length} model attempt(s)`} · created {formatTime(run.createdAt)}</div>
+                {usage.length > 0 ? <div className="mt-1 text-[11px] text-slate-400">{usage.reduce((sum, event) => sum + event.totalTokens, 0).toLocaleString()} tokens · estimated ${estimated.toFixed(6)}{reported > 0 ? ` · provider reported $${reported.toFixed(6)}` : ' · no provider billed-cost report'}</div> : null}
+                {run.error ? <p className="mt-1 text-xs text-rose-300">{run.error}</p> : null}
+              </li>;
+            })}
+          </ol>
+        )}
+      </div>
     </section>
   );
 }

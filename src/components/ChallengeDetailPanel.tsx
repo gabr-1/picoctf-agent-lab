@@ -21,6 +21,8 @@ import {
   type PublicModelDescriptor,
   type TerminalHistoryEntry,
   type TerminalStatusResponse,
+  type AgentRunSummary,
+  type ModelUsageEventView,
 } from '@shared/types';
 import { getChallengeFileDownloadUrl } from '@/api/client';
 import { AgentActivityFeed } from '@/components/AgentActivityFeed';
@@ -37,6 +39,10 @@ interface ChallengeDetailPanelProps {
   analysisResult?: AgentAnalyzeResponse | null;
   analyzing?: boolean;
   analysisError?: string | null;
+  runs?: AgentRunSummary[];
+  activeRunId?: string | null;
+  runUsage?: ModelUsageEventView[];
+  onCancelRun?: () => void;
   onAnalyze: (
     challengeId: string,
     modelChoice?: string,
@@ -73,6 +79,10 @@ export function ChallengeDetailPanel({
   analysisResult = null,
   analyzing = false,
   analysisError = null,
+  runs = [],
+  activeRunId,
+  runUsage = [],
+  onCancelRun,
   onAnalyze,
   onBack,
   onEdit,
@@ -623,6 +633,10 @@ export function ChallengeDetailPanel({
         analysisResult={analysisResult}
         analyzing={analyzing}
         analysisError={analysisError}
+        runs={runs}
+        activeRunId={activeRunId}
+        runUsage={runUsage}
+        onCancelRun={onCancelRun}
       />
 
       {/* Files & Notes Grid */}

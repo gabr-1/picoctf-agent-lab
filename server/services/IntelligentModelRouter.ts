@@ -80,6 +80,11 @@ export interface RoutingExecutionResult {
   routingReason: string;
 }
 
+export interface ModelAttemptHooks {
+  onAttemptStart?: (attemptNumber: number, candidate: RoutedModelCandidate) => void | Promise<void>;
+  onAttemptFinish?: (attempt: RoutingAttemptRecord, usage?: ModelCompletionResponse['usage']) => void | Promise<void>;
+}
+
 export interface PlanRouteInput {
   challenge: Challenge;
   userPrompt?: string;
@@ -575,7 +580,8 @@ export class IntelligentModelRouter {
       temperature?: number;
       maxOutputTokens?: number;
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    hooks: ModelAttemptHooks = {}
   ): Promise<RoutingExecutionResult> {
     const queue = [plan.primary, ...plan.fallbacks].slice(0, this.maxAttempts);
     const attempts: RoutingAttemptRecord[] = [];
@@ -619,6 +625,7 @@ export class IntelligentModelRouter {
 
       const attemptNumber = attempts.length + 1;
       const startMs = Date.now();
+      await hooks.onAttemptStart?.(attemptNumber, candidate);
       const { signal: attemptSignal, cleanup } = createAttemptSignal(deadlineMs, signal);
 
       try {
@@ -631,14 +638,16 @@ export class IntelligentModelRouter {
           signal: attemptSignal,
         });
 
-        attempts.push({
+        const successfulAttempt: RoutingAttemptRecord = {
           attemptNumber,
           modelId: candidate.model.id,
           providerId: candidate.model.providerId,
           tier: candidate.pricingClass,
           status: 'succeeded',
           durationMs: Date.now() - startMs,
-        });
+        };
+        attempts.push(successfulAttempt);
+        await hooks.onAttemptFinish?.(successfulAttempt, completion.usage);
 
         const fallbackUsed = attemptNumber > 1;
         const routingReason = fallbackUsed && lastFailure
@@ -655,7 +664,7 @@ export class IntelligentModelRouter {
         };
       } catch (err) {
         const failure = classifyFailureRetryability(err);
-        attempts.push({
+        const failedAttempt: RoutingAttemptRecord = {
           attemptNumber,
           modelId: candidate.model.id,
           providerId: candidate.model.providerId,
@@ -665,7 +674,9 @@ export class IntelligentModelRouter {
           errorStatusCode: failure.statusCode,
           errorSummary: failure.summary,
           retryable: failure.retryable,
-        });
+        };
+        attempts.push(failedAttempt);
+        await hooks.onAttemptFinish?.(failedAttempt);
 
         lastFailure = {
           statusCode: failure.statusCode,

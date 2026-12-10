@@ -1,11 +1,9 @@
 import express from 'express';
 import type { AgentAnalyzeRequest } from '../../shared/types.js';
 import { redactProviderSecrets } from '../providers/OpenRouterProvider.js';
-import {
-  getRequestTerminalAuth,
-  type TerminalAccessController,
-} from '../security/terminalAccessControl.js';
+import type { TerminalAccessController } from '../security/terminalAccessControl.js';
 import { AgentAnalysisError, type AgentAnalysisService } from '../services/AgentAnalysisService.js';
+import type { AgentOrchestratorService } from '../services/AgentOrchestratorService.js';
 
 const SAFE_CHALLENGE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const ALLOWED_BODY_KEYS = new Set([
@@ -102,7 +100,9 @@ function validateAnalyzeRequest(
 export function createAgentsRouter(
   analysisService: AgentAnalysisService,
   accessController: TerminalAccessController,
-  options: AgentsRouterOptions = {}
+  options: AgentsRouterOptions = {},
+  orchestrator?: AgentOrchestratorService,
+  localOwnerId = 'local-dev'
 ): express.Router {
   const router = express.Router();
   const maxRequests = options.rateLimitMax ?? 10;
@@ -111,6 +111,68 @@ export function createAgentsRouter(
 
   router.use(accessController.requireHttpAuth);
 
+  const publicRun = (run: NonNullable<ReturnType<AgentOrchestratorService['getRun']>>) => ({
+    id: run.id,
+    challengeId: run.challengeId,
+    state: run.state,
+    request: run.request,
+    task: run.task,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    ...(run.startedAt ? { startedAt: run.startedAt } : {}),
+    ...(run.completedAt ? { completedAt: run.completedAt } : {}),
+    ...(run.result ? { result: run.result } : {}),
+    attempts: run.attempts,
+    ...(run.error ? { error: run.error } : {}),
+    ...(run.recoveryNote ? { recoveryNote: run.recoveryNote } : {}),
+  });
+
+  if (orchestrator) {
+    router.post('/runs', async (req, res) => {
+      const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body as Record<string, unknown> : req.body;
+      const body = rawBody && typeof rawBody === 'object' ? rawBody as Record<string, unknown> : {};
+      const validated = validateAnalyzeRequest(Object.fromEntries(Object.entries(body).filter(([key]) => key !== 'idempotencyKey')));
+      if (!validated.ok) { res.status(400).json({ error: validated.error }); return; }
+      const idempotencyKey = req.header('Idempotency-Key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined);
+      if (Object.keys(body).some((key) => key !== 'idempotencyKey' && !ALLOWED_BODY_KEYS.has(key))) {
+        res.status(400).json({ error: 'Unsupported field in run request.' }); return;
+      }
+      if (idempotencyKey && (idempotencyKey.length < 1 || idempotencyKey.length > 128)) {
+        res.status(400).json({ error: 'Idempotency key must be 1 to 128 characters.' }); return;
+      }
+      try {
+        const created = await orchestrator.createRun({ ...validated.data, idempotencyKey });
+        res.status(created.duplicate ? 200 : 202).json({ run: publicRun(created.run), duplicate: created.duplicate });
+      } catch (err) {
+        if (err instanceof AgentAnalysisError) { res.status(err.statusCode).json({ error: err.message }); return; }
+        res.status(500).json({ error: 'Unable to create analysis run.' });
+      }
+    });
+
+    router.get('/runs', (req, res) => {
+      const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
+      const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
+        res.status(400).json({ error: 'Pagination requires limit 1–100 and offset 0–100000.' }); return;
+      }
+      const page = orchestrator.listRuns(limit, offset);
+      res.json({ ...page, runs: page.runs.map(publicRun) });
+    });
+
+    router.get('/runs/:runId', (req, res) => {
+      const run = orchestrator.getRun(req.params.runId);
+      if (!run) { res.status(404).json({ error: 'Run not found.' }); return; }
+      res.json({ run: publicRun(run), usage: orchestrator.getUsage(run.id) });
+    });
+
+    router.post('/runs/:runId/cancel', async (req, res) => {
+      if (req.body && Object.keys(req.body).length > 0) { res.status(400).json({ error: 'Cancel request body must be empty.' }); return; }
+      const run = await orchestrator.cancelRun(req.params.runId);
+      if (!run) { res.status(404).json({ error: 'Run not found.' }); return; }
+      res.json({ run: publicRun(run) });
+    });
+  }
+
   router.post('/analyze', async (req, res) => {
     const validated = validateAnalyzeRequest(req.body);
     if (!validated.ok) {
@@ -118,8 +180,7 @@ export function createAgentsRouter(
       return;
     }
 
-    const auth = getRequestTerminalAuth(req);
-    const bucketKey = `${auth.ownerId}:${req.ip || 'local'}`;
+    const bucketKey = `${localOwnerId}:${req.ip || 'local'}`;
     const now = Date.now();
     const recent = (requestBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
     if (recent.length >= maxRequests) {
@@ -145,7 +206,7 @@ export function createAgentsRouter(
     try {
       const result = await analysisService.analyzeChallenge({
         challengeId: validated.data.challengeId,
-        ownerId: auth.ownerId,
+        ownerId: localOwnerId,
         modelChoice: validated.data.modelChoice,
         userPrompt: validated.data.userPrompt,
         includeFiles: validated.data.includeFiles,

@@ -14,6 +14,7 @@ export interface StoredFileInput {
 export interface ChallengeStore {
   readonly driverName: string;
   init(): Promise<void>;
+  adoptOwnerless(ownerId: string): Promise<number>;
   list(): Promise<Challenge[]>;
   getById(id: string): Promise<Challenge | null>;
   create(input: ChallengeCreateInput): Promise<Challenge>;

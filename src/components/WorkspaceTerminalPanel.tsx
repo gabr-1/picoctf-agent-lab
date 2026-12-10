@@ -15,6 +15,7 @@ import {
   createTerminalWsTicket,
   fetchTerminalHistory,
   fetchTerminalStatus,
+  setConfiguredAccessToken,
 } from '@/api/client';
 
 interface WorkspaceTerminalPanelProps {
@@ -608,6 +609,7 @@ export function WorkspaceTerminalPanel({
           onSubmit={(e) => {
             e.preventDefault();
             if (!authTokenDraft.trim()) return;
+            setConfiguredAccessToken(authTokenDraft.trim());
             setActiveAuthToken(authTokenDraft.trim());
             setAuthPromptNeeded(false);
             setConnectionState('connecting');

@@ -108,6 +108,19 @@ export class JsonFileChallengeStore implements ChallengeStore {
     return [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  public async adoptOwnerless(ownerId: string): Promise<number> {
+    if (!/^local_[a-f0-9]{32}$/.test(ownerId)) throw new Error('Invalid local installation owner ID.');
+    let adopted = 0;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      for (const item of items) {
+        if (!item.ownerId) { item.ownerId = ownerId; adopted += 1; }
+      }
+      if (adopted > 0) await this.writeAll(items);
+    });
+    return adopted;
+  }
+
   public async getById(id: string): Promise<Challenge | null> {
     if (!SAFE_ID_REGEX.test(id)) {
       return null;
