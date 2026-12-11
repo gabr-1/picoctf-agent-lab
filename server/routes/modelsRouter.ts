@@ -1,7 +1,7 @@
 import express, { type Request } from 'express';
 import type { ModelCapability, ModelsRefreshResponse } from '../../shared/types.js';
 import type { CatalogueQueryOptions } from '../interfaces/models.js';
-import { redactProviderSecrets } from '../providers/OpenRouterProvider.js';
+import { OpenRouterProvider, redactProviderSecrets } from '../providers/OpenRouterProvider.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import {
   getRequestTerminalAuth,
@@ -136,6 +136,37 @@ export function createModelsRouter(
   const refreshBuckets = new Map<string, number[]>();
 
   router.use(accessController.requireHttpAuth);
+
+  router.post('/key', async (req, res) => {
+    const apiKey =
+      req.body && typeof req.body === 'object' && typeof req.body.apiKey === 'string'
+        ? req.body.apiKey.trim()
+        : '';
+    if (!apiKey) {
+      res.status(400).json({ error: 'API key is required.' });
+      return;
+    }
+
+    try {
+      process.env.OPENROUTER_API_KEY = apiKey;
+      const newProvider = new OpenRouterProvider({ apiKey });
+      registry.registerProvider(newProvider);
+      const refreshResult = await registry.refreshAllProviders(true);
+      res.json({
+        ok: true,
+        configured: newProvider.isConfigured(),
+        message: 'OpenRouter API key configured successfully.',
+        modelsCount: newProvider.listModels().length,
+        warnings: refreshResult.warnings.map((w) => redactProviderSecrets(w)),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to configure API key.'
+        ),
+      });
+    }
+  });
 
   router.get('/', async (req, res) => {
     const parsed = parseCatalogueQuery(req);

@@ -1,7 +1,13 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import type { Challenge } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
-import type { TerminalAccessController } from '../security/terminalAccessControl.js';
+import {
+  canAccessChallenge,
+  getRequestTerminalAuth,
+  TerminalAccessController,
+  type TerminalAuthContext,
+} from '../security/terminalAccessControl.js';
 import {
   validateChallengeCreate,
   validateChallengeUpdate,
@@ -21,24 +27,53 @@ function paramStr(value: string | string[] | undefined): string {
   return Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 }
 
-export function createChallengesRouter(store: ChallengeStore, accessController: TerminalAccessController, localOwnerId: string): express.Router {
+async function authorizeChallenge(
+  store: ChallengeStore,
+  challengeId: string,
+  auth: TerminalAuthContext
+): Promise<{ ok: true; challenge: Challenge } | { ok: false; status: number; error: string }> {
+  const challenge = await store.getById(challengeId);
+  if (!challenge) {
+    return { ok: false, status: 404, error: 'Challenge not found.' };
+  }
+  if (!canAccessChallenge(challenge, auth)) {
+    return { ok: false, status: 403, error: 'Cross-user challenge access denied.' };
+  }
+  if (!challenge.ownerId && (auth.via === 'local-dev' || auth.via === 'bearer-token') && store.adoptLegacyChallenge) {
+    const adopted = await store.adoptLegacyChallenge(challenge.id, auth.ownerId);
+    if (adopted) {
+      return { ok: true, challenge: adopted };
+    }
+  }
+  return { ok: true, challenge };
+}
+
+export function createChallengesRouter(
+  store: ChallengeStore,
+  accessController: TerminalAccessController = new TerminalAccessController({
+    authRequired: false,
+    nodeEnv: 'development',
+  })
+): express.Router {
   const router = express.Router();
+
   router.use(accessController.requireHttpAuth);
 
-  const owned = (ownerId?: string) => ownerId === localOwnerId;
-
-  router.get('/', async (_req, res) => {
-    const challenges = (await store.list()).filter((c) => owned(c.ownerId));
+  router.get('/', async (req, res) => {
+    const auth = getRequestTerminalAuth(req);
+    const all = await store.list();
+    const challenges = all.filter((item) => canAccessChallenge(item, auth));
     res.json({ challenges });
   });
 
   router.get('/:id', async (req, res) => {
-    const challenge = await store.getById(paramStr(req.params.id));
-    if (!challenge || !owned(challenge.ownerId)) {
-      res.status(404).json({ error: 'Challenge not found.' });
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
       return;
     }
-    res.json({ challenge });
+    res.json({ challenge: check.challenge });
   });
 
   router.post('/', async (req, res) => {
@@ -48,7 +83,12 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
       return;
     }
 
-    const challenge = await store.create({ ...validated.data, ownerId: localOwnerId });
+    const auth = getRequestTerminalAuth(req);
+    // Derive ownerId strictly from server-verified auth context, never req.body
+    const challenge = await store.create({
+      ...validated.data,
+      ownerId: auth.ownerId,
+    });
     res.status(201).json({ challenge });
   });
 
@@ -59,9 +99,14 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
       return;
     }
 
-    const existing = await store.getById(paramStr(req.params.id));
-    if (!existing || !owned(existing.ownerId)) { res.status(404).json({ error: 'Challenge not found.' }); return; }
-    const updated = await store.update(paramStr(req.params.id), validated.data);
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    const updated = await store.update(check.challenge.id, validated.data);
     if (!updated) {
       res.status(404).json({ error: 'Challenge not found.' });
       return;
@@ -70,9 +115,14 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
   });
 
   router.delete('/:id', async (req, res) => {
-    const existing = await store.getById(paramStr(req.params.id));
-    if (!existing || !owned(existing.ownerId)) { res.status(404).json({ error: 'Challenge not found.' }); return; }
-    const deleted = await store.delete(paramStr(req.params.id));
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    const deleted = await store.delete(check.challenge.id);
     if (!deleted) {
       res.status(404).json({ error: 'Challenge not found.' });
       return;
@@ -81,10 +131,10 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
   });
 
   router.post('/:id/files', upload.single('file'), async (req, res) => {
-    const challengeId = paramStr(req.params.id);
-    const challenge = await store.getById(challengeId);
-    if (!challenge || !owned(challenge.ownerId)) {
-      res.status(404).json({ error: 'Challenge not found.' });
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
       return;
     }
 
@@ -94,7 +144,7 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
     }
 
     try {
-      const uploadedFile = await store.attachFile(challengeId, {
+      const uploadedFile = await store.attachFile(check.challenge.id, {
         originalName: req.file.originalname,
         mimeType: req.file.mimetype,
         buffer: req.file.buffer,
@@ -107,10 +157,15 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
   });
 
   router.get('/:id/files/:fileId/download', async (req, res) => {
-    const challenge = await store.getById(paramStr(req.params.id));
-    if (!challenge || !owned(challenge.ownerId)) { res.status(404).json({ error: 'Challenge file not found.' }); return; }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
     const resolved = await store.resolveFileDownload(
-      paramStr(req.params.id),
+      check.challenge.id,
       paramStr(req.params.fileId)
     );
     if (!resolved) {
@@ -127,10 +182,15 @@ export function createChallengesRouter(store: ChallengeStore, accessController: 
   });
 
   router.delete('/:id/files/:fileId', async (req, res) => {
-    const challenge = await store.getById(paramStr(req.params.id));
-    if (!challenge || !owned(challenge.ownerId)) { res.status(404).json({ error: 'Challenge file not found.' }); return; }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
     const removed = await store.removeFile(
-      paramStr(req.params.id),
+      check.challenge.id,
       paramStr(req.params.fileId)
     );
     if (!removed) {

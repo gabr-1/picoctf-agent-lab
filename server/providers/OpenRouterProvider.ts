@@ -791,6 +791,7 @@ export class OpenRouterProvider implements ModelProvider {
           prompt_tokens?: unknown;
           completion_tokens?: unknown;
           total_tokens?: unknown;
+          cost?: unknown;
         };
       };
 
@@ -863,6 +864,11 @@ export class OpenRouterProvider implements ModelProvider {
                 : {}),
               ...(typeof body.usage.total_tokens === 'number'
                 ? { totalTokens: body.usage.total_tokens }
+                : {}),
+              ...(typeof body.usage.cost === 'number' &&
+              Number.isFinite(body.usage.cost) &&
+              body.usage.cost >= 0
+                ? { costUsd: body.usage.cost }
                 : {}),
             }
           : undefined;

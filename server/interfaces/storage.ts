@@ -14,7 +14,6 @@ export interface StoredFileInput {
 export interface ChallengeStore {
   readonly driverName: string;
   init(): Promise<void>;
-  adoptOwnerless(ownerId: string): Promise<number>;
   list(): Promise<Challenge[]>;
   getById(id: string): Promise<Challenge | null>;
   create(input: ChallengeCreateInput): Promise<Challenge>;
@@ -27,4 +26,7 @@ export interface ChallengeStore {
     fileId: string
   ): Promise<{ file: ChallengeFile; absolutePath: string } | null>;
   resolveWorkspacePath(challengeId: string): Promise<string | null>;
+  adoptLegacyChallenge?(challengeId: string, localOwnerId: string): Promise<Challenge | null>;
+  adoptLegacyChallengesForLocalOwner?(localOwnerId: string): Promise<number>;
 }
+

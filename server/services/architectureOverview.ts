@@ -36,33 +36,33 @@ export function getArchitectureOverview(
   sandboxPolicy: SandboxPolicy
 ): ArchitectureOverviewResponse {
   return {
-    stage: 'Stage 2 — Integrated Educational Linux Terminal & Isolated Workspaces',
+    stage: 'Stage 4 — Multi-Agent Orchestration, Specialist Triage & Evidence Verification',
     persistence: {
       driver: store.driverName,
-      durableAcrossRestarts: false,
+      durableAcrossRestarts: true,
     },
     providers: registry.listProviderSummaries(),
     models: registry.listPublicModels(),
     agentRoles: [
       {
-        role: 'Router',
-        purpose: 'Selects an appropriate free-first model based on challenge category and artifacts.',
-        status: 'planned',
+        role: 'Intelligent Model Router',
+        purpose: 'Selects an appropriate free-first model based on challenge category, capabilities, and context estimate.',
+        status: 'active',
       },
       {
-        role: 'Planner & Analyst',
-        purpose: 'Breaks authorized CTF problems into verifiable educational investigation steps.',
-        status: 'planned',
+        role: 'Coordinator & Specialist Grid',
+        purpose: 'Dispatches Challenge, Forensics, Reverse Engineering, Crypto, and Web analysts with bounded concurrency.',
+        status: 'active',
       },
       {
-        role: 'Command Proposer',
-        purpose: 'Suggests workspace commands queued for explicit human approval before execution.',
-        status: 'planned',
+        role: 'Verification Analyst',
+        purpose: 'Independently audits prior findings against workspace artifacts and flags contradictions.',
+        status: 'active',
       },
       {
-        role: 'Independent Verifier',
-        purpose: 'Validates candidate flags and reproduction steps independently from solver proposals.',
-        status: 'planned',
+        role: 'Human-Approved Command Proposer',
+        purpose: 'Surfaces read-only command suggestions for manual inspection; autonomous execution remains disabled.',
+        status: 'active',
       },
     ],
     sandboxPolicy: {

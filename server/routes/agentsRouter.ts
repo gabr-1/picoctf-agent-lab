@@ -1,11 +1,18 @@
 import express from 'express';
-import type { AgentAnalyzeRequest } from '../../shared/types.js';
+import type { AgentAnalyzeRequest, CreateAgentRunRequest } from '../../shared/types.js';
 import { redactProviderSecrets } from '../providers/OpenRouterProvider.js';
-import type { TerminalAccessController } from '../security/terminalAccessControl.js';
+import {
+  getRequestTerminalAuth,
+  type TerminalAccessController,
+} from '../security/terminalAccessControl.js';
 import { AgentAnalysisError, type AgentAnalysisService } from '../services/AgentAnalysisService.js';
-import type { AgentOrchestratorService } from '../services/AgentOrchestratorService.js';
+import {
+  AgentOrchestrationError,
+  type AgentOrchestratorService,
+} from '../services/AgentOrchestratorService.js';
 
 const SAFE_CHALLENGE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const ALLOWED_BODY_KEYS = new Set([
   'challengeId',
   'modelChoice',
@@ -13,11 +20,24 @@ const ALLOWED_BODY_KEYS = new Set([
   'includeFiles',
   'maxOutputTokens',
 ]);
+const ALLOWED_RUN_BODY_KEYS = new Set([
+  'challengeId',
+  'modelChoice',
+  'userPrompt',
+  'includeFiles',
+  'maxOutputTokens',
+  'allowDuplicate',
+]);
 
 export interface AgentsRouterOptions {
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
   allowPaidTiers?: boolean;
+  orchestratorService?: AgentOrchestratorService;
+}
+
+function paramStr(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 }
 
 function validateAnalyzeRequest(
@@ -97,12 +117,52 @@ function validateAnalyzeRequest(
   };
 }
 
+function validateCreateRunRequest(
+  raw: unknown
+): { ok: true; data: CreateAgentRunRequest } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_RUN_BODY_KEYS.has(key)) {
+      return { ok: false, error: `Unsupported field "${key}" in orchestration run request.` };
+    }
+  }
+
+  const base = validateAnalyzeRequest({
+    ...(obj.challengeId !== undefined ? { challengeId: obj.challengeId } : {}),
+    ...(obj.modelChoice !== undefined ? { modelChoice: obj.modelChoice } : {}),
+    ...(obj.userPrompt !== undefined ? { userPrompt: obj.userPrompt } : {}),
+    ...(obj.includeFiles !== undefined ? { includeFiles: obj.includeFiles } : {}),
+    ...(obj.maxOutputTokens !== undefined ? { maxOutputTokens: obj.maxOutputTokens } : {}),
+  });
+  if (!base.ok) {
+    return base;
+  }
+
+  let allowDuplicate = false;
+  if (obj.allowDuplicate !== undefined) {
+    if (typeof obj.allowDuplicate !== 'boolean') {
+      return { ok: false, error: 'allowDuplicate must be a boolean.' };
+    }
+    allowDuplicate = obj.allowDuplicate;
+  }
+
+  return {
+    ok: true,
+    data: {
+      ...base.data,
+      allowDuplicate,
+    },
+  };
+}
+
 export function createAgentsRouter(
   analysisService: AgentAnalysisService,
   accessController: TerminalAccessController,
-  options: AgentsRouterOptions = {},
-  orchestrator?: AgentOrchestratorService,
-  localOwnerId = 'local-dev'
+  options: AgentsRouterOptions = {}
 ): express.Router {
   const router = express.Router();
   const maxRequests = options.rateLimitMax ?? 10;
@@ -111,76 +171,9 @@ export function createAgentsRouter(
 
   router.use(accessController.requireHttpAuth);
 
-  const publicRun = (run: NonNullable<ReturnType<AgentOrchestratorService['getRun']>>) => ({
-    id: run.id,
-    challengeId: run.challengeId,
-    state: run.state,
-    request: run.request,
-    task: run.task,
-    createdAt: run.createdAt,
-    updatedAt: run.updatedAt,
-    ...(run.startedAt ? { startedAt: run.startedAt } : {}),
-    ...(run.completedAt ? { completedAt: run.completedAt } : {}),
-    ...(run.result ? { result: run.result } : {}),
-    attempts: run.attempts,
-    ...(run.error ? { error: run.error } : {}),
-    ...(run.recoveryNote ? { recoveryNote: run.recoveryNote } : {}),
-  });
-
-  if (orchestrator) {
-    router.post('/runs', async (req, res) => {
-      const rawBody = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body as Record<string, unknown> : req.body;
-      const body = rawBody && typeof rawBody === 'object' ? rawBody as Record<string, unknown> : {};
-      const validated = validateAnalyzeRequest(Object.fromEntries(Object.entries(body).filter(([key]) => key !== 'idempotencyKey')));
-      if (!validated.ok) { res.status(400).json({ error: validated.error }); return; }
-      const idempotencyKey = req.header('Idempotency-Key') ?? (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined);
-      if (Object.keys(body).some((key) => key !== 'idempotencyKey' && !ALLOWED_BODY_KEYS.has(key))) {
-        res.status(400).json({ error: 'Unsupported field in run request.' }); return;
-      }
-      if (idempotencyKey && (idempotencyKey.length < 1 || idempotencyKey.length > 128)) {
-        res.status(400).json({ error: 'Idempotency key must be 1 to 128 characters.' }); return;
-      }
-      try {
-        const created = await orchestrator.createRun({ ...validated.data, idempotencyKey });
-        res.status(created.duplicate ? 200 : 202).json({ run: publicRun(created.run), duplicate: created.duplicate });
-      } catch (err) {
-        if (err instanceof AgentAnalysisError) { res.status(err.statusCode).json({ error: err.message }); return; }
-        res.status(500).json({ error: 'Unable to create analysis run.' });
-      }
-    });
-
-    router.get('/runs', (req, res) => {
-      const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
-      const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
-        res.status(400).json({ error: 'Pagination requires limit 1–100 and offset 0–100000.' }); return;
-      }
-      const page = orchestrator.listRuns(limit, offset);
-      res.json({ ...page, runs: page.runs.map(publicRun) });
-    });
-
-    router.get('/runs/:runId', (req, res) => {
-      const run = orchestrator.getRun(req.params.runId);
-      if (!run) { res.status(404).json({ error: 'Run not found.' }); return; }
-      res.json({ run: publicRun(run), usage: orchestrator.getUsage(run.id) });
-    });
-
-    router.post('/runs/:runId/cancel', async (req, res) => {
-      if (req.body && Object.keys(req.body).length > 0) { res.status(400).json({ error: 'Cancel request body must be empty.' }); return; }
-      const run = await orchestrator.cancelRun(req.params.runId);
-      if (!run) { res.status(404).json({ error: 'Run not found.' }); return; }
-      res.json({ run: publicRun(run) });
-    });
-  }
-
-  router.post('/analyze', async (req, res) => {
-    const validated = validateAnalyzeRequest(req.body);
-    if (!validated.ok) {
-      res.status(400).json({ error: validated.error });
-      return;
-    }
-
-    const bucketKey = `${localOwnerId}:${req.ip || 'local'}`;
+  function enforceRateLimit(req: express.Request, res: express.Response): boolean {
+    const auth = getRequestTerminalAuth(req);
+    const bucketKey = `${auth.ownerId}:${req.ip || 'local'}`;
     const now = Date.now();
     const recent = (requestBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
     if (recent.length >= maxRequests) {
@@ -190,11 +183,25 @@ export function createAgentsRouter(
       res.status(429).json({
         error: 'AI analysis rate limit exceeded. Please wait before retrying.',
       });
-      return;
+      return false;
     }
     recent.push(now);
     requestBuckets.set(bucketKey, recent);
+    return true;
+  }
 
+  router.post('/analyze', async (req, res) => {
+    const validated = validateAnalyzeRequest(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    if (!enforceRateLimit(req, res)) {
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
     const abortController = new AbortController();
     const handleClose = () => {
       if (!res.writableEnded) {
@@ -206,7 +213,7 @@ export function createAgentsRouter(
     try {
       const result = await analysisService.analyzeChallenge({
         challengeId: validated.data.challengeId,
-        ownerId: localOwnerId,
+        ownerId: auth.ownerId,
         modelChoice: validated.data.modelChoice,
         userPrompt: validated.data.userPrompt,
         includeFiles: validated.data.includeFiles,
@@ -231,6 +238,137 @@ export function createAgentsRouter(
       res.status(502).json({ error: safeMessage });
     } finally {
       res.off('close', handleClose);
+    }
+  });
+
+  // ===== STAGE 4: MULTI-AGENT ORCHESTRATION RUN ENDPOINTS =====
+
+  router.post('/runs', async (req, res) => {
+    const orchestrator = options.orchestratorService;
+    if (!orchestrator) {
+      res.status(503).json({ error: 'Multi-agent orchestration service is not configured.' });
+      return;
+    }
+
+    const validated = validateCreateRunRequest(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    if (!enforceRateLimit(req, res)) {
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    try {
+      const run = await orchestrator.startInvestigationRun({
+        challengeId: validated.data.challengeId,
+        auth,
+        modelChoice: validated.data.modelChoice,
+        userPrompt: validated.data.userPrompt,
+        includeFiles: validated.data.includeFiles,
+        maxOutputTokens: validated.data.maxOutputTokens,
+        allowDuplicate: validated.data.allowDuplicate,
+        allowPaidTiers: options.allowPaidTiers,
+      });
+      res.status(202).json({ run });
+    } catch (err) {
+      if (err instanceof AgentOrchestrationError) {
+        res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
+        return;
+      }
+      const safeMessage = redactProviderSecrets(
+        err instanceof Error ? err.message : 'Unable to start multi-agent orchestration run.'
+      );
+      res.status(500).json({ error: safeMessage });
+    }
+  });
+
+  router.get('/runs', async (req, res) => {
+    const orchestrator = options.orchestratorService;
+    if (!orchestrator) {
+      res.status(503).json({ error: 'Multi-agent orchestration service is not configured.' });
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    const challengeId =
+      typeof req.query.challengeId === 'string' && req.query.challengeId.trim()
+        ? req.query.challengeId.trim()
+        : undefined;
+    if (challengeId && !SAFE_CHALLENGE_ID_REGEX.test(challengeId)) {
+      res.status(400).json({ error: 'Invalid challengeId filter.' });
+      return;
+    }
+
+    const limit =
+      typeof req.query.limit === 'string' && Number.isFinite(Number(req.query.limit))
+        ? Math.floor(Number(req.query.limit))
+        : 20;
+    const offset =
+      typeof req.query.offset === 'string' && Number.isFinite(Number(req.query.offset))
+        ? Math.floor(Number(req.query.offset))
+        : 0;
+
+    const list = await orchestrator.listRuns({
+      ownerId: auth.ownerId,
+      challengeId,
+      limit,
+      offset,
+    });
+    res.json(list);
+  });
+
+  router.get('/runs/:runId', async (req, res) => {
+    const orchestrator = options.orchestratorService;
+    if (!orchestrator) {
+      res.status(503).json({ error: 'Multi-agent orchestration service is not configured.' });
+      return;
+    }
+
+    const runId = paramStr(req.params.runId);
+    if (!SAFE_RUN_ID_REGEX.test(runId)) {
+      res.status(400).json({ error: 'Invalid run identifier.' });
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    try {
+      const run = await orchestrator.getRunForOwner(runId, auth.ownerId);
+      res.json({ run });
+    } catch (err) {
+      if (err instanceof AgentOrchestrationError) {
+        res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to fetch agent run.' });
+    }
+  });
+
+  router.post('/runs/:runId/cancel', async (req, res) => {
+    const orchestrator = options.orchestratorService;
+    if (!orchestrator) {
+      res.status(503).json({ error: 'Multi-agent orchestration service is not configured.' });
+      return;
+    }
+
+    const runId = paramStr(req.params.runId);
+    if (!SAFE_RUN_ID_REGEX.test(runId)) {
+      res.status(400).json({ error: 'Invalid run identifier.' });
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    try {
+      const run = await orchestrator.cancelRunForOwner(runId, auth.ownerId);
+      res.json({ run });
+    } catch (err) {
+      if (err instanceof AgentOrchestrationError) {
+        res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to cancel agent run.' });
     }
   });
 

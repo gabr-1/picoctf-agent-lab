@@ -1,179 +1,496 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentRunPage, AgentRunRecord, CreateAgentRunInput } from '../interfaces/orchestration.js';
-import type { AgentAnalyzeResponse, RoutingAttemptRecord } from '../../shared/types.js';
+import type {
+  AgentRunLimits,
+  PublicAgentRun,
+} from '../../shared/types.js';
+import type {
+  AgentRun,
+  AgentRunListOptions,
+  AgentRunStore,
+} from '../interfaces/orchestration.js';
 
-const RUNS_SCHEMA_VERSION = 1;
-const MAX_HISTORY = 500;
-const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-export const MAX_ACTIVE_RUNS_PER_INSTALLATION = 2;
-export const MAX_ACTIVE_RUNS_GLOBAL = 5;
-export const MAX_CONCURRENT_MODEL_CALLS_PER_RUN = 2;
-export const MAX_MODEL_CALLS_PER_RUN = 8;
+const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const DEFAULT_MAX_STORED_RUNS = 100;
+export const DEFAULT_MAX_ACTIVE_RUNS_PER_OWNER = 2;
+export const DEFAULT_MAX_GLOBAL_ACTIVE_RUNS = 5;
 
-interface RunFile { schemaVersion: number; runs: AgentRunRecord[] }
+export interface AgentRunManagerOptions {
+  maxStoredRuns?: number;
+  maxActiveRunsPerOwner?: number;
+  maxGlobalActiveRuns?: number;
+}
 
-export class AgentRunManager {
-  private static readonly processActive = new Set<string>();
-  private static readonly processRuns = new Set<string>();
-  private readonly filePath: string;
-  private readonly ownerId: string;
-  private readonly runs = new Map<string, AgentRunRecord>();
-  private readonly controllers = new Map<string, AbortController>();
-  private readonly idempotency = new Map<string, string>();
-  private readonly calls = new Map<string, number>();
-  private readonly activeCalls = new Map<string, number>();
+export function isTerminalRunStatus(status: AgentRun['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+export function toPublicAgentRun(run: AgentRun): PublicAgentRun {
+  return {
+    runId: run.runId,
+    challengeId: run.challengeId,
+    challengeTitle: run.challengeTitle,
+    taskCategory: run.taskCategory,
+    status: run.status,
+    phase: run.phase,
+    requestedModel: run.requestedModel,
+    ...(run.userPrompt !== undefined ? { userPrompt: run.userPrompt } : {}),
+    includeFiles: run.includeFiles,
+    selectedSpecialists: run.selectedSpecialists,
+    skippedSpecialists: run.skippedSpecialists,
+    tasks: run.tasks.map((task) => ({
+      taskId: task.taskId,
+      role: task.role,
+      displayName: task.displayName,
+      status: task.status,
+      selectionReason: task.selectionReason,
+      requestedModel: task.requestedModel,
+      ...(task.selectedModel ? { selectedModel: task.selectedModel } : {}),
+      ...(task.providerId ? { providerId: task.providerId } : {}),
+      ...(task.modelPricingClass ? { modelPricingClass: task.modelPricingClass } : {}),
+      ...(task.routingReason ? { routingReason: task.routingReason } : {}),
+      fallbackUsed: task.fallbackUsed,
+      attempts: task.attempts,
+      ...(task.promptTokens !== undefined ? { promptTokens: task.promptTokens } : {}),
+      ...(task.completionTokens !== undefined ? { completionTokens: task.completionTokens } : {}),
+      ...(task.totalTokens !== undefined ? { totalTokens: task.totalTokens } : {}),
+      ...(task.estimatedPromptTokens !== undefined
+        ? { estimatedPromptTokens: task.estimatedPromptTokens }
+        : {}),
+      ...(task.providerReportedCostUsd !== undefined
+        ? { providerReportedCostUsd: task.providerReportedCostUsd }
+        : {}),
+      ...(task.estimatedCostUsd !== undefined ? { estimatedCostUsd: task.estimatedCostUsd } : {}),
+      ...(task.durationMs !== undefined ? { durationMs: task.durationMs } : {}),
+      ...(task.summary ? { summary: task.summary } : {}),
+      findingsCount: task.findingsCount,
+      ...(task.error ? { error: task.error } : {}),
+      ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+      ...(task.completedAt ? { completedAt: task.completedAt } : {}),
+    })),
+    evidence: run.evidence,
+    contradictions: run.contradictions,
+    events: run.events,
+    limits: run.limits,
+    usageSummary: run.usageSummary,
+    sandboxInventory: run.sandboxInventory,
+    report: run.report,
+    warnings: run.warnings,
+    ...(run.error ? { error: run.error } : {}),
+    createdAt: run.createdAt,
+    ...(run.startedAt ? { startedAt: run.startedAt } : {}),
+    ...(run.completedAt ? { completedAt: run.completedAt } : {}),
+    updatedAt: run.updatedAt,
+  };
+}
+
+function isValidStoredRun(value: unknown): value is AgentRun {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Partial<AgentRun>;
+  return (
+    typeof candidate.runId === 'string' &&
+    SAFE_RUN_ID_REGEX.test(candidate.runId) &&
+    typeof candidate.ownerId === 'string' &&
+    typeof candidate.challengeId === 'string' &&
+    typeof candidate.status === 'string' &&
+    Array.isArray(candidate.tasks) &&
+    Array.isArray(candidate.events)
+  );
+}
+
+/**
+ * Single-process persistent AgentRunStore backed by atomic JSON writes.
+ *
+ * Architectural boundary: Designed explicitly for local single-process installation.
+ * Concurrency caps, serialized write queues, and AbortController tracking operate
+ * within this single Node.js process; cross-process or multi-instance locking is
+ * intentionally out of scope.
+ */
+export class AgentRunManager implements AgentRunStore {
+  private readonly runsDir: string;
+  private readonly dbFilePath: string;
+  private readonly maxStoredRuns: number;
+  private readonly maxActiveRunsPerOwner: number;
+  private readonly maxGlobalActiveRuns: number;
+  private readonly activeAbortControllers = new Map<string, AbortController>();
   private writeQueue: Promise<void> = Promise.resolve();
+  private startupRecoveryWarnings: string[] = [];
 
-  constructor(dataDir: string, ownerId: string) {
-    this.filePath = path.join(path.resolve(dataDir), 'agent-runs.json');
-    this.ownerId = ownerId;
+  constructor(dataDir: string, options: AgentRunManagerOptions = {}) {
+    this.runsDir = path.resolve(dataDir, 'agent-runs');
+    this.dbFilePath = path.join(this.runsDir, 'runs.json');
+    this.maxStoredRuns = Math.max(10, options.maxStoredRuns ?? DEFAULT_MAX_STORED_RUNS);
+    this.maxActiveRunsPerOwner = Math.max(
+      1,
+      options.maxActiveRunsPerOwner ?? DEFAULT_MAX_ACTIVE_RUNS_PER_OWNER
+    );
+    this.maxGlobalActiveRuns = Math.max(
+      1,
+      options.maxGlobalActiveRuns ?? DEFAULT_MAX_GLOBAL_ACTIVE_RUNS
+    );
+  }
+
+  public getDefaultRunLimits(overrides: Partial<AgentRunLimits> = {}): AgentRunLimits {
+    const rawUsd = process.env.MAX_USD_BUDGET_PER_RUN?.trim();
+    let parsedUsd: number | null = null;
+    if (rawUsd) {
+      const n = Number(rawUsd);
+      if (Number.isFinite(n) && n >= 0) {
+        parsedUsd = n;
+      }
+    }
+
+    return {
+      maxActiveRunsPerOwner: overrides.maxActiveRunsPerOwner ?? this.maxActiveRunsPerOwner,
+      maxGlobalActiveRuns: overrides.maxGlobalActiveRuns ?? this.maxGlobalActiveRuns,
+      maxConcurrentModelCallsPerRun: overrides.maxConcurrentModelCallsPerRun ?? 2,
+      maxModelCallsPerRun: overrides.maxModelCallsPerRun ?? 8,
+      maxSpecialistDurationMs: overrides.maxSpecialistDurationMs ?? 45_000,
+      maxRunDurationMs: overrides.maxRunDurationMs ?? 180_000,
+      maxUsdBudgetPerRun:
+        overrides.maxUsdBudgetPerRun !== undefined ? overrides.maxUsdBudgetPerRun : parsedUsd,
+      allowPaidTiers: overrides.allowPaidTiers ?? false,
+    };
   }
 
   public async init(): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    let doc: RunFile;
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || (parsed as RunFile).schemaVersion !== RUNS_SCHEMA_VERSION || !Array.isArray((parsed as RunFile).runs)) {
-        throw new Error('Agent run storage has an unsupported or malformed schema; refusing to overwrite it.');
-      }
-      doc = parsed as RunFile;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      doc = { schemaVersion: RUNS_SCHEMA_VERSION, runs: [] };
-    }
-    for (const record of doc.runs) {
-      if (!record || typeof record.id !== 'string' || typeof record.ownerId !== 'string') continue;
-      if (record.state === 'running' || record.state === 'queued') {
-        record.state = 'failed';
-        record.error = 'Run was interrupted by a server restart.';
-        record.recoveryNote = 'Interrupted work was not resumed automatically.';
-        record.completedAt = new Date().toISOString();
-        record.task = { stage: 'error', message: record.error, progress: 100, updatedAt: record.completedAt };
-      }
-      this.runs.set(record.id, record);
-      if (record.idempotencyKey) this.idempotency.set(`${record.ownerId}:${record.idempotencyKey}`, record.id);
-    }
-    await this.cleanup();
-    await this.persist();
-  }
+    await fs.mkdir(this.runsDir, { recursive: true });
+    this.startupRecoveryWarnings = [];
 
-  private async persist(): Promise<void> {
-    const next = this.writeQueue.then(async () => {
-      const tmp = `${this.filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify({ schemaVersion: RUNS_SCHEMA_VERSION, runs: [...this.runs.values()] }, null, 2), { flag: 'wx', mode: 0o600 });
-      await fs.rename(tmp, this.filePath);
+    await this.enqueueWrite(async () => {
+      const { runs, corrupted } = await this.readAllSafe();
+      if (corrupted) {
+        this.startupRecoveryWarnings.push(
+          'Recovered agent run store from corrupted JSON file; previous unreadable entries could not be parsed.'
+        );
+        await this.writeAll(runs);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      let modified = false;
+
+      const recovered = runs.map((run) => {
+        if (run.status !== 'queued' && run.status !== 'running') {
+          return run;
+        }
+        modified = true;
+        return {
+          ...run,
+          status: 'failed' as const,
+          phase: 'interrupted',
+          error: 'Run interrupted by server restart before completion.',
+          completedAt: now,
+          updatedAt: now,
+          tasks: run.tasks.map((task) =>
+            task.status === 'queued' || task.status === 'pending' || task.status === 'running'
+              ? {
+                  ...task,
+                  status: 'failed' as const,
+                  error: 'Task interrupted by server restart before completion.',
+                  completedAt: now,
+                }
+              : task
+          ),
+          events: [
+            ...run.events,
+            {
+              id: `evt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              timestamp: now,
+              phase: 'recovery',
+              type: 'run_failed' as const,
+              message: 'Run interrupted by server restart before completion and marked failed.',
+            },
+          ],
+        };
+      });
+
+      if (modified) {
+        await this.writeAll(this.enforceRetention(recovered));
+      } else {
+        try {
+          await fs.access(this.dbFilePath);
+        } catch {
+          await this.writeAll([]);
+        }
+      }
     });
-    this.writeQueue = next.catch(() => {});
-    await next;
   }
 
-  private async cleanup(): Promise<void> {
-    const cutoff = Date.now() - RETENTION_MS;
-    const all = [...this.runs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const keep = new Set(all.filter((r) => r.state === 'queued' || r.state === 'running' || Date.parse(r.createdAt) >= cutoff).slice(0, MAX_HISTORY).map((r) => r.id));
-    for (const r of all) if (!keep.has(r.id)) this.runs.delete(r.id);
+  public getStartupWarnings(): string[] {
+    return [...this.startupRecoveryWarnings];
   }
 
-  public async create(input: CreateAgentRunInput): Promise<{ run: AgentRunRecord; duplicate: boolean }> {
-    if (input.ownerId !== this.ownerId) throw new Error('Local owner mismatch.');
-    const idem = input.idempotencyKey ? `${this.ownerId}:${input.idempotencyKey}` : undefined;
-    if (idem) {
-      const existingId = this.idempotency.get(idem);
-      const existing = existingId ? this.runs.get(existingId) : undefined;
-      if (existing) return { run: structuredClone(existing), duplicate: true };
+  public async createRun(run: AgentRun): Promise<AgentRun> {
+    if (!SAFE_RUN_ID_REGEX.test(run.runId)) {
+      throw new Error('Invalid run identifier.');
     }
-    const now = new Date().toISOString();
-    const run: AgentRunRecord = {
-      id: `run_${crypto.randomUUID().replace(/-/g, '')}`,
-      schemaVersion: 1,
-      ownerId: this.ownerId,
-      challengeId: input.challengeId,
-      state: 'queued',
-      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-      request: { modelChoice: input.modelChoice ?? 'auto', userPrompt: input.userPrompt, includeFiles: input.includeFiles !== false, maxOutputTokens: input.maxOutputTokens },
-      task: { stage: 'queued', message: 'Waiting to start analysis.', progress: 0, updatedAt: now },
-      createdAt: now,
-      updatedAt: now,
-      attempts: [],
+
+    await this.enqueueWrite(async () => {
+      const { runs } = await this.readAllSafe();
+      const next = this.enforceRetention([run, ...runs.filter((r) => r.runId !== run.runId)]);
+      await this.writeAll(next);
+    });
+
+    return run;
+  }
+
+  public async reserveRun(params: {
+    run: AgentRun;
+    allowDuplicate?: boolean;
+  }): Promise<{ ok: true; run: AgentRun } | { ok: false; statusCode: number; error: string }> {
+    let outcome:
+      | { ok: true; run: AgentRun }
+      | { ok: false; statusCode: number; error: string } = {
+      ok: true,
+      run: params.run,
     };
-    this.runs.set(run.id, run);
-    if (idem) this.idempotency.set(idem, run.id);
-    this.controllers.set(run.id, new AbortController());
-    this.calls.set(run.id, 0);
-    await this.persist();
-    return { run: structuredClone(run), duplicate: false };
+
+    await this.enqueueWrite(async () => {
+      const { runs } = await this.readAllSafe();
+      const activeRuns = runs.filter(
+        (r) => r.status === 'queued' || r.status === 'running'
+      );
+
+      if (activeRuns.length >= this.maxGlobalActiveRuns) {
+        outcome = {
+          ok: false,
+          statusCode: 429,
+          error: `Global active investigation limit reached (${this.maxGlobalActiveRuns}). Wait for an active run to finish or cancel one.`,
+        };
+        return;
+      }
+
+      const ownerActiveRuns = activeRuns.filter((r) => r.ownerId === params.run.ownerId);
+      if (ownerActiveRuns.length >= this.maxActiveRunsPerOwner) {
+        outcome = {
+          ok: false,
+          statusCode: 429,
+          error: `Per-operator active investigation limit reached (${this.maxActiveRunsPerOwner}). Wait for an active run to complete or cancel one.`,
+        };
+        return;
+      }
+
+      if (!params.allowDuplicate) {
+        const duplicate = ownerActiveRuns.find((r) => r.challengeId === params.run.challengeId);
+        if (duplicate) {
+          outcome = {
+            ok: false,
+            statusCode: 409,
+            error: `An active investigation (${duplicate.runId}) is already running for this challenge. Cancel it or set allowDuplicate=true.`,
+          };
+          return;
+        }
+      }
+
+      const next = this.enforceRetention([params.run, ...runs]);
+      await this.writeAll(next);
+      outcome = { ok: true, run: params.run };
+    });
+
+    return outcome;
   }
 
-  public get(runId: string): AgentRunRecord | null {
-    const run = this.runs.get(runId);
-    return run?.ownerId === this.ownerId ? structuredClone(run) : null;
-  }
-
-  public list(limit = 20, offset = 0): AgentRunPage {
-    const all = [...this.runs.values()].filter((r) => r.ownerId === this.ownerId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { runs: all.slice(offset, offset + limit).map((r) => structuredClone(r)), limit, offset, total: all.length };
-  }
-
-  public getSignal(runId: string): AbortSignal | undefined { return this.controllers.get(runId)?.signal; }
-
-  public async update(runId: string, patch: Partial<Pick<AgentRunRecord, 'state' | 'task' | 'result' | 'error' | 'attempts'>>): Promise<void> {
-    const run = this.runs.get(runId);
-    if (!run || run.ownerId !== this.ownerId) return;
-    Object.assign(run, patch, { updatedAt: new Date().toISOString() });
-    if (patch.state === 'running' && !run.startedAt) run.startedAt = run.updatedAt;
-    if (patch.state && ['completed', 'failed', 'cancelled'].includes(patch.state)) run.completedAt = run.updatedAt;
-    run.task = patch.task ?? { ...run.task, updatedAt: run.updatedAt };
-    await this.persist();
-  }
-
-  public beginModelCall(runId: string): void {
-    const calls = this.calls.get(runId) ?? 0;
-    const active = this.activeCalls.get(runId) ?? 0;
-    const globalActive = AgentRunManager.processActive.size;
-    if (calls >= MAX_MODEL_CALLS_PER_RUN) throw new Error('Run model-call limit reached.');
-    if (active >= MAX_CONCURRENT_MODEL_CALLS_PER_RUN) throw new Error('Run model-call concurrency limit reached.');
-    if (globalActive >= MAX_ACTIVE_RUNS_GLOBAL) throw new Error('Local model-call capacity is full.');
-    this.calls.set(runId, calls + 1);
-    this.activeCalls.set(runId, active + 1);
-    AgentRunManager.processActive.add(`${runId}:${calls}`);
-  }
-
-  public endModelCall(runId: string): void {
-    const active = Math.max(0, (this.activeCalls.get(runId) ?? 1) - 1);
-    this.activeCalls.set(runId, active);
-    const prefix = `${runId}:`;
-    const key = [...AgentRunManager.processActive].find((entry) => entry.startsWith(prefix));
-    if (key) AgentRunManager.processActive.delete(key);
-  }
-
-  public getModelCallCount(runId: string): number { return this.calls.get(runId) ?? 0; }
-
-  public async cancel(runId: string): Promise<AgentRunRecord | null> {
-    const run = this.runs.get(runId);
-    if (!run || run.ownerId !== this.ownerId) return null;
-    if (run.state === 'queued') {
-      this.controllers.get(runId)?.abort();
-      await this.update(runId, { state: 'cancelled', error: 'Run cancelled.' , task: { stage: 'cancelled', message: 'Run cancelled.', progress: run.task.progress, updatedAt: new Date().toISOString() } });
-    } else if (run.state === 'running') {
-      this.controllers.get(runId)?.abort();
+  public async getRun(runId: string): Promise<AgentRun | null> {
+    if (!SAFE_RUN_ID_REGEX.test(runId)) {
+      return null;
     }
-    return this.get(runId);
+    const { runs } = await this.readAllSafe();
+    return runs.find((r) => r.runId === runId) ?? null;
   }
 
-  public async claimRun(runId: string): Promise<boolean> {
-    const activeRuns = [...this.runs.values()].filter((r) => r.state === 'running').length;
-    if (activeRuns >= MAX_ACTIVE_RUNS_PER_INSTALLATION || AgentRunManager.processRuns.size >= MAX_ACTIVE_RUNS_GLOBAL) return false;
-    AgentRunManager.processRuns.add(runId);
-    await this.update(runId, { state: 'running', task: { stage: 'loading_evidence', message: 'Loading authorized challenge evidence.', progress: 10, updatedAt: new Date().toISOString() } });
-    return true;
+  public async listRuns(
+    options: AgentRunListOptions = {}
+  ): Promise<{ runs: AgentRun[]; totalCount: number; filteredCount: number }> {
+    const { runs } = await this.readAllSafe();
+    const ownerScoped = options.ownerId
+      ? runs.filter((r) => r.ownerId === options.ownerId)
+      : runs;
+    const totalCount = ownerScoped.length;
+
+    const filtered = ownerScoped.filter((r) => {
+      if (options.challengeId && r.challengeId !== options.challengeId) return false;
+      if (options.status && r.status !== options.status) return false;
+      return true;
+    });
+
+    filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const limit = Math.max(1, Math.min(100, options.limit ?? 20));
+    const offset = Math.max(0, options.offset ?? 0);
+    const paged = filtered.slice(offset, offset + limit);
+
+    return {
+      runs: paged,
+      totalCount,
+      filteredCount: filtered.length,
+    };
   }
 
-  public releaseRun(runId: string): void { AgentRunManager.processRuns.delete(runId); }
+  public async updateRun(
+    runId: string,
+    updater: (current: AgentRun) => AgentRun
+  ): Promise<AgentRun | null> {
+    if (!SAFE_RUN_ID_REGEX.test(runId)) {
+      return null;
+    }
 
-  public destroyController(runId: string): void { this.controllers.delete(runId); this.calls.delete(runId); this.activeCalls.delete(runId); }
-  public async flush(): Promise<void> { await this.writeQueue; }
+    let updated: AgentRun | null = null;
+    await this.enqueueWrite(async () => {
+      const { runs } = await this.readAllSafe();
+      const index = runs.findIndex((r) => r.runId === runId);
+      if (index === -1) {
+        return;
+      }
+      const nextRun = updater(runs[index]);
+      runs[index] = {
+        ...nextRun,
+        updatedAt: new Date().toISOString(),
+      };
+      updated = runs[index];
+      await this.writeAll(runs);
+    });
+
+    return updated;
+  }
+
+  public async countActiveRuns(
+    ownerId?: string
+  ): Promise<{ globalActive: number; ownerActive: number }> {
+    const { runs } = await this.readAllSafe();
+    const active = runs.filter((r) => r.status === 'queued' || r.status === 'running');
+    return {
+      globalActive: active.length,
+      ownerActive: ownerId ? active.filter((r) => r.ownerId === ownerId).length : active.length,
+    };
+  }
+
+  public registerAbortController(runId: string, controller: AbortController): void {
+    this.activeAbortControllers.set(runId, controller);
+  }
+
+  public unregisterAbortController(runId: string): void {
+    this.activeAbortControllers.delete(runId);
+  }
+
+  public isAbortRequested(runId: string): boolean {
+    return this.activeAbortControllers.get(runId)?.signal.aborted === true;
+  }
+
+  public async cancelRun(
+    runId: string,
+    actorOwnerId: string
+  ): Promise<{ ok: true; run: AgentRun } | { ok: false; statusCode: number; error: string }> {
+    if (!SAFE_RUN_ID_REGEX.test(runId)) {
+      return { ok: false, statusCode: 404, error: 'Agent run not found.' };
+    }
+
+    const existing = await this.getRun(runId);
+    if (!existing) {
+      return { ok: false, statusCode: 404, error: 'Agent run not found.' };
+    }
+    if (existing.ownerId !== actorOwnerId) {
+      return { ok: false, statusCode: 403, error: 'Cross-user agent run access denied.' };
+    }
+    if (isTerminalRunStatus(existing.status)) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: `Agent run is already in terminal state "${existing.status}".`,
+      };
+    }
+
+    const controller = this.activeAbortControllers.get(runId);
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+
+    const now = new Date().toISOString();
+    const updated = await this.updateRun(runId, (current) => {
+      if (isTerminalRunStatus(current.status)) {
+        return current;
+      }
+      return {
+        ...current,
+        status: 'cancelled',
+        phase: 'cancelled',
+        error: 'Investigation cancelled by operator.',
+        completedAt: now,
+        tasks: current.tasks.map((task) =>
+          task.status === 'queued' || task.status === 'pending' || task.status === 'running'
+            ? {
+                ...task,
+                status: 'cancelled',
+                error: 'Cancelled by operator.',
+                completedAt: now,
+              }
+            : task
+        ),
+        events: [
+          ...current.events,
+          {
+            id: `evt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            timestamp: now,
+            phase: 'cancelled',
+            type: 'run_cancelled',
+            message: 'Investigation run cancelled; abort signal propagated to active model requests.',
+          },
+        ],
+      };
+    });
+
+    if (!updated) {
+      return { ok: false, statusCode: 404, error: 'Agent run not found.' };
+    }
+    return { ok: true, run: updated };
+  }
+
+  private enforceRetention(runs: AgentRun[]): AgentRun[] {
+    if (runs.length <= this.maxStoredRuns) {
+      return runs;
+    }
+    const active = runs.filter((r) => !isTerminalRunStatus(r.status));
+    const terminal = runs
+      .filter((r) => isTerminalRunStatus(r.status))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const terminalLimit = Math.max(0, this.maxStoredRuns - active.length);
+    return [...active, ...terminal.slice(0, terminalLimit)].sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  private async readAllSafe(): Promise<{ runs: AgentRun[]; corrupted: boolean }> {
+    try {
+      const raw = await fs.readFile(this.dbFilePath, 'utf-8');
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return { runs: [], corrupted: true };
+      }
+      const valid = parsed.filter(isValidStoredRun);
+      return { runs: valid, corrupted: valid.length !== parsed.length };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return { runs: [], corrupted: false };
+      }
+      return { runs: [], corrupted: true };
+    }
+  }
+
+  private async writeAll(runs: AgentRun[]): Promise<void> {
+    await fs.mkdir(this.runsDir, { recursive: true });
+    const tmpPath = `${this.dbFilePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(runs, null, 2), 'utf-8');
+    await fs.rename(tmpPath, this.dbFilePath);
+  }
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.then(task);
+    this.writeQueue = next.catch(() => {});
+    return next;
+  }
 }

@@ -8,7 +8,7 @@
     "start": "tsx server.ts",
     "build": "tsc --noEmit && vite build",
     "lint": "tsc --noEmit && eslint src server shared server.ts",
-    "test": "tsx --test server/terminal/terminal.test.ts server/providers/models.test.ts server/services/routing.test.ts"
+    "test": "tsx --test server/terminal/terminal.test.ts server/providers/models.test.ts server/services/routing.test.ts server/services/orchestration.test.ts server/services/stage4f.acceptance.test.ts server/services/stage5a.intelligence.test.ts server/services/stage5b.evidence.test.ts server/services/stage5c.learning.test.ts server/services/stage5d.verification.test.ts server/services/stage5e.ui.test.ts"
   },
   "dependencies": {
     "@eslint/js": "^10.0.1",

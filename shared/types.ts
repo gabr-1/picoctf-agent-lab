@@ -214,7 +214,7 @@ export interface ArchitectureOverviewResponse {
   agentRoles: Array<{
     role: string;
     purpose: string;
-    status: 'planned';
+    status: 'planned' | 'active';
   }>;
   sandboxPolicy: SandboxPolicySummary;
 }
@@ -309,37 +309,615 @@ export interface AgentAnalyzeResponse {
   analyzedAt: string;
 }
 
-export type AgentRunState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export interface AgentRunTaskStatus {
-  stage: string;
-  message: string;
-  progress: number;
-  updatedAt: string;
+// ===== STAGE 4: MULTI-AGENT ORCHESTRATION SHARED CONTRACTS =====
+
+export const ORCHESTRATION_RUN_STATUSES = [
+  'queued',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+] as const;
+
+export type OrchestrationRunStatus = (typeof ORCHESTRATION_RUN_STATUSES)[number];
+
+export const AGENT_TASK_STATUSES = [
+  'queued',
+  'pending',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+  'timed_out',
+] as const;
+
+export type AgentTaskStatus = (typeof AGENT_TASK_STATUSES)[number];
+
+export const SPECIALIST_ROLE_IDS = [
+  'challenge_analyst',
+  'digital_forensics_analyst',
+  'reverse_engineering_analyst',
+  'cryptography_analyst',
+  'web_challenge_analyst',
+  'verification_analyst',
+] as const;
+
+export type SpecialistRoleId = (typeof SPECIALIST_ROLE_IDS)[number];
+
+export type EvidenceKind = 'observation' | 'hypothesis' | 'verification' | 'unresolved_question';
+
+export type EvidenceConfidenceLevel = 'low' | 'medium' | 'high';
+
+export type EvidenceSourceType =
+  | 'challenge_field'
+  | 'workspace_file'
+  | 'terminal_history'
+  | 'specialist_finding';
+
+export interface EvidenceSourceRef {
+  sourceType: EvidenceSourceType;
+  refId: string;
+  label: string;
+  sha256Prefix?: string;
+  excerpt?: string;
 }
-export interface AgentRunSummary {
-  id: string;
-  challengeId: string;
-  state: AgentRunState;
-  request: Pick<AgentAnalyzeRequest, 'modelChoice' | 'userPrompt' | 'includeFiles' | 'maxOutputTokens'>;
-  task: AgentRunTaskStatus;
-  createdAt: string;
-  updatedAt: string;
-  startedAt?: string;
-  completedAt?: string;
-  result?: AgentAnalyzeResponse;
-  attempts: RoutingAttemptRecord[];
-  error?: string;
-  recoveryNote?: string;
-}
-export interface ModelUsageEventView {
+
+export interface SharedEvidenceItem {
   id: string;
   runId: string;
-  providerId: string;
-  modelId: string;
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  providerReportedCostUsd?: number;
-  estimatedCostUsd?: number;
-  timestamp: string;
+  challengeId: string;
+  specialistRole: SpecialistRoleId;
+  taskId: string;
+  kind: EvidenceKind;
+  claim: string;
+  confidence: EvidenceConfidenceLevel;
+  confidenceBasis: string;
+  sources: EvidenceSourceRef[];
+  verifiedByTaskIds: string[];
+  duplicateOfId?: string;
+  contradictsIds: string[];
+  createdAt: string;
 }
+
+export interface ContradictionRecord {
+  id: string;
+  itemAId: string;
+  itemBId: string;
+  summary: string;
+  detectedAt: string;
+  resolved: boolean;
+  resolutionNote?: string;
+}
+
+export interface InvestigationEvent {
+  id: string;
+  timestamp: string;
+  phase: string;
+  type:
+    | 'run_queued'
+    | 'run_started'
+    | 'coordinator_plan'
+    | 'specialist_started'
+    | 'specialist_completed'
+    | 'specialist_failed'
+    | 'specialist_skipped'
+    | 'evidence_recorded'
+    | 'contradiction_detected'
+    | 'verification_started'
+    | 'verification_completed'
+    | 'command_recommended'
+    | 'budget_warning'
+    | 'run_completed'
+    | 'run_failed'
+    | 'run_cancelled';
+  specialistRole?: SpecialistRoleId;
+  message: string;
+}
+
+export interface AgentCommandRecommendation {
+  id: string;
+  specialistRole: SpecialistRoleId;
+  command: string;
+  rationale: string;
+  requiresApproval: true;
+  autoExecutionDisabled: true;
+}
+
+export interface AgentRunLimits {
+  maxActiveRunsPerOwner: number;
+  maxGlobalActiveRuns: number;
+  maxConcurrentModelCallsPerRun: number;
+  maxModelCallsPerRun: number;
+  maxSpecialistDurationMs: number;
+  maxRunDurationMs: number;
+  maxUsdBudgetPerRun: number | null;
+  allowPaidTiers: boolean;
+}
+
+export interface AgentTaskSummary {
+  taskId: string;
+  role: SpecialistRoleId;
+  displayName: string;
+  status: AgentTaskStatus;
+  selectionReason: string;
+  requestedModel: string;
+  selectedModel?: string;
+  providerId?: string;
+  modelPricingClass?: ModelTier;
+  routingReason?: string;
+  fallbackUsed: boolean;
+  attempts: RoutingAttemptRecord[];
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  estimatedPromptTokens?: number;
+  providerReportedCostUsd?: number | null;
+  estimatedCostUsd?: number | null;
+  durationMs?: number;
+  summary?: string;
+  findingsCount: number;
+  error?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface ConsolidatedConfidenceAssessment {
+  overallLevel: EvidenceConfidenceLevel;
+  basis: string;
+  verifiedCount: number;
+  supportedCount: number;
+  unverifiedCount: number;
+  contradictionCount: number;
+  unresolvedCount: number;
+}
+
+export interface ConsolidatedInvestigationReport {
+  executiveSummary: string;
+  taskCategory: RoutingTaskCategory;
+  specialistsExecuted: SpecialistRoleId[];
+  specialistsSkipped: Array<{ role: SpecialistRoleId; reason: string }>;
+  verifiedFindings: SharedEvidenceItem[];
+  supportedHypotheses: SharedEvidenceItem[];
+  unverifiedHypotheses: SharedEvidenceItem[];
+  contradictoryEvidence: ContradictionRecord[];
+  unresolvedQuestions: string[];
+  commandRecommendations: AgentCommandRecommendation[];
+  confidenceAssessment: ConsolidatedConfidenceAssessment;
+  generatedAt: string;
+}
+
+export interface PublicModelUsageSummary {
+  runId: string;
+  totalCalls: number;
+  maxCallsBudget: number;
+  actualPromptTokens: number;
+  actualCompletionTokens: number;
+  actualTotalTokens: number;
+  estimatedPromptTokensTotal: number;
+  hasProviderReportedCost: boolean;
+  providerReportedCostUsd: number | null;
+  estimatedCostUsd: number | null;
+  undocumentedPricingCalls: number;
+  usdCeiling: number | null;
+  freeOnlyDefault: boolean;
+  modelsUsed: string[];
+}
+
+export interface SandboxInventorySummary {
+  activeDriver: TerminalDriverKind;
+  networkMode: NetworkPolicyMode;
+  aiCommandExecutionEnabled: false;
+  workspaceFileCount: number;
+  analyzedFiles: AnalyzedChallengeFileSummary[];
+  terminalHistoryCount: number;
+}
+
+export interface PublicAgentRun {
+  runId: string;
+  challengeId: string;
+  challengeTitle: string;
+  taskCategory: RoutingTaskCategory;
+  status: OrchestrationRunStatus;
+  phase: string;
+  requestedModel: string;
+  userPrompt?: string;
+  includeFiles: boolean;
+  selectedSpecialists: SpecialistRoleId[];
+  skippedSpecialists: Array<{ role: SpecialistRoleId; reason: string }>;
+  tasks: AgentTaskSummary[];
+  evidence: SharedEvidenceItem[];
+  contradictions: ContradictionRecord[];
+  events: InvestigationEvent[];
+  limits: AgentRunLimits;
+  usageSummary: PublicModelUsageSummary;
+  sandboxInventory: SandboxInventorySummary;
+  report: ConsolidatedInvestigationReport | null;
+  warnings: string[];
+  error?: string;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface CreateAgentRunRequest {
+  challengeId: string;
+  modelChoice?: string;
+  userPrompt?: string;
+  includeFiles?: boolean;
+  maxOutputTokens?: number;
+  allowDuplicate?: boolean;
+}
+
+export interface CreateAgentRunResponse {
+  run: PublicAgentRun;
+}
+
+export interface ListAgentRunsResponse {
+  runs: PublicAgentRun[];
+  totalCount: number;
+  filteredCount: number;
+  limit: number;
+  offset: number;
+}
+
+// ===== STAGE 5: INTELLIGENT CTF INVESTIGATION & LEARNING CONTRACTS =====
+
+export const STAGE5_CATEGORIES = [
+  'Cryptography',
+  'Digital Forensics',
+  'Reverse Engineering',
+  'Web Security',
+  'General Skills',
+  'Binary Exploitation',
+  'Network Analysis',
+  'Steganography',
+  'Programming',
+  'Miscellaneous',
+  'Insufficient Information',
+] as const;
+
+export type Stage5CategoryLabel = (typeof STAGE5_CATEGORIES)[number];
+
+export const INVESTIGATION_STEP_STATUSES = [
+  'pending',
+  'in_progress',
+  'completed',
+  'skipped',
+  'blocked',
+] as const;
+
+export type InvestigationStepStatus = (typeof INVESTIGATION_STEP_STATUSES)[number];
+
+export interface ChallengeKnownFact {
+  id: string;
+  text: string;
+  provenance: 'challenge_fact' | 'workspace_observation';
+  ref?: string;
+}
+
+export interface ChallengeClassificationResult {
+  primaryCategory: Stage5CategoryLabel;
+  confidence: 'high' | 'medium' | 'low' | 'insufficient_data';
+  rationale: string;
+  alternativeCategories: Stage5CategoryLabel[];
+  insufficientData: boolean;
+}
+
+export interface DifficultyEstimateResult {
+  estimatedDifficulty: ChallengeDifficulty | 'uncertain';
+  isEstimate: true;
+  rationale: string;
+  contributingFactors: string[];
+}
+
+export interface ChallengeProfile {
+  challengeId: string;
+  summary: string;
+  classification: ChallengeClassificationResult;
+  difficultyAssessment: DifficultyEstimateResult;
+  relevantConcepts: string[];
+  subjectAreas: string[];
+  knownInformation: ChallengeKnownFact[];
+  aiHypotheses: string[];
+  unknownInformation: string[];
+  initialQuestions: string[];
+  learningPrerequisites: string[];
+  investigationDirections: string[];
+  generationMode: 'ai_assisted' | 'deterministic_fallback';
+  aiModelUsed?: string;
+  aiUnavailableReason?: string;
+  warnings: string[];
+  generatedAt: string;
+}
+
+export interface InvestigationStep {
+  stepId: string;
+  stepNumber: number;
+  title: string;
+  objective: string;
+  explanation: string;
+  whyItMatters: string;
+  requiredEvidence: string[];
+  expectedObservations: string[];
+  completionCriteria: string;
+  relevantConcepts: string[];
+  estimatedDifficulty: ChallengeDifficulty;
+  status: InvestigationStepStatus;
+  userObservations: string;
+  linkedEvidenceIds: string[];
+  suggestedManualChecks: string[];
+  autoCommandExecutionDisabled: true;
+  adaptedFromEvidence?: boolean;
+  updatedAt: string;
+}
+
+export interface PlanAdaptationEvent {
+  id: string;
+  adaptedAt: string;
+  reason: string;
+  completedStepIds: string[];
+  newUnresolvedQuestions: string[];
+  newHypotheses: string[];
+  addedStepIds: string[];
+  summary: string;
+}
+
+export interface InvestigationPlan {
+  planId: string;
+  challengeId: string;
+  summary: string;
+  steps: InvestigationStep[];
+  recommendedNextStepId: string | null;
+  generationMode: 'ai_assisted' | 'deterministic_fallback';
+  aiModelUsed?: string;
+  aiUnavailableReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChallengeIntelligenceResponse {
+  profile: ChallengeProfile | null;
+  plan: InvestigationPlan | null;
+  adaptations: PlanAdaptationEvent[];
+  aiAvailable: boolean;
+}
+
+export const NOTEBOOK_EVIDENCE_CLASSIFICATIONS = [
+  'verified_finding',
+  'supported_hypothesis',
+  'unverified_hypothesis',
+  'contradictory_evidence',
+  'personal_observation',
+  'unresolved_question',
+] as const;
+
+export type NotebookEvidenceClassification =
+  (typeof NOTEBOOK_EVIDENCE_CLASSIFICATIONS)[number];
+
+export const EVIDENCE_RELATIONSHIP_TYPES = [
+  'supports',
+  'contradicts',
+  'derived_from',
+  'related_to',
+  'verifies',
+] as const;
+
+export type EvidenceRelationshipType = (typeof EVIDENCE_RELATIONSHIP_TYPES)[number];
+
+export interface EvidenceNotebookEntry {
+  id: string;
+  challengeId: string;
+  sourceRunId?: string;
+  sourceTaskId?: string;
+  origin: 'user' | 'specialist_agent' | 'workspace_file' | 'terminal_history';
+  specialistRole?: SpecialistRoleId;
+  classification: NotebookEvidenceClassification;
+  claim: string;
+  notes?: string;
+  confidence: EvidenceConfidenceLevel;
+  confidenceBasis: string;
+  sources: EvidenceSourceRef[];
+  linkedStepIds: string[];
+  linkedHypothesisIds: string[];
+  verifiedByTaskIds: string[];
+  duplicateOfId?: string;
+  contradictsIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EvidenceRelationship {
+  id: string;
+  challengeId: string;
+  fromItemId: string;
+  toItemId: string;
+  relationshipType: EvidenceRelationshipType;
+  rationale: string;
+  createdBy: 'user' | 'system' | SpecialistRoleId;
+  createdAt: string;
+}
+
+export const HYPOTHESIS_STATUSES = [
+  'proposed',
+  'under_investigation',
+  'supported',
+  'contradicted',
+  'unresolved',
+  'rejected',
+] as const;
+
+export type HypothesisStatus = (typeof HYPOTHESIS_STATUSES)[number];
+
+export interface HypothesisRecord {
+  hypothesisId: string;
+  challengeId: string;
+  description: string;
+  supportingEvidenceIds: string[];
+  contradictingEvidenceIds: string[];
+  confidence: EvidenceConfidenceLevel;
+  status: HypothesisStatus;
+  createdBy: 'user' | SpecialistRoleId;
+  rationale?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InvestigationTimelineEntry {
+  id: string;
+  challengeId: string;
+  timestamp: string;
+  source:
+    | 'challenge'
+    | 'agent_run'
+    | 'evidence_notebook'
+    | 'hypothesis'
+    | 'investigation_plan'
+    | 'verification'
+    | 'report';
+  eventType: string;
+  title: string;
+  detail: string;
+  actor: string;
+  relatedId?: string;
+}
+
+export interface EvidenceWorkspaceResponse {
+  items: EvidenceNotebookEntry[];
+  totalCount: number;
+  filteredCount: number;
+  relationships: EvidenceRelationship[];
+  hypotheses: HypothesisRecord[];
+  timeline: InvestigationTimelineEntry[];
+}
+
+export type ProgressiveHintLevel = 1 | 2 | 3 | 4;
+
+export interface RevealedHintRecord {
+  id: string;
+  challengeId: string;
+  level: ProgressiveHintLevel;
+  levelTitle: string;
+  content: string;
+  relatedConcepts: string[];
+  evidenceReferences: string[];
+  generationMode: 'ai_assisted' | 'deterministic_fallback';
+  modelUsed?: string;
+  requestedAt: string;
+}
+
+export interface LearningConversationMessage {
+  id: string;
+  challengeId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  relatedConcepts: string[];
+  evidenceReferences: string[];
+  followUpQuestions: string[];
+  commonMistakes: string[];
+  generationMode?: 'ai_assisted' | 'deterministic_fallback';
+  modelUsed?: string;
+  createdAt: string;
+}
+
+export interface ChallengeLearningState {
+  conceptsExplored: string[];
+  hintsRequestedLevels: ProgressiveHintLevel[];
+  explanationsViewed: number;
+  questionsAnswered: number;
+  conceptsNeedingReview: string[];
+  lastActivityAt: string | null;
+}
+
+export interface AdaptiveLearningStateResponse {
+  challengeId: string;
+  aiAvailable: boolean;
+  aiStatusMessage: string;
+  messages: LearningConversationMessage[];
+  revealedHints: RevealedHintRecord[];
+  learningProgress: ChallengeLearningState;
+  stepsCompletedCount: number;
+  totalStepsCount: number;
+}
+
+export const VERIFICATION_FINDING_STATUSES = [
+  'verified',
+  'supported',
+  'inconclusive',
+  'contradicted',
+  'rejected',
+] as const;
+
+export type VerificationFindingStatus = (typeof VERIFICATION_FINDING_STATUSES)[number];
+
+export interface VerificationFindingEvaluation {
+  evidenceId: string;
+  claim: string;
+  originalClassification: NotebookEvidenceClassification;
+  verdict: VerificationFindingStatus;
+  confidence: EvidenceConfidenceLevel;
+  explanation: string;
+  evidenceUsed: string[];
+  unsupportedAssumptions: string[];
+  alternativeInterpretations: string[];
+  contradictingEvidenceIds: string[];
+  missingEvidence: string[];
+  reproducibilityNote: string;
+  aiAgreementOnlyWarning: boolean;
+}
+
+export interface VerificationAssessment {
+  id: string;
+  challengeId: string;
+  generatedAt: string;
+  generationMode: 'ai_assisted' | 'deterministic_fallback';
+  modelUsed?: string;
+  overallSummary: string;
+  evaluations: VerificationFindingEvaluation[];
+  contradictionsDetected: Array<{
+    itemAId: string;
+    itemBId: string;
+    summary: string;
+  }>;
+  remainingUncertainties: string[];
+  warnings: string[];
+}
+
+export interface ReportReproducibilityRecord {
+  evidenceUsed: string[];
+  analysisPerformed: string[];
+  relevantSteps: string[];
+  expectedObservations: string[];
+  actualObservations: string[];
+  verificationStatus: string;
+  autoCommandExecutionDisabled: true;
+}
+
+export interface SolutionExplanationReport {
+  id: string;
+  challengeId: string;
+  generatedAt: string;
+  verificationId?: string;
+  challengeSummary: string;
+  problemInterpretation: string;
+  relevantConcepts: string[];
+  investigationApproach: string[];
+  importantObservations: string[];
+  evidenceReferences: string[];
+  reasoning: string[];
+  verificationResultsSummary: string;
+  remainingUncertainties: string[];
+  educationalLessons: string[];
+  reproducibility: ReportReproducibilityRecord;
+  solutionVerified: boolean;
+  unverifiedNotice?: string;
+  markdownExport: string;
+}
+
+export interface VerificationAndReportsResponse {
+  assessments: VerificationAssessment[];
+  reports: SolutionExplanationReport[];
+  aiAvailable: boolean;
+}
+
+

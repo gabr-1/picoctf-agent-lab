@@ -18,20 +18,32 @@ import {
   type Challenge,
   type ChallengeStatus,
   type ChallengeUpdateInput,
+  type ModelsCatalogueResponse,
   type PublicModelDescriptor,
   type TerminalHistoryEntry,
   type TerminalStatusResponse,
-  type AgentRunSummary,
-  type ModelUsageEventView,
 } from '@shared/types';
 import { getChallengeFileDownloadUrl } from '@/api/client';
+import { AdaptiveLearningPanel } from '@/components/AdaptiveLearningPanel';
 import { AgentActivityFeed } from '@/components/AgentActivityFeed';
+import { ChallengeIntelligencePanel } from '@/components/ChallengeIntelligencePanel';
+import { EvidenceWorkspacePanel } from '@/components/EvidenceWorkspacePanel';
 import type { ExecutionMode } from '@/components/HeroComposer';
+import { OrchestrationDashboard } from '@/components/OrchestrationDashboard';
+import { VerificationReportPanel } from '@/components/VerificationReportPanel';
 import { WorkspaceTerminalPanel } from '@/components/WorkspaceTerminalPanel';
+
+export type WorkspaceTabId =
+  | 'intelligence'
+  | 'evidence'
+  | 'specialists'
+  | 'learning'
+  | 'verification';
 
 interface ChallengeDetailPanelProps {
   challenge: Challenge;
   architecture: ArchitectureOverviewResponse | null;
+  modelsCatalogue?: ModelsCatalogueResponse | null;
   availableModels?: PublicModelDescriptor[];
   selectedModelDescriptor?: PublicModelDescriptor | null;
   executionMode: ExecutionMode;
@@ -39,10 +51,7 @@ interface ChallengeDetailPanelProps {
   analysisResult?: AgentAnalyzeResponse | null;
   analyzing?: boolean;
   analysisError?: string | null;
-  runs?: AgentRunSummary[];
-  activeRunId?: string | null;
-  runUsage?: ModelUsageEventView[];
-  onCancelRun?: () => void;
+  initialWorkspaceTab?: WorkspaceTabId;
   onAnalyze: (
     challengeId: string,
     modelChoice?: string,
@@ -56,6 +65,14 @@ interface ChallengeDetailPanelProps {
   onUploadFile: (challengeId: string, file: File) => Promise<void>;
   onDeleteFile: (challengeId: string, fileId: string) => Promise<void>;
 }
+
+const WORKSPACE_TABS: Array<{ id: WorkspaceTabId; label: string }> = [
+  { id: 'intelligence', label: 'Intelligence & Plan' },
+  { id: 'evidence', label: 'Evidence & Hypotheses' },
+  { id: 'specialists', label: 'AI Specialists' },
+  { id: 'learning', label: 'Learning & Hints' },
+  { id: 'verification', label: 'Verification & Reports' },
+];
 
 const STATUS_LABELS: Record<ChallengeStatus, string> = {
   unsolved: 'Unsolved',
@@ -72,6 +89,7 @@ function formatBytes(bytes: number): string {
 export function ChallengeDetailPanel({
   challenge,
   architecture,
+  modelsCatalogue = null,
   availableModels,
   selectedModelDescriptor,
   executionMode,
@@ -79,10 +97,7 @@ export function ChallengeDetailPanel({
   analysisResult = null,
   analyzing = false,
   analysisError = null,
-  runs = [],
-  activeRunId,
-  runUsage = [],
-  onCancelRun,
+  initialWorkspaceTab,
   onAnalyze,
   onBack,
   onEdit,
@@ -103,6 +118,15 @@ export function ChallengeDetailPanel({
   const [analysisModelChoice, setAnalysisModelChoice] = useState<string>(selectedModelId || 'auto');
   const [analysisFocusPrompt, setAnalysisFocusPrompt] = useState<string>('');
   const [includeFiles, setIncludeFiles] = useState<boolean>(true);
+  const [activeTab, setActiveTab] = useState<WorkspaceTabId>(
+    initialWorkspaceTab ?? (analyzing || analysisResult ? 'specialists' : 'intelligence')
+  );
+  const [planProgress, setPlanProgress] = useState<{ completed: number; total: number } | null>(
+    null
+  );
+  const [aiViewMode, setAiViewMode] = useState<'orchestration' | 'single'>(
+    analyzing || analysisResult ? 'single' : 'orchestration'
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -127,6 +151,10 @@ export function ChallengeDetailPanel({
     },
     []
   );
+
+  const handlePlanUpdated = useCallback((completed: number, total: number) => {
+    setPlanProgress({ completed, total });
+  }, []);
 
   const handleStatusChange = async (status: ChallengeStatus) => {
     setLocalError(null);
@@ -269,6 +297,14 @@ export function ChallengeDetailPanel({
               <span className="font-mono tabular-nums">{challenge.points} pts</span>
               <span aria-hidden="true">·</span>
               <span>{challenge.source}</span>
+              {planProgress && planProgress.total > 0 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-xs tabular-nums text-teal-300">
+                    {planProgress.completed}/{planProgress.total} plan steps
+                  </span>
+                </>
+              ) : null}
               <span aria-hidden="true">·</span>
               <span className="font-mono text-xs text-slate-500">{challenge.id}</span>
             </div>
@@ -295,8 +331,94 @@ export function ChallengeDetailPanel({
         <p className="mt-5 text-sm leading-relaxed text-slate-300">{challenge.description}</p>
       </section>
 
-      {/* Stage 3B: Server-Side AI Challenge Analysis */}
-      <section className="rounded-2xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-xl sm:p-6">
+      {/* Stage 5 Unified Intelligent CTF Workspace Tabs */}
+      <nav
+        aria-label="Challenge workspace sections"
+        className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/10 bg-[#0b1120]/85 p-1.5"
+      >
+        {WORKSPACE_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            aria-current={activeTab === tab.id ? 'page' : undefined}
+            className={`rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === tab.id
+                ? 'bg-cyan-500/20 text-cyan-200'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </nav>
+
+      {activeTab === 'intelligence' ? (
+        <ChallengeIntelligencePanel
+          challenge={challenge}
+          selectedModelId={analysisModelChoice}
+          onPlanUpdated={handlePlanUpdated}
+        />
+      ) : activeTab === 'evidence' ? (
+        <EvidenceWorkspacePanel challenge={challenge} />
+      ) : activeTab === 'learning' ? (
+        <AdaptiveLearningPanel
+          challenge={challenge}
+          selectedModelId={analysisModelChoice}
+        />
+      ) : activeTab === 'verification' ? (
+        <VerificationReportPanel
+          challenge={challenge}
+          selectedModelId={analysisModelChoice}
+        />
+      ) : (
+        <>
+          {/* AI Investigation Mode Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0b1120]/85 px-4 py-3">
+            <div>
+              <p className="text-xs font-semibold text-white">AI Investigation Workspace</p>
+              <p className="text-[11px] text-slate-400">
+                Switch between Multi-Agent Specialist Orchestration (Stage 4) and Single-Shot Analysis (Stage 3B).
+              </p>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/70 p-1">
+              <button
+                type="button"
+                onClick={() => setAiViewMode('orchestration')}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  aiViewMode === 'orchestration'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Multi-Agent Orchestration
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiViewMode('single')}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  aiViewMode === 'single'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Single-Shot Analysis
+              </button>
+            </div>
+          </div>
+
+          {aiViewMode === 'orchestration' ? (
+            <OrchestrationDashboard
+              challenges={[challenge]}
+          fixedChallengeId={challenge.id}
+          modelsCatalogue={modelsCatalogue}
+          architecture={architecture}
+          defaultModelChoice={selectedModelId}
+        />
+      ) : (
+        <>
+          {/* Stage 3B: Server-Side AI Challenge Analysis */}
+          <section className="rounded-2xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-xl sm:p-6">
         <div className="flex flex-col gap-4 border-b border-white/[0.08] pb-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex items-center gap-2">
@@ -633,11 +755,11 @@ export function ChallengeDetailPanel({
         analysisResult={analysisResult}
         analyzing={analyzing}
         analysisError={analysisError}
-        runs={runs}
-        activeRunId={activeRunId}
-        runUsage={runUsage}
-        onCancelRun={onCancelRun}
       />
+        </>
+      )}
+        </>
+      )}
 
       {/* Files & Notes Grid */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

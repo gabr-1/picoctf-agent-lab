@@ -1,5 +1,7 @@
-import { RefreshCw, Search } from 'lucide-react';
+import { useState } from 'react';
+import { KeyRound, RefreshCw, Search } from 'lucide-react';
 import type { ArchitectureOverviewResponse, ModelsCatalogueResponse } from '@shared/types';
+import { configureOpenRouterApiKey } from '@/api/client';
 
 interface ArchitectureViewProps {
   overview: ArchitectureOverviewResponse | null;
@@ -50,6 +52,29 @@ export function ArchitectureView({
   onModelSearchChange,
   onRefreshModels,
 }: ArchitectureViewProps) {
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [configuringKey, setConfiguringKey] = useState(false);
+  const [keyConfigSuccess, setKeyConfigSuccess] = useState<string | null>(null);
+  const [keyConfigError, setKeyConfigError] = useState<string | null>(null);
+
+  const handleSaveKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!apiKeyInput.trim()) return;
+    setConfiguringKey(true);
+    setKeyConfigSuccess(null);
+    setKeyConfigError(null);
+    try {
+      const res = await configureOpenRouterApiKey(apiKeyInput.trim());
+      setKeyConfigSuccess(res.message || 'API key configured successfully.');
+      setApiKeyInput('');
+      onRefreshModels();
+    } catch (err) {
+      setKeyConfigError(err instanceof Error ? err.message : 'Failed to configure API key.');
+    } finally {
+      setConfiguringKey(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -109,6 +134,61 @@ export function ArchitectureView({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* API Key Configuration Menu */}
+      <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
+        <div className="flex items-center gap-2 border-b border-white/10 pb-4">
+          <KeyRound className="h-4 w-4 text-cyan-300" />
+          <h2 className="font-display text-base font-semibold text-white">
+            API Key Configuration Menu
+          </h2>
+        </div>
+        <p className="mt-2 text-xs text-slate-400">
+          Configure or update your <span className="font-mono text-cyan-300">OPENROUTER_API_KEY</span> securely on the backend without exposing secrets to client bundles or localStorage.
+        </p>
+
+        <form onSubmit={handleSaveKey} className="mt-4 space-y-3">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-300">
+              OpenRouter API Key
+            </label>
+            <input
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder="sk-or-v1-..."
+              maxLength={300}
+              aria-label="OpenRouter API Key input"
+              className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400/60 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-slate-500">
+              Keys are stored securely in backend server memory/env and never logged.
+            </span>
+            <button
+              type="submit"
+              disabled={configuringKey || !apiKeyInput.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-all hover:brightness-110 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {configuringKey ? 'Configuring...' : 'Save & Configure Key'}
+            </button>
+          </div>
+        </form>
+
+        {keyConfigSuccess ? (
+          <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-950/35 px-3 py-2.5 text-xs text-emerald-200">
+            {keyConfigSuccess}
+          </div>
+        ) : null}
+
+        {keyConfigError ? (
+          <div className="mt-3 rounded-lg border border-red-500/30 bg-red-950/35 px-3 py-2.5 text-xs text-red-200">
+            {keyConfigError}
+          </div>
+        ) : null}
       </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -223,8 +303,7 @@ export function ArchitectureView({
           ) : catalogueModels.length === 0 ? (
             <div className="mt-4 rounded-lg border border-white/10 bg-slate-950/70 p-3 text-xs text-slate-400">
               No matching models loaded. Set <code className="text-cyan-300">OPENROUTER_API_KEY</code>{' '}
-              or <code className="text-cyan-300">MODEL_PROVIDER_CONFIG</code> on the backend and
-              refresh the catalogue.
+              or use the API key configuration menu above to configure your key.
             </div>
           ) : (
             <div className="mt-4 max-h-80 divide-y divide-white/5 overflow-y-auto border-t border-white/10">

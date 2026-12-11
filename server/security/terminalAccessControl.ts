@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { NextFunction, Request, Response } from 'express';
+import type { Challenge } from '../../shared/types.js';
 
 const OWNER_ID_REGEX = /^[a-zA-Z0-9_-]{1,48}$/;
 const WS_TICKET_TTL_MS = 30_000;
@@ -18,7 +19,6 @@ export interface TerminalAccessConfig {
   requireOrigin?: boolean;
   nodeEnv?: string;
   signingKey?: Buffer;
-  localOwnerId?: string;
 }
 
 interface WsTicketPayload {
@@ -76,7 +76,6 @@ export class TerminalAccessController {
   private readonly allowedOrigins: Set<string>;
   private readonly requireOrigin: boolean;
   private readonly signingKey: Buffer;
-  private readonly localOwnerId: string;
   private readonly activeWsTickets = new Map<string, number>();
 
   constructor(config: TerminalAccessConfig = {}) {
@@ -108,7 +107,6 @@ export class TerminalAccessController {
     // Ephemeral per-process HMAC key used only for short-lived tickets or scoped dev tokens;
     // never a hardcoded production secret.
     this.signingKey = config.signingKey ?? crypto.randomBytes(32);
-    this.localOwnerId = config.localOwnerId && OWNER_ID_REGEX.test(config.localOwnerId) ? config.localOwnerId : 'local-dev';
   }
 
   public isAuthRequired(): boolean {
@@ -184,12 +182,13 @@ export class TerminalAccessController {
 
     if (bearer) {
       if (this.configuredToken && safeStringEqual(bearer, this.configuredToken)) {
-        return { authenticated: true, ownerId: this.localOwnerId, via: 'bearer-token' };
+        // Server-derived operator identity; never trust client-supplied owner headers
+        return { authenticated: true, ownerId: 'operator', via: 'bearer-token' };
       }
 
       const scopedOwner = this.verifyScopedBearerToken(bearer);
       if (scopedOwner) {
-        return { authenticated: true, ownerId: this.localOwnerId, via: 'scoped-token' };
+        return { authenticated: true, ownerId: scopedOwner, via: 'scoped-token' };
       }
 
       // Invalid credentials are always rejected, even in local dev
@@ -200,7 +199,8 @@ export class TerminalAccessController {
       return null;
     }
 
-    return { authenticated: true, ownerId: this.localOwnerId, via: 'local-dev' };
+    // Local single-user installation identity; never trust client-supplied owner headers
+    return { authenticated: true, ownerId: 'local-dev', via: 'local-dev' };
   }
 
   public issueWsTicket(params: {
@@ -277,7 +277,7 @@ export class TerminalAccessController {
 
       // Single-use consumption
       this.activeWsTickets.delete(payload.nonce);
-      return { authenticated: true, ownerId: this.localOwnerId, via: 'ws-ticket' };
+      return { authenticated: true, ownerId: cleanOwner, via: 'ws-ticket' };
     } catch {
       return null;
     }
@@ -420,3 +420,17 @@ export function getRequestTerminalAuth(req: Request): TerminalAuthContext {
     }
   );
 }
+
+/**
+ * Determines whether an authenticated request may access a challenge workspace.
+ * - Owned challenges require exact server-verified ownerId equality.
+ * - Legacy ownerless challenges are accessible only to the local single-user installation
+ *   identities ('local-dev' or 'bearer-token'), never arbitrary scoped multi-user tokens.
+ */
+export function canAccessChallenge(challenge: Pick<Challenge, 'ownerId'>, auth: TerminalAuthContext): boolean {
+  if (challenge.ownerId) {
+    return challenge.ownerId === auth.ownerId;
+  }
+  return auth.via === 'local-dev' || auth.via === 'bearer-token';
+}
+

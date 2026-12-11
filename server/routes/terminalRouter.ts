@@ -38,6 +38,11 @@ export function createTerminalRouter(
     }
 
     const auth = getRequestTerminalAuth(req);
+    if (challenge.ownerId && challenge.ownerId !== auth.ownerId) {
+      res.status(403).json({ error: 'Cross-user challenge access denied.' });
+      return;
+    }
+
     const ticket = accessController.issueWsTicket({
       ownerId: auth.ownerId,
       challengeId,
@@ -59,6 +64,11 @@ export function createTerminalRouter(
     }
 
     const auth = getRequestTerminalAuth(req);
+    if (challenge.ownerId && challenge.ownerId !== auth.ownerId) {
+      res.status(403).json({ error: 'Cross-user challenge access denied.' });
+      return;
+    }
+
     const history = await terminalService.getHistory(challengeId, auth.ownerId);
     res.json({ history });
   });

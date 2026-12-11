@@ -1,11 +1,12 @@
-import type { ChallengeCategory } from '../../shared/types.js';
+import type { ChallengeCategory, SpecialistRoleId } from '../../shared/types.js';
 
 export type AgentRole =
   | 'router'
   | 'planner'
   | 'analyst'
   | 'command_proposer'
-  | 'verifier';
+  | 'verifier'
+  | SpecialistRoleId;
 
 export interface AgentProposal {
   id: string;
@@ -38,3 +39,4 @@ export interface AgentOrchestrator {
     candidateFlag: string;
   }): Promise<VerificationReport>;
 }
+

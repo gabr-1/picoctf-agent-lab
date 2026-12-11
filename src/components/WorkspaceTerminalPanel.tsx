@@ -1,6 +1,5 @@
-import '@xterm/xterm/css/xterm.css';
-import { FitAddon } from '@xterm/addon-fit';
-import { Terminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
+import type { Terminal } from '@xterm/xterm';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Copy,
@@ -15,7 +14,6 @@ import {
   createTerminalWsTicket,
   fetchTerminalHistory,
   fetchTerminalStatus,
-  setConfiguredAccessToken,
 } from '@/api/client';
 
 interface WorkspaceTerminalPanelProps {
@@ -146,53 +144,65 @@ export function WorkspaceTerminalPanel({
     const container = containerRef.current;
     if (!container || authPromptNeeded) return;
 
-    const term = new Terminal({
-      cursorBlink: true,
-      scrollback: 2000,
-      fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-      fontSize: 13,
-      lineHeight: 1.35,
-      theme: {
-        background: '#0b111a',
-        foreground: '#e2e8f0',
-        cursor: '#38bdf8',
-        selectionBackground: '#1e3a5f',
-        black: '#1e293b',
-        red: '#f87171',
-        green: '#4ade80',
-        yellow: '#fbbf24',
-        blue: '#60a5fa',
-        magenta: '#c084fc',
-        cyan: '#22d3ee',
-        white: '#f8fafc',
-      },
-    });
-
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(container);
-    fitAddon.fit();
-
-    terminalRef.current = term;
-    fitAddonRef.current = fitAddon;
-    lineBufferRef.current = '';
-    historyIdxRef.current = -1;
-    busyRef.current = false;
-
     let cancelled = false;
+    let term: Terminal | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let dataDispose: { dispose: () => void } | null = null;
 
-    const writePrompt = () => {
-      term.write(formatPrompt(cwdRef.current));
-    };
+    const initTerminal = async () => {
+      void import('@xterm/xterm/css/xterm.css');
+      const [{ Terminal: XTerm }, { FitAddon: XTermFitAddon }] = await Promise.all([
+        import('@xterm/xterm'),
+        import('@xterm/addon-fit'),
+      ]);
+      if (cancelled) return;
 
-    const replaceCurrentLine = (nextLine: string) => {
-      const clearLen = lineBufferRef.current.length;
-      if (clearLen > 0) {
-        term.write('\b \b'.repeat(clearLen));
-      }
-      lineBufferRef.current = nextLine;
-      term.write(nextLine);
-    };
+      term = new XTerm({
+        cursorBlink: true,
+        scrollback: 2000,
+        fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontSize: 13,
+        lineHeight: 1.35,
+        theme: {
+          background: '#0b111a',
+          foreground: '#e2e8f0',
+          cursor: '#38bdf8',
+          selectionBackground: '#1e3a5f',
+          black: '#1e293b',
+          red: '#f87171',
+          green: '#4ade80',
+          yellow: '#fbbf24',
+          blue: '#60a5fa',
+          magenta: '#c084fc',
+          cyan: '#22d3ee',
+          white: '#f8fafc',
+        },
+      });
+
+      const fitAddon = new XTermFitAddon();
+      term.loadAddon(fitAddon);
+      term.open(container);
+      fitAddon.fit();
+
+      terminalRef.current = term;
+      fitAddonRef.current = fitAddon;
+      lineBufferRef.current = '';
+      historyIdxRef.current = -1;
+      busyRef.current = false;
+      const activeTerm = term;
+
+      const writePrompt = () => {
+        activeTerm.write(formatPrompt(cwdRef.current));
+      };
+
+      const replaceCurrentLine = (nextLine: string) => {
+        const clearLen = lineBufferRef.current.length;
+        if (clearLen > 0) {
+          activeTerm.write('\b \b'.repeat(clearLen));
+        }
+        lineBufferRef.current = nextLine;
+        activeTerm.write(nextLine);
+      };
 
     const connectSocket = async () => {
       let ticketSuffix = '';
@@ -222,7 +232,7 @@ export function WorkspaceTerminalPanel({
       ws.addEventListener('open', () => {
         setConnectionState('connected');
         fitAddon.fit();
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        ws.send(JSON.stringify({ type: 'resize', cols: activeTerm.cols, rows: activeTerm.rows }));
       });
 
       ws.addEventListener('message', (event) => {
@@ -241,8 +251,8 @@ export function WorkspaceTerminalPanel({
           historyRef.current = msg.historyCommands ?? [];
           historyIdxRef.current = -1;
 
-          term.writeln(`\x1b[1;34mPicoCTF Agent Lab\x1b[0m · ${msg.driverName}`);
-          term.writeln(
+          activeTerm.writeln(`\x1b[1;34mPicoCTF Agent Lab\x1b[0m · ${msg.driverName}`);
+          activeTerm.writeln(
             `Workspace: \x1b[36m${msg.challengeId}\x1b[0m (${msg.virtualCwd}) · Type \x1b[33mhelp\x1b[0m for commands.`
           );
           writePrompt();
@@ -250,16 +260,16 @@ export function WorkspaceTerminalPanel({
         }
 
         if (msg.type === 'clear') {
-          term.clear();
+          activeTerm.clear();
           return;
         }
 
         if (msg.type === 'output') {
           const text = normalizeTerminalText(msg.data);
           if (msg.stream === 'stderr') {
-            term.write(`\x1b[31m${text}\x1b[0m`);
+            activeTerm.write(`\x1b[31m${text}\x1b[0m`);
           } else {
-            term.write(text);
+            activeTerm.write(text);
           }
           return;
         }
@@ -275,7 +285,7 @@ export function WorkspaceTerminalPanel({
 
         if (msg.type === 'error') {
           busyRef.current = false;
-          term.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
+          activeTerm.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
           writePrompt();
         }
       });
@@ -283,7 +293,7 @@ export function WorkspaceTerminalPanel({
       ws.addEventListener('close', () => {
         busyRef.current = false;
         setConnectionState((prev) => (prev === 'error' ? 'error' : 'disconnected'));
-        term.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
+        activeTerm.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
       });
 
       ws.addEventListener('error', () => {
@@ -294,124 +304,127 @@ export function WorkspaceTerminalPanel({
 
     void connectSocket();
 
-    term.attachCustomKeyEventHandler((ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'c') {
-        const selection = term.getSelection();
-        if (selection && navigator.clipboard) {
-          void navigator.clipboard.writeText(selection);
+      activeTerm.attachCustomKeyEventHandler((ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'c') {
+          const selection = activeTerm.getSelection();
+          if (selection && navigator.clipboard) {
+            void navigator.clipboard.writeText(selection);
+          }
+          return false;
         }
-        return false;
-      }
-      return true;
-    });
+        return true;
+      });
 
-    const dataDispose = term.onData((data) => {
-      const activeWs = wsRef.current;
-      if (!activeWs || activeWs.readyState !== WebSocket.OPEN || busyRef.current) {
-        return;
-      }
-
-      // Handle multi-char paste or keystrokes
-      if (data === '\r' || data === '\n') {
-        const command = lineBufferRef.current;
-        term.write('\r\n');
-        lineBufferRef.current = '';
-        historyIdxRef.current = -1;
-
-        if (command.trim().length > 0) {
-          historyRef.current.push(command);
+      dataDispose = activeTerm.onData((data) => {
+        const activeWs = wsRef.current;
+        if (!activeWs || activeWs.readyState !== WebSocket.OPEN || busyRef.current) {
+          return;
         }
 
-        busyRef.current = true;
-        activeWs.send(JSON.stringify({ type: 'command', command }));
-        return;
-      }
-
-      if (data === '\x03') {
-        // Ctrl+C
-        lineBufferRef.current = '';
-        historyIdxRef.current = -1;
-        term.write('^C\r\n');
-        writePrompt();
-        return;
-      }
-
-      if (data === '\x0c') {
-        // Ctrl+L
-        term.clear();
-        writePrompt();
-        term.write(lineBufferRef.current);
-        return;
-      }
-
-      if (data === '\x7f' || data === '\b') {
-        if (lineBufferRef.current.length > 0) {
-          lineBufferRef.current = lineBufferRef.current.slice(0, -1);
-          term.write('\b \b');
-        }
-        return;
-      }
-
-      if (data === '\x1b[A') {
-        // Arrow Up
-        const hist = historyRef.current;
-        if (hist.length === 0) return;
-        const nextIdx =
-          historyIdxRef.current === -1
-            ? hist.length - 1
-            : Math.max(0, historyIdxRef.current - 1);
-        historyIdxRef.current = nextIdx;
-        replaceCurrentLine(hist[nextIdx]);
-        return;
-      }
-
-      if (data === '\x1b[B') {
-        // Arrow Down
-        const hist = historyRef.current;
-        if (historyIdxRef.current === -1) return;
-        if (historyIdxRef.current >= hist.length - 1) {
+        // Handle multi-char paste or keystrokes
+        if (data === '\r' || data === '\n') {
+          const command = lineBufferRef.current;
+          activeTerm.write('\r\n');
+          lineBufferRef.current = '';
           historyIdxRef.current = -1;
-          replaceCurrentLine('');
-        } else {
-          const nextIdx = historyIdxRef.current + 1;
+
+          if (command.trim().length > 0) {
+            historyRef.current.push(command);
+          }
+
+          busyRef.current = true;
+          activeWs.send(JSON.stringify({ type: 'command', command }));
+          return;
+        }
+
+        if (data === '\x03') {
+          // Ctrl+C
+          lineBufferRef.current = '';
+          historyIdxRef.current = -1;
+          activeTerm.write('^C\r\n');
+          writePrompt();
+          return;
+        }
+
+        if (data === '\x0c') {
+          // Ctrl+L
+          activeTerm.clear();
+          writePrompt();
+          activeTerm.write(lineBufferRef.current);
+          return;
+        }
+
+        if (data === '\x7f' || data === '\b') {
+          if (lineBufferRef.current.length > 0) {
+            lineBufferRef.current = lineBufferRef.current.slice(0, -1);
+            activeTerm.write('\b \b');
+          }
+          return;
+        }
+
+        if (data === '\x1b[A') {
+          // Arrow Up
+          const hist = historyRef.current;
+          if (hist.length === 0) return;
+          const nextIdx =
+            historyIdxRef.current === -1
+              ? hist.length - 1
+              : Math.max(0, historyIdxRef.current - 1);
           historyIdxRef.current = nextIdx;
           replaceCurrentLine(hist[nextIdx]);
+          return;
         }
-        return;
-      }
 
-      // Ignore other ANSI escape sequences
-      if (data.startsWith('\x1b')) {
-        return;
-      }
+        if (data === '\x1b[B') {
+          // Arrow Down
+          const hist = historyRef.current;
+          if (historyIdxRef.current === -1) return;
+          if (historyIdxRef.current >= hist.length - 1) {
+            historyIdxRef.current = -1;
+            replaceCurrentLine('');
+          } else {
+            const nextIdx = historyIdxRef.current + 1;
+            historyIdxRef.current = nextIdx;
+            replaceCurrentLine(hist[nextIdx]);
+          }
+          return;
+        }
 
-      // Sanitize pasted text (strip newlines in inline paste)
-      const printable = data.replace(/[\r\n]+/g, ' ');
-      if (printable.length > 0) {
-        lineBufferRef.current += printable;
-        term.write(printable);
-      }
-    });
+        // Ignore other ANSI escape sequences
+        if (data.startsWith('\x1b')) {
+          return;
+        }
 
-    const resizeObserver = new ResizeObserver(() => {
-      fitAddon.fit();
-      const activeWs = wsRef.current;
-      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-        activeWs.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-      }
-    });
-    resizeObserver.observe(container);
+        // Sanitize pasted text (strip newlines in inline paste)
+        const printable = data.replace(/[\r\n]+/g, ' ');
+        if (printable.length > 0) {
+          lineBufferRef.current += printable;
+          activeTerm.write(printable);
+        }
+      });
+
+      resizeObserver = new ResizeObserver(() => {
+        fitAddon.fit();
+        const activeWs = wsRef.current;
+        if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(JSON.stringify({ type: 'resize', cols: activeTerm.cols, rows: activeTerm.rows }));
+        }
+      });
+      resizeObserver.observe(container);
+    };
+
+    void initTerminal();
 
     return () => {
       cancelled = true;
-      resizeObserver.disconnect();
-      dataDispose.dispose();
+      resizeObserver?.disconnect();
+      dataDispose?.dispose();
       const activeWs = wsRef.current;
       if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
         activeWs.close();
       }
       wsRef.current = null;
-      term.dispose();
+      term?.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
@@ -609,7 +622,6 @@ export function WorkspaceTerminalPanel({
           onSubmit={(e) => {
             e.preventDefault();
             if (!authTokenDraft.trim()) return;
-            setConfiguredAccessToken(authTokenDraft.trim());
             setActiveAuthToken(authTokenDraft.trim());
             setAuthPromptNeeded(false);
             setConnectionState('connecting');

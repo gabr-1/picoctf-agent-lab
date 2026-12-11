@@ -108,19 +108,6 @@ export class JsonFileChallengeStore implements ChallengeStore {
     return [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  public async adoptOwnerless(ownerId: string): Promise<number> {
-    if (!/^local_[a-f0-9]{32}$/.test(ownerId)) throw new Error('Invalid local installation owner ID.');
-    let adopted = 0;
-    await this.enqueueWrite(async () => {
-      const items = await this.readAll();
-      for (const item of items) {
-        if (!item.ownerId) { item.ownerId = ownerId; adopted += 1; }
-      }
-      if (adopted > 0) await this.writeAll(items);
-    });
-    return adopted;
-  }
-
   public async getById(id: string): Promise<Challenge | null> {
     if (!SAFE_ID_REGEX.test(id)) {
       return null;
@@ -200,6 +187,65 @@ export class JsonFileChallengeStore implements ChallengeStore {
     });
 
     return updated;
+  }
+
+  public async adoptLegacyChallenge(
+    challengeId: string,
+    localOwnerId: string
+  ): Promise<Challenge | null> {
+    if (!SAFE_ID_REGEX.test(challengeId) || !localOwnerId.trim()) {
+      return null;
+    }
+
+    let adopted: Challenge | null = null;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const index = items.findIndex((item) => item.id === challengeId);
+      if (index === -1) {
+        return;
+      }
+      const current = items[index];
+      // Never silently reassign a challenge that already has an owner
+      if (current.ownerId) {
+        adopted = current;
+        return;
+      }
+      adopted = {
+        ...current,
+        ownerId: localOwnerId.trim(),
+        updatedAt: new Date().toISOString(),
+      };
+      items[index] = adopted;
+      await this.writeAll(items);
+    });
+
+    return adopted;
+  }
+
+  public async adoptLegacyChallengesForLocalOwner(localOwnerId: string): Promise<number> {
+    const cleanOwner = localOwnerId.trim();
+    if (!cleanOwner) return 0;
+
+    let adoptedCount = 0;
+    await this.enqueueWrite(async () => {
+      const items = await this.readAll();
+      const now = new Date().toISOString();
+      const next = items.map((item) => {
+        if (item.ownerId) {
+          return item;
+        }
+        adoptedCount += 1;
+        return {
+          ...item,
+          ownerId: cleanOwner,
+          updatedAt: now,
+        };
+      });
+      if (adoptedCount > 0) {
+        await this.writeAll(next);
+      }
+    });
+    return adoptedCount;
   }
 
   public async delete(id: string): Promise<boolean> {

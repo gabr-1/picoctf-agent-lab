@@ -11,7 +11,6 @@ import type {
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { ModelCompletionMessage } from '../interfaces/models.js';
-import type { ModelAttemptHooks } from './IntelligentModelRouter.js';
 import {
   MAX_COMPLETION_INPUT_CHARS,
   ProviderExecutionError,
@@ -64,14 +63,13 @@ export interface AnalyzeChallengeInput {
   requiredCapabilities?: ModelCapability[];
   requireTools?: boolean;
   signal?: AbortSignal;
-  attemptHooks?: ModelAttemptHooks;
 }
 
-function escapeUntrustedTag(raw: string): string {
+export function escapeUntrustedTag(raw: string): string {
   return raw.replace(/<\/?UNTRUSTED_CHALLENGE_DATA>/gi, '[UNTRUSTED_TAG_ESCAPED]');
 }
 
-function isLikelyTextBuffer(buf: Buffer): boolean {
+export function isLikelyTextBuffer(buf: Buffer): boolean {
   const sampleLen = Math.min(buf.length, 2048);
   let controlCount = 0;
   for (let i = 0; i < sampleLen; i += 1) {
@@ -84,7 +82,7 @@ function isLikelyTextBuffer(buf: Buffer): boolean {
   return sampleLen === 0 || controlCount / sampleLen < 0.05;
 }
 
-function formatBinaryHeaderPreview(buf: Buffer, totalSizeBytes: number): string {
+export function formatBinaryHeaderPreview(buf: Buffer, totalSizeBytes: number): string {
   const slice = buf.subarray(0, 128);
   const hex = Array.from(slice)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -321,8 +319,7 @@ export class AgentAnalysisService {
           temperature: 0.2,
           maxOutputTokens,
         }),
-        input.signal,
-        input.attemptHooks
+        input.signal
       );
 
       const structured = parseStructuredCtfAnalysis(execution.completion.text);
