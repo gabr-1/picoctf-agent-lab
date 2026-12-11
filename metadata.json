@@ -1,5 +1,5 @@
 {
   "name": "picoctf-agent-lab",
-  "description": "Imported starter repository for picoctf-agent-lab.",
+  "description": "PicoCTF Agent Lab — AI-assisted educational CTF challenge workspace and isolated Linux analysis platform.",
   "requestFramePermissions": []
 }
