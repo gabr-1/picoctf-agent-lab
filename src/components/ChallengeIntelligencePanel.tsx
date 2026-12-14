@@ -24,6 +24,7 @@ import {
 interface ChallengeIntelligencePanelProps {
   challenge: Challenge;
   selectedModelId?: string;
+  refreshTrigger?: number;
   onPlanUpdated?: (completedCount: number, totalCount: number) => void;
   initialData?: ChallengeIntelligenceResponse | null;
   initialLoading?: boolean;
@@ -49,6 +50,7 @@ const STEP_STATUS_COLOR: Record<InvestigationStepStatus, string> = {
 export function ChallengeIntelligencePanel({
   challenge,
   selectedModelId = 'auto',
+  refreshTrigger = 0,
   onPlanUpdated,
   initialData = null,
   initialLoading,
@@ -128,7 +130,7 @@ export function ChallengeIntelligencePanel({
     return () => {
       active = false;
     };
-  }, [challenge.id, syncProgressCallback, initialData, initialLoading]);
+  }, [challenge.id, refreshTrigger, syncProgressCallback, initialData, initialLoading]);
 
   const handleGenerateProfileAndPlan = async () => {
     setWorking(true);

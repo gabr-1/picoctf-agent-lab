@@ -96,6 +96,17 @@ export class CommandApprovalStore {
     return out;
   }
 
+  public deleteForChallenge(challengeId: string, ownerId?: string): number {
+    let removed = 0;
+    for (const [id, record] of this.records.entries()) {
+      if (record.challengeId === challengeId && (!ownerId || record.ownerId === ownerId)) {
+        this.records.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   public verifyAndConsumeApproval(input: VerifyApprovalInput): CommandApprovalRecord {
     const record = this.records.get(input.approvalId);
     if (!record) {

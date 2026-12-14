@@ -72,6 +72,18 @@ export class TerminalHistoryStore {
     return toPublicEntry(record);
   }
 
+  public async deleteChallengeHistory(challengeId: string): Promise<void> {
+    if (!SAFE_ID_REGEX.test(challengeId)) {
+      return;
+    }
+    const next = this.writeQueue.then(async () => {
+      const filePath = this.resolveHistoryPath(challengeId);
+      await fs.rm(filePath, { force: true });
+    });
+    this.writeQueue = next.catch(() => {});
+    await next;
+  }
+
   private async readRaw(challengeId: string): Promise<StoredHistoryEntry[]> {
     if (!SAFE_ID_REGEX.test(challengeId)) {
       return [];

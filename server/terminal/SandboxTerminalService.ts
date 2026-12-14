@@ -406,6 +406,21 @@ export class SandboxTerminalService implements TerminalService {
     return expired.length;
   }
 
+  public async cleanupChallengeResources(challengeId: string, ownerId?: string): Promise<void> {
+    const toClose: SandboxSession[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.challengeId === challengeId && (!ownerId || session.ownerId === ownerId)) {
+        toClose.push(session);
+      }
+    }
+    for (const session of toClose) {
+      this.sessions.delete(session.sessionId);
+      await this.activeDriver.closeSession(session).catch(() => {});
+    }
+    this.approvalStore.deleteForChallenge(challengeId, ownerId);
+    await this.historyStore.deleteChallengeHistory(challengeId);
+  }
+
   public async shutdown(): Promise<void> {
     if (this.idleReaper) {
       clearInterval(this.idleReaper);

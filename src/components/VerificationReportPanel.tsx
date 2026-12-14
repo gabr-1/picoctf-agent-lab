@@ -15,9 +15,9 @@ import type {
   VerificationFindingStatus,
 } from '@shared/types';
 import {
+  downloadReportMarkdown,
   fetchVerificationAndReports,
   generateSolutionReport,
-  getReportMarkdownExportUrl,
   runIndependentVerification,
 } from '@/api/client';
 
@@ -347,14 +347,25 @@ export function VerificationReportPanel({
                     <ClipboardCheck className="h-3.5 w-3.5 text-cyan-300" />
                     {copiedReportId === latestReport.id ? 'Copied Markdown' : 'Copy Markdown'}
                   </button>
-                  <a
-                    href={getReportMarkdownExportUrl(challenge.id, latestReport.id)}
-                    download={`${challenge.id}-${latestReport.id}.md`}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      void downloadReportMarkdown(
+                        challenge.id,
+                        latestReport.id,
+                        `${challenge.id}-${latestReport.id}.md`
+                      ).catch((err) => {
+                        setError(
+                          err instanceof Error ? err.message : 'Unable to export Markdown report.'
+                        );
+                      });
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 whitespace-nowrap shrink-0"
                   >
                     <Download className="h-3.5 w-3.5 text-teal-300" />
                     Export .md
-                  </a>
+                  </button>
                 </div>
               </div>
 

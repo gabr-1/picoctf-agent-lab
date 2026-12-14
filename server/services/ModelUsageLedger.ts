@@ -286,6 +286,29 @@ export class ModelUsageLedger implements ModelUsageStore {
     return { ok: true };
   }
 
+  public async deleteByRunIds(runIds: string[], ownerId?: string): Promise<number> {
+    if (runIds.length === 0) {
+      return 0;
+    }
+    const targetIds = new Set(runIds);
+    let removed = 0;
+    await this.enqueueWrite(async () => {
+      const { records } = await this.readAllSafe();
+      const kept = records.filter((r) => {
+        const match = targetIds.has(r.runId) && (!ownerId || r.ownerId === ownerId);
+        if (match) {
+          removed += 1;
+          return false;
+        }
+        return true;
+      });
+      if (removed > 0) {
+        await this.writeAll(kept);
+      }
+    });
+    return removed;
+  }
+
   private async readAllSafe(): Promise<{ records: ModelUsageRecord[]; corrupted: boolean }> {
     try {
       const raw = await fs.readFile(this.dbFilePath, 'utf-8');

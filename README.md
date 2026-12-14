@@ -1,43 +1,50 @@
 # PicoCTF Agent Lab
 
-An educational CTF challenge management workspace and modular foundation for AI-assisted solving, independent verification, and isolated terminal workflows.
+An AI-assisted educational CTF analysis, evidence verification, and isolated Linux workspace platform for authorized CTF practice problems.
 
-> **Authorized Use Only:** This platform is designed exclusively for authorized educational CTF challenges (such as picoCTF practice problems) and isolated training workspaces.
+> **Authorized Use Only:** This platform is intended exclusively for authorized educational CTF challenges (such as picoCTF practice problems) inside isolated per-challenge workspaces. Autonomous AI shell execution (`aiCommandExecutionEnabled: false`, `commandExecutionEnabled: false`) and automatic file patching (`autoApplyDisabled: true`) remain permanently disabled.
 
-## Stage 1 & Stage 2 Scope
+## Implemented Capabilities (Stages 1–6)
 
-- **React + TypeScript + Vite Dashboard:** Manage challenges by category, difficulty, status, and points; track flags and investigation notes.
-- **Integrated Educational Linux Terminal (Stage 2):** `xterm.js` terminal inside each challenge workspace connected via `/ws/terminal`, featuring dark Linux styling, resizing, scrollback, command history, clear screen, copy/paste, and live connection status.
-- **Modular `SandboxDriver` Architecture:**
-  - `PreviewSandboxDriver`: Default in AI Studio preview; operates strictly in-process inside the active challenge's `/workspace` directory without spawning host shells or executing host commands.
-  - `ContainerSandboxDriver`: Ephemeral `--network=none` Docker runner for environments with a live Docker daemon.
-- **Local JSON & File Persistence:** Swappable `ChallengeStore` interface backed by `JsonFileChallengeStore` (`data/challenges.json` and per-challenge directories under `data/workspaces/`).
-- **Dynamic Provider Registry & Future Interfaces:** Typed interfaces for model providers (`free_first` routing without hardcoded unverified model names), multi-agent roles, and human-approved AI execution (AI execution remains disabled until Stage 4).
-- **GitHub Codespaces Ready:** Preconfigured `.devcontainer/devcontainer.json` targeting Node.js 22 and port `3000`.
+- **Stage 1 — Foundation & Persistence:** React + TypeScript + Vite + Tailwind CSS v4 frontend paired with an Express + WebSocket backend on port `3000`, atomic local JSON + workspace file persistence (`data/`), and cascade cleanup on challenge deletion.
+- **Stage 2 — Isolated Educational Terminal:** `xterm.js` workspace shell via `/ws/terminal` with `PreviewSandboxDriver` (in-process confined filesystem, default without Docker) and optional `ContainerSandboxDriver` (`--network=none` ephemeral Docker container when Docker is installed), path confinement, symlink auditing, and command history.
+- **Stage 3 — Dynamic Model Registry & Intelligent Routing:** Live OpenRouter discovery (`free_first` routing default), heuristic context window estimation, rate/context/timeout fallback retry chains, and backend-only `OPENROUTER_API_KEY` handling.
+- **Stage 4 — Multi-Agent Orchestration:** Bounded coordinator + specialist analysts (Challenge, Digital Forensics, Reverse Engineering, Cryptography, Web, Verification), per-run token/cost ledger, contradiction detection, and real-time polling dashboard.
+- **Stage 5 — Challenge Intelligence, Evidence & Verification:** Structured classification and adaptive investigation planner, interactive provenance-tracked Evidence Notebook with auto-synced specialist findings and hypothesis tracking, 4-level progressive hints + Socratic learning tutor, and independent evidence verifier with 10-section Markdown report export.
+- **Stage 6 — Optional OpenCode Workspace Assistant:** Connects optionally to a local `opencode serve` HTTP server (`OPENCODE_SERVER_URL`) or local `opencode` CLI (`OPENCODE_CLI_PATH`), strictly confined to each challenge's `/workspace`, redacting/excluding all process secrets, streaming responses, and staging any proposed file edits as reviewable diffs that require explicit human approval before writing. When OpenCode is unavailable, Stages 1–5 remain fully functional.
 
 ## Project Structure
 
 - `server.ts` — Express + WebSocket HTTP server entry point on port `3000`
-- `shared/types.ts` — Shared TypeScript domain contracts
-- `server/interfaces/` — Modular interfaces for storage, dynamic model providers, agents, and sandboxed terminal services
-- `server/storage/` — `JsonFileChallengeStore` with atomic JSON writes and path confinement checks
-- `server/terminal/` — `SandboxTerminalService`, `PreviewSandboxDriver`, `ContainerSandboxDriver`, `TerminalHistoryStore`, `toolAvailability`, and `terminalWsGateway`
-- `server/providers/` — `ProviderRegistry` for runtime/environment-configured model definitions
-- `server/routes/` — Express routers (`/api/challenges`, `/api/terminal`, `/api/system`)
-- `server/validation/` — Input validation for challenge creation and updates
-- `src/` — React + TypeScript + Tailwind CSS + xterm.js dashboard UI
+- `shared/types.ts` — Shared TypeScript contracts across Stages 1–6
+- `server/providers/` — `OpenRouterProvider` and `ProviderRegistry`
+- `server/terminal/` — `SandboxTerminalService`, `PreviewSandboxDriver`, `ContainerSandboxDriver`, path confinement, and WebSocket gateway
+- `server/services/` — Model router, orchestration engine, intelligence planner, evidence workspace, adaptive tutor, independent verifier, and `OpenCodeService`
+- `server/storage/` — Atomic JSON stores (`JsonFileChallengeStore`, `Stage5WorkspaceStore`, `OpenCodeWorkspaceStore`)
+- `server/routes/` — Protected Express API routers (`/api/challenges`, `/api/models`, `/api/agents`, `/api/intelligence`, `/api/evidence`, `/api/learning`, `/api/verification`, `/api/opencode`, `/api/terminal`, `/api/system`)
+- `src/` — React + TypeScript + Tailwind CSS UI components and in-memory operator auth client
 
 ## Local Setup
 
-1. Install dependencies using npm:
+1. Install dependencies:
    ```bash
    npm install
    ```
-2. Copy `.env.example` to `.env` if customizing ports, storage paths, or backend-only provider credentials:
-   ```bash
-   cp .env.example .env
-   ```
-3. Start the development server on `http://localhost:3000`:
+2. Copy `.env.example` to `.env` (optional; works out-of-the-box for local workspace & deterministic fallback modes):
+   - **Linux / macOS:**
+     ```bash
+     cp .env.example .env
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     Copy-Item .env.example .env
+     ```
+3. Optional environment variables in `.env`:
+   - `OPENROUTER_API_KEY` — Enables live OpenRouter model discovery and AI inference (free-first by default)
+   - `TERMINAL_ACCESS_TOKEN` / `TERMINAL_AUTH_REQUIRED=true` — Enables Bearer token protection across all APIs & terminal WebSockets
+   - `OPENCODE_SERVER_URL` (e.g., `http://127.0.0.1:4096`) or `OPENCODE_CLI_PATH` — Connects Stage 6 to a local `opencode serve` daemon or CLI (`OPENCODE_ENABLED=false` disables probing)
+   - `TERMINAL_DRIVER=container` — Uses ephemeral `--network=none` Docker containers when Docker is running
+4. Start the development server on `http://localhost:3000`:
    ```bash
    npm run dev
    ```
@@ -45,13 +52,7 @@ An educational CTF challenge management workspace and modular foundation for AI-
 ## Available Scripts
 
 - `npm run dev` — Start Express + Vite + WebSocket development server on port `3000`
-- `npm run build` — Type-check with TypeScript and build the Vite frontend into `dist/`
-- `npm run lint` — Run TypeScript type-checking and ESLint across `src/`, `server/`, `shared/`, and `server.ts`
-- `npm test` — Run terminal sandbox, isolation, and WebSocket gateway tests
-- `npm start` — Run the server (`tsx server.ts`; set `NODE_ENV=production` after `npm run build` to serve static `dist/`)
-
-## GitHub Codespaces
-
-1. Open the repository in GitHub Codespaces.
-2. `.devcontainer/devcontainer.json` installs Node.js 22, Python 3.12, and runs `npm install`.
-3. Run `npm run dev` and open the forwarded port `3000`.
+- `npm run build` — Run TypeScript type check and build production assets into `dist/`
+- `npm run lint` — Run TypeScript (`tsc --noEmit`) and ESLint across all workspace files
+- `npm test` — Run all Stage 1–6 automated test suites (`tsx --test`)
+- `npm start` — Run the server (`NODE_ENV=production` serves compiled `dist/` assets)

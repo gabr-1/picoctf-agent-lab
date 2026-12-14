@@ -12,6 +12,19 @@ import {
   validateChallengeCreate,
   validateChallengeUpdate,
 } from '../validation/challengeValidation.js';
+import type { AgentRunManager } from '../services/AgentRunManager.js';
+import type { ModelUsageLedger } from '../services/ModelUsageLedger.js';
+import type { OpenCodeWorkspaceStore } from '../storage/OpenCodeWorkspaceStore.js';
+import type { Stage5WorkspaceStore } from '../storage/Stage5WorkspaceStore.js';
+import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
+
+export interface ChallengesRouterCleanupDeps {
+  stage5Store?: Stage5WorkspaceStore;
+  runManager?: AgentRunManager;
+  usageLedger?: ModelUsageLedger;
+  terminalService?: SandboxTerminalService;
+  openCodeStore?: OpenCodeWorkspaceStore;
+}
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 
@@ -53,7 +66,8 @@ export function createChallengesRouter(
   accessController: TerminalAccessController = new TerminalAccessController({
     authRequired: false,
     nodeEnv: 'development',
-  })
+  }),
+  cleanupDeps: ChallengesRouterCleanupDeps = {}
 ): express.Router {
   const router = express.Router();
 
@@ -122,11 +136,26 @@ export function createChallengesRouter(
       return;
     }
 
-    const deleted = await store.delete(check.challenge.id);
+    const challengeId = check.challenge.id;
+    const deleted = await store.delete(challengeId);
     if (!deleted) {
       res.status(404).json({ error: 'Challenge not found.' });
       return;
     }
+
+    const deletedRunIds = cleanupDeps.runManager
+      ? await cleanupDeps.runManager.deleteByChallenge(challengeId, auth.ownerId)
+      : [];
+
+    await Promise.all([
+      cleanupDeps.stage5Store?.deleteRecord(auth.ownerId, challengeId),
+      cleanupDeps.openCodeStore?.deleteChallengeData(challengeId, auth.ownerId),
+      cleanupDeps.terminalService?.cleanupChallengeResources(challengeId, auth.ownerId),
+      deletedRunIds.length > 0 && cleanupDeps.usageLedger
+        ? cleanupDeps.usageLedger.deleteByRunIds(deletedRunIds, auth.ownerId)
+        : Promise.resolve(0),
+    ]);
+
     res.json({ deleted: true });
   });
 

@@ -1,4 +1,8 @@
-import type { ArchitectureOverviewResponse, TerminalDriverKind } from '../../shared/types.js';
+import type {
+  ArchitectureOverviewResponse,
+  OpenCodeHealthStatus,
+  TerminalDriverKind,
+} from '../../shared/types.js';
 import type { SandboxPolicy } from '../interfaces/terminal.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
@@ -25,6 +29,7 @@ export function buildDefaultSandboxPolicy(
       'OPENROUTER_API_KEY',
       'MODEL_PROVIDER_CONFIG',
       'TERMINAL_ACCESS_TOKEN',
+      'OPENCODE_API_KEY',
     ],
     resourceLimits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
   };
@@ -33,10 +38,11 @@ export function buildDefaultSandboxPolicy(
 export function getArchitectureOverview(
   store: ChallengeStore,
   registry: ProviderRegistry,
-  sandboxPolicy: SandboxPolicy
+  sandboxPolicy: SandboxPolicy,
+  openCodeStatus?: OpenCodeHealthStatus
 ): ArchitectureOverviewResponse {
   return {
-    stage: 'Stage 4 — Multi-Agent Orchestration, Specialist Triage & Evidence Verification',
+    stage: 'Stage 6 — Complete AI-Assisted CTF Analysis, Verification & Optional OpenCode Integration',
     persistence: {
       driver: store.driverName,
       durableAcrossRestarts: true,
@@ -55,13 +61,23 @@ export function getArchitectureOverview(
         status: 'active',
       },
       {
-        role: 'Verification Analyst',
-        purpose: 'Independently audits prior findings against workspace artifacts and flags contradictions.',
+        role: 'Challenge Intelligence & Adaptive Planner',
+        purpose: 'Classifies challenges, separates known facts from hypotheses, and adapts step-by-step plans from observations.',
         status: 'active',
       },
       {
-        role: 'Human-Approved Command Proposer',
-        purpose: 'Surfaces read-only command suggestions for manual inspection; autonomous execution remains disabled.',
+        role: 'Evidence Notebook & Verification Engine',
+        purpose: 'Tracks provenance-backed findings, detects contradictions, rejects AI-only consensus, and exports 10-section reports.',
+        status: 'active',
+      },
+      {
+        role: 'Adaptive Educational Tutor',
+        purpose: 'Delivers 4-level progressive hints and conceptual explanations without fake numeric mastery scores.',
+        status: 'active',
+      },
+      {
+        role: 'OpenCode Local Workspace Assistant (Optional)',
+        purpose: 'Connects to a local OpenCode server/CLI strictly inside challenge /workspace with secret exclusion and explicit patch approval.',
         status: 'active',
       },
     ],
@@ -77,5 +93,6 @@ export function getArchitectureOverview(
       commandExecutionEnabled: sandboxPolicy.commandExecutionEnabled,
       manualTerminalEnabled: sandboxPolicy.manualTerminalEnabled,
     },
+    ...(openCodeStatus ? { openCode: openCodeStatus } : {}),
   };
 }

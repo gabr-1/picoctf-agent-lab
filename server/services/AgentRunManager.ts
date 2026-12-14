@@ -448,6 +448,32 @@ export class AgentRunManager implements AgentRunStore {
     return { ok: true, run: updated };
   }
 
+  public async deleteByChallenge(challengeId: string, ownerId?: string): Promise<string[]> {
+    const deletedRunIds: string[] = [];
+    await this.enqueueWrite(async () => {
+      const { runs } = await this.readAllSafe();
+      const remaining: AgentRun[] = [];
+      for (const run of runs) {
+        const matchesChallenge = run.challengeId === challengeId;
+        const matchesOwner = !ownerId || run.ownerId === ownerId;
+        if (matchesChallenge && matchesOwner) {
+          deletedRunIds.push(run.runId);
+          const controller = this.activeAbortControllers.get(run.runId);
+          if (controller && !controller.signal.aborted) {
+            controller.abort();
+          }
+          this.activeAbortControllers.delete(run.runId);
+        } else {
+          remaining.push(run);
+        }
+      }
+      if (deletedRunIds.length > 0) {
+        await this.writeAll(remaining);
+      }
+    });
+    return deletedRunIds;
+  }
+
   private enforceRetention(runs: AgentRun[]): AgentRun[] {
     if (runs.length <= this.maxStoredRuns) {
       return runs;

@@ -337,11 +337,29 @@ export function ArchitectureView({
 
         <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
           <h2 className="font-display text-base font-semibold text-white">
-            Planned Multi-Agent Roles & Sandbox Policy
+            Multi-Agent Roles, Sandbox Policy &amp; OpenCode Integration
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            Interfaces defined for authorized CTF workflows across Stages 2–5.
+            Interfaces defined for authorized CTF workflows across Stages 2–6.
           </p>
+
+          {overview.openCode ? (
+            <div className="mt-4 rounded-lg border border-white/10 bg-slate-950/70 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-white">Stage 6 · OpenCode Local Assistant</span>
+                <span
+                  className={`font-mono font-medium ${
+                    overview.openCode.available ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  {overview.openCode.available
+                    ? `Active (${overview.openCode.mode})`
+                    : overview.openCode.mode}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-400">{overview.openCode.reason}</p>
+            </div>
+          ) : null}
 
           <div className="mt-4 divide-y divide-white/5">
             {overview.agentRoles.map((agent) => (

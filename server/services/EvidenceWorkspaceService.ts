@@ -104,6 +104,9 @@ export class EvidenceWorkspaceService {
     filter: EvidenceSearchFilter = {}
   ): Promise<EvidenceWorkspaceResponse> {
     const challenge = await this.authorizeChallenge(challengeId, auth);
+    if (this.runManager) {
+      await this.syncFromAgentRuns(challenge.id, auth);
+    }
     const record = await this.workspaceStore.getRecord(auth.ownerId, challenge.id);
     const filtered = this.filterItems(record.evidenceItems, filter);
     const timeline = await this.buildChronologicalTimeline(challenge, auth.ownerId, record);

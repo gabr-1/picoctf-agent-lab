@@ -18,11 +18,14 @@ import { ChallengeIntelligenceService } from './server/services/ChallengeIntelli
 import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
+import { OpenCodeService } from './server/services/OpenCodeService.js';
 import { createEvidenceRouter } from './server/routes/evidenceRouter.js';
 import { createIntelligenceRouter } from './server/routes/intelligenceRouter.js';
 import { createLearningRouter } from './server/routes/learningRouter.js';
+import { createOpenCodeRouter } from './server/routes/openCodeRouter.js';
 import { createVerificationRouter } from './server/routes/verificationRouter.js';
 import { JsonFileChallengeStore } from './server/storage/JsonFileChallengeStore.js';
+import { OpenCodeWorkspaceStore } from './server/storage/OpenCodeWorkspaceStore.js';
 import { Stage5WorkspaceStore } from './server/storage/Stage5WorkspaceStore.js';
 import { SandboxTerminalService } from './server/terminal/SandboxTerminalService.js';
 import { attachTerminalWebSocket } from './server/terminal/terminalWsGateway.js';
@@ -57,6 +60,16 @@ async function startServer(): Promise<void> {
 
   const stage5Store = new Stage5WorkspaceStore(DATA_DIR);
   await stage5Store.init();
+
+  const openCodeStore = new OpenCodeWorkspaceStore(DATA_DIR);
+  await openCodeStore.init();
+
+  const openCodeService = new OpenCodeService({
+    store,
+    openCodeStore,
+    stage5Store,
+  });
+  void openCodeService.getHealthStatus(true).catch(() => {});
 
   const intelligenceService = new ChallengeIntelligenceService({
     store,
@@ -110,7 +123,16 @@ async function startServer(): Promise<void> {
 
   app.use(express.json({ limit: '1mb' }));
 
-  app.use('/api/challenges', createChallengesRouter(store, accessController));
+  app.use(
+    '/api/challenges',
+    createChallengesRouter(store, accessController, {
+      stage5Store,
+      runManager,
+      usageLedger,
+      terminalService,
+      openCodeStore,
+    })
+  );
   app.use('/api/models', createModelsRouter(providerRegistry, accessController));
   app.use(
     '/api/agents',
@@ -120,8 +142,12 @@ async function startServer(): Promise<void> {
   app.use('/api/evidence', createEvidenceRouter(evidenceWorkspaceService, accessController));
   app.use('/api/learning', createLearningRouter(learningService, accessController));
   app.use('/api/verification', createVerificationRouter(verificationService, accessController));
+  app.use('/api/opencode', createOpenCodeRouter(openCodeService, accessController));
   app.use('/api/terminal', createTerminalRouter(store, terminalService, accessController));
-  app.use('/api/system', createSystemRouter(store, providerRegistry, sandboxPolicy));
+  app.use(
+    '/api/system',
+    createSystemRouter(store, providerRegistry, sandboxPolicy, openCodeService)
+  );
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

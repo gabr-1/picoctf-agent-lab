@@ -26,12 +26,20 @@ import {
   fetchArchitectureOverview,
   fetchChallenges,
   fetchModelsCatalogue,
+  generateChallengeProfile,
+  generateInvestigationPlan,
   refreshModelsCatalogue,
+  setApiAuthToken,
+  startAgentRun,
+  subscribeAuthState,
   updateChallenge,
   uploadChallengeFile,
 } from './api/client';
 import { ArchitectureView } from './components/ArchitectureView';
-import { ChallengeDetailPanel } from './components/ChallengeDetailPanel';
+import {
+  ChallengeDetailPanel,
+  type WorkspaceTabId,
+} from './components/ChallengeDetailPanel';
 import { ChallengeFormModal } from './components/ChallengeFormModal';
 import {
   HeroComposer,
@@ -114,6 +122,18 @@ export function App() {
     Record<string, string | null>
   >({});
 
+  const [detailInitialTab, setDetailInitialTab] = useState<WorkspaceTabId>('intelligence');
+  const [detailInitialAiView, setDetailInitialAiView] = useState<'orchestration' | 'single'>(
+    'orchestration'
+  );
+  const [detailInitialRunId, setDetailInitialRunId] = useState<string | null>(null);
+  const [detailLaunchNonce, setDetailLaunchNonce] = useState<number>(0);
+  const [intelligenceRefreshNonce, setIntelligenceRefreshNonce] = useState<number>(0);
+
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [hasAuthToken, setHasAuthToken] = useState<boolean>(false);
+  const [authTokenDraft, setAuthTokenDraft] = useState<string>('');
+
   const loadChallenges = useCallback(async () => {
     setLoadingChallenges(true);
     setLoadError(null);
@@ -164,6 +184,22 @@ export function App() {
       setRefreshingModels(false);
     }
   }, [modelSearch, freeOnlyModels, modelCapabilityFilter]);
+
+  useEffect(() => {
+    return subscribeAuthState((next) => {
+      setAuthRequired(next.authRequired);
+      setHasAuthToken(next.hasToken);
+    });
+  }, []);
+
+  const handleUnlockWithToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = authTokenDraft.trim();
+    if (!clean) return;
+    setApiAuthToken(clean);
+    setAuthTokenDraft('');
+    await Promise.all([loadChallenges(), loadArchitecture(), handleRefreshModels()]);
+  };
 
   useEffect(() => {
     let active = true;
@@ -371,15 +407,39 @@ export function App() {
         );
       }
 
-      setSelectedChallengeId(targetId);
-      setActiveNav('workspaces');
+      if (payload.executionMode === 'agent') {
+        const startedRun = await startAgentRun({
+          challengeId: targetId,
+          modelChoice: payload.modelChoice || 'auto',
+          userPrompt: payload.description.trim() || undefined,
+          includeFiles: true,
+        });
+        setDetailInitialTab('specialists');
+        setDetailInitialAiView('orchestration');
+        setDetailInitialRunId(startedRun.runId);
+        setDetailLaunchNonce((n) => n + 1);
+        setSelectedChallengeId(targetId);
+        setActiveNav('workspaces');
+      } else {
+        setDetailInitialTab('intelligence');
+        setDetailInitialAiView('orchestration');
+        setDetailInitialRunId(null);
+        setDetailLaunchNonce((n) => n + 1);
+        setSelectedChallengeId(targetId);
+        setActiveNav('workspaces');
 
-      void handleAnalyzeChallenge(
-        targetId,
-        payload.modelChoice,
-        payload.description.trim() || undefined,
-        true
-      );
+        void (async () => {
+          try {
+            await generateChallengeProfile(targetId, {
+              modelChoice: payload.modelChoice || 'auto',
+            });
+            await generateInvestigationPlan(targetId, false);
+            setIntelligenceRefreshNonce((n) => n + 1);
+          } catch {
+            // ChallengeIntelligencePanel displays empty/manual generation state if auto-generation fails
+          }
+        })();
+      }
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : 'Unable to start workspace analysis.');
     } finally {
@@ -528,6 +588,9 @@ export function App() {
                 <tr
                   key={challenge.id}
                   onClick={() => {
+                    setDetailInitialTab('intelligence');
+                    setDetailInitialAiView('orchestration');
+                    setDetailInitialRunId(null);
                     setSelectedChallengeId(challenge.id);
                     setActiveNav('workspaces');
                   }}
@@ -739,6 +802,47 @@ export function App() {
 
       {/* Main Content */}
       <main className="relative z-10 mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-8 sm:py-8">
+        {authRequired ? (
+          <form
+            onSubmit={(e) => void handleUnlockWithToken(e)}
+            className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-950/35 px-4 py-3 text-xs text-amber-100"
+          >
+            <div>
+              <p className="font-semibold text-amber-200">Operator Access Token Required</p>
+              <p className="text-amber-200/80">
+                Server bearer authentication is enabled. Enter your operator token (held in memory only, never saved to browser storage).
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                value={authTokenDraft}
+                onChange={(e) => setAuthTokenDraft(e.target.value)}
+                placeholder="Enter TERMINAL_ACCESS_TOKEN"
+                aria-label="Operator access token"
+                className="rounded-lg border border-white/15 bg-slate-950/80 px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-cyan-400 px-3 py-1.5 font-semibold text-slate-950 hover:brightness-110 whitespace-nowrap"
+              >
+                Unlock Workspace
+              </button>
+            </div>
+          </form>
+        ) : hasAuthToken ? (
+          <div className="mb-4 flex items-center justify-end gap-2 text-[11px] text-slate-400">
+            <span>Operator session unlocked (in-memory only)</span>
+            <button
+              type="button"
+              onClick={() => setApiAuthToken('')}
+              className="rounded border border-white/10 px-2 py-0.5 text-slate-300 hover:bg-white/5"
+            >
+              Lock
+            </button>
+          </div>
+        ) : null}
+
         {activeNav === 'architecture' ? (
           <ArchitectureView
             overview={architecture}
@@ -768,7 +872,7 @@ export function App() {
           />
         ) : selectedChallenge ? (
           <ChallengeDetailPanel
-            key={selectedChallenge.id}
+            key={`${selectedChallenge.id}:${detailLaunchNonce}`}
             challenge={selectedChallenge}
             architecture={architecture}
             modelsCatalogue={modelsCatalogue}
@@ -779,6 +883,10 @@ export function App() {
             analysisResult={analysisByChallengeId[selectedChallenge.id] ?? null}
             analyzing={analyzingChallengeId === selectedChallenge.id}
             analysisError={analysisErrorByChallengeId[selectedChallenge.id] ?? null}
+            initialWorkspaceTab={detailInitialTab}
+            initialAiViewMode={detailInitialAiView}
+            initialSelectedRunId={detailInitialRunId}
+            intelligenceRefreshTrigger={intelligenceRefreshNonce}
             onAnalyze={handleAnalyzeChallenge}
             onBack={() => {
               setSelectedChallengeId(null);

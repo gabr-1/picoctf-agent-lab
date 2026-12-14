@@ -14,6 +14,9 @@ import {
   createTerminalWsTicket,
   fetchTerminalHistory,
   fetchTerminalStatus,
+  getApiAuthToken,
+  setApiAuthToken,
+  subscribeAuthState,
 } from '@/api/client';
 
 interface WorkspaceTerminalPanelProps {
@@ -91,7 +94,18 @@ export function WorkspaceTerminalPanel({
   const [reconnectToken, setReconnectToken] = useState(0);
   const [authPromptNeeded, setAuthPromptNeeded] = useState(false);
   const [authTokenDraft, setAuthTokenDraft] = useState('');
-  const [activeAuthToken, setActiveAuthToken] = useState('');
+  const [activeAuthToken, setActiveAuthToken] = useState(() => getApiAuthToken());
+
+  useEffect(() => {
+    return subscribeAuthState(({ authRequired, hasToken }) => {
+      if (hasToken) {
+        setActiveAuthToken(getApiAuthToken());
+        setAuthPromptNeeded(false);
+      } else if (authRequired) {
+        setAuthPromptNeeded(true);
+      }
+    });
+  }, []);
 
   const onMetadataSyncRef = useRef(onMetadataSync);
   useEffect(() => {
@@ -622,7 +636,9 @@ export function WorkspaceTerminalPanel({
           onSubmit={(e) => {
             e.preventDefault();
             if (!authTokenDraft.trim()) return;
-            setActiveAuthToken(authTokenDraft.trim());
+            const clean = authTokenDraft.trim();
+            setApiAuthToken(clean);
+            setActiveAuthToken(clean);
             setAuthPromptNeeded(false);
             setConnectionState('connecting');
             setReconnectToken((n) => n + 1);

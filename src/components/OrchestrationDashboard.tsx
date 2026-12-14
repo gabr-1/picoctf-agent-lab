@@ -41,6 +41,7 @@ interface OrchestrationDashboardProps {
   modelsCatalogue: ModelsCatalogueResponse | null;
   architecture: ArchitectureOverviewResponse | null;
   defaultModelChoice?: string;
+  preferredRunId?: string | null;
   onSelectChallenge?: (challengeId: string) => void;
   initialRuns?: PublicAgentRun[];
   initialTotalRunsCount?: number;
@@ -113,6 +114,7 @@ export function OrchestrationDashboard({
   modelsCatalogue,
   architecture,
   defaultModelChoice = 'auto',
+  preferredRunId = null,
   onSelectChallenge,
   initialRuns,
   initialTotalRunsCount,
@@ -134,7 +136,7 @@ export function OrchestrationDashboard({
   );
   const [historyOffset, setHistoryOffset] = useState<number>(0);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
-    initialSelectedRun?.runId ?? initialRuns?.[0]?.runId ?? null
+    preferredRunId ?? initialSelectedRun?.runId ?? initialRuns?.[0]?.runId ?? null
   );
   const [activeRunDetail, setActiveRunDetail] = useState<PublicAgentRun | null>(
     initialSelectedRun ?? initialRuns?.[0] ?? null
@@ -227,16 +229,19 @@ export function OrchestrationDashboard({
 
   // Initial load via timer callback (react-hooks lint clean)
   useEffect(() => {
+    if (initialRuns !== undefined) {
+      return;
+    }
     let active = true;
     const timer = setTimeout(() => {
       if (!active) return;
-      void loadRunsPage(historyOffset);
+      void loadRunsPage(historyOffset, preferredRunId);
     }, 0);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [historyOffset, loadRunsPage]);
+  }, [historyOffset, loadRunsPage, preferredRunId, initialRuns]);
 
   // Poll active queued/running investigation every 1.2s until terminal state
   const currentRunIsActive =

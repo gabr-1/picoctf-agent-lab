@@ -23,12 +23,13 @@ import {
   type TerminalHistoryEntry,
   type TerminalStatusResponse,
 } from '@shared/types';
-import { getChallengeFileDownloadUrl } from '@/api/client';
+import { downloadChallengeFile } from '@/api/client';
 import { AdaptiveLearningPanel } from '@/components/AdaptiveLearningPanel';
 import { AgentActivityFeed } from '@/components/AgentActivityFeed';
 import { ChallengeIntelligencePanel } from '@/components/ChallengeIntelligencePanel';
 import { EvidenceWorkspacePanel } from '@/components/EvidenceWorkspacePanel';
 import type { ExecutionMode } from '@/components/HeroComposer';
+import { OpenCodePanel } from '@/components/OpenCodePanel';
 import { OrchestrationDashboard } from '@/components/OrchestrationDashboard';
 import { VerificationReportPanel } from '@/components/VerificationReportPanel';
 import { WorkspaceTerminalPanel } from '@/components/WorkspaceTerminalPanel';
@@ -38,7 +39,8 @@ export type WorkspaceTabId =
   | 'evidence'
   | 'specialists'
   | 'learning'
-  | 'verification';
+  | 'verification'
+  | 'opencode';
 
 interface ChallengeDetailPanelProps {
   challenge: Challenge;
@@ -52,6 +54,9 @@ interface ChallengeDetailPanelProps {
   analyzing?: boolean;
   analysisError?: string | null;
   initialWorkspaceTab?: WorkspaceTabId;
+  initialAiViewMode?: 'orchestration' | 'single';
+  initialSelectedRunId?: string | null;
+  intelligenceRefreshTrigger?: number;
   onAnalyze: (
     challengeId: string,
     modelChoice?: string,
@@ -72,6 +77,7 @@ const WORKSPACE_TABS: Array<{ id: WorkspaceTabId; label: string }> = [
   { id: 'specialists', label: 'AI Specialists' },
   { id: 'learning', label: 'Learning & Hints' },
   { id: 'verification', label: 'Verification & Reports' },
+  { id: 'opencode', label: 'OpenCode Assistant' },
 ];
 
 const STATUS_LABELS: Record<ChallengeStatus, string> = {
@@ -98,6 +104,9 @@ export function ChallengeDetailPanel({
   analyzing = false,
   analysisError = null,
   initialWorkspaceTab,
+  initialAiViewMode,
+  initialSelectedRunId = null,
+  intelligenceRefreshTrigger = 0,
   onAnalyze,
   onBack,
   onEdit,
@@ -125,7 +134,7 @@ export function ChallengeDetailPanel({
     null
   );
   const [aiViewMode, setAiViewMode] = useState<'orchestration' | 'single'>(
-    analyzing || analysisResult ? 'single' : 'orchestration'
+    initialAiViewMode ?? (analyzing || analysisResult ? 'single' : 'orchestration')
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -204,6 +213,15 @@ export function ChallengeDetailPanel({
       await onDeleteFile(challenge.id, fileId);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Failed to delete file.');
+    }
+  };
+
+  const handleDownloadFile = async (fileId: string, originalName: string) => {
+    setLocalError(null);
+    try {
+      await downloadChallengeFile(challenge.id, fileId, originalName);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to download file.');
     }
   };
 
@@ -357,6 +375,7 @@ export function ChallengeDetailPanel({
         <ChallengeIntelligencePanel
           challenge={challenge}
           selectedModelId={analysisModelChoice}
+          refreshTrigger={intelligenceRefreshTrigger}
           onPlanUpdated={handlePlanUpdated}
         />
       ) : activeTab === 'evidence' ? (
@@ -371,6 +390,8 @@ export function ChallengeDetailPanel({
           challenge={challenge}
           selectedModelId={analysisModelChoice}
         />
+      ) : activeTab === 'opencode' ? (
+        <OpenCodePanel challenge={challenge} />
       ) : (
         <>
           {/* AI Investigation Mode Switcher */}
@@ -410,12 +431,13 @@ export function ChallengeDetailPanel({
           {aiViewMode === 'orchestration' ? (
             <OrchestrationDashboard
               challenges={[challenge]}
-          fixedChallengeId={challenge.id}
-          modelsCatalogue={modelsCatalogue}
-          architecture={architecture}
-          defaultModelChoice={selectedModelId}
-        />
-      ) : (
+              fixedChallengeId={challenge.id}
+              modelsCatalogue={modelsCatalogue}
+              architecture={architecture}
+              defaultModelChoice={selectedModelId}
+              preferredRunId={initialSelectedRunId}
+            />
+          ) : (
         <>
           {/* Stage 3B: Server-Side AI Challenge Analysis */}
           <section className="rounded-2xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-xl sm:p-6">
@@ -812,13 +834,14 @@ export function ChallengeDetailPanel({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <a
-                      href={getChallengeFileDownloadUrl(challenge.id, file.id)}
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadFile(file.id, file.originalName)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
                     >
                       <Download className="h-3.5 w-3.5" />
                       Download
-                    </a>
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleDeleteFile(file.id)}

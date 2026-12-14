@@ -217,6 +217,7 @@ export interface ArchitectureOverviewResponse {
     status: 'planned' | 'active';
   }>;
   sandboxPolicy: SandboxPolicySummary;
+  openCode?: OpenCodeHealthStatus;
 }
 
 export interface AgentAnalyzeRequest {
@@ -920,4 +921,77 @@ export interface VerificationAndReportsResponse {
   aiAvailable: boolean;
 }
 
+// ===== STAGE 6: OPENCODE LOCAL CODING & ANALYSIS ASSISTANT CONTRACTS =====
 
+export interface OpenCodeHealthStatus {
+  enabled: boolean;
+  available: boolean;
+  mode: 'http-server' | 'cli' | 'unavailable' | 'disabled';
+  serverUrl?: string;
+  version?: string;
+  model?: string;
+  reason: string;
+  aiCommandExecutionEnabled: false;
+  autoApplyDisabled: true;
+  checkedAt: string;
+}
+
+export interface OpenCodePatchChange {
+  changeId: string;
+  filePath: string;
+  action: 'create' | 'modify';
+  diffPreview: string;
+  newContent: string;
+  sizeBytes: number;
+}
+
+export type OpenCodeProposalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface OpenCodeProposal {
+  proposalId: string;
+  sessionId: string;
+  challengeId: string;
+  messageId: string;
+  title: string;
+  summary: string;
+  status: OpenCodeProposalStatus;
+  autoApplyDisabled: true;
+  changes: OpenCodePatchChange[];
+  createdAt: string;
+  decidedAt?: string;
+  decisionNote?: string;
+}
+
+export interface OpenCodeMessage {
+  id: string;
+  sessionId: string;
+  challengeId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  model?: string;
+  proposalIds: string[];
+  warnings: string[];
+  createdAt: string;
+}
+
+export interface OpenCodeSession {
+  sessionId: string;
+  challengeId: string;
+  title: string;
+  remoteSessionId?: string;
+  model?: string;
+  status: 'active' | 'fallback';
+  workspaceScope: string;
+  secretsExcluded: true;
+  messages: OpenCodeMessage[];
+  proposals: OpenCodeProposal[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OpenCodeWorkspaceResponse {
+  challengeId: string;
+  status: OpenCodeHealthStatus;
+  sessions: OpenCodeSession[];
+  activeSessionId: string | null;
+}
