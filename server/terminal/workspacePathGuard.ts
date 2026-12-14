@@ -1,147 +1,233 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export interface ConfinedPathResult {
-  absolutePath: string;
-  virtualPath: string;
+export interface SymlinkAuditResult {
+  clean: boolean;
+  blockedPaths: string[];
 }
 
-function toVirtualPath(realRoot: string, resolvedAbsolute: string): string {
-  const rel = path.relative(realRoot, resolvedAbsolute);
-  if (!rel || rel === '.') {
-    return '/workspace';
+async function assertNoSymlinkEscape(realBase: string, targetAbsPath: string): Promise<void> {
+  const rel = path.relative(realBase, targetAbsPath);
+  if (!rel) {
+    return;
   }
-  const posixRel = rel.split(path.sep).join('/');
-  return `/workspace/${posixRel}`;
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cursor = realBase;
+
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment);
+    let stat;
+    try {
+      stat = await fs.lstat(cursor);
+    } catch {
+      // Remaining segments do not exist yet on disk (e.g., an output file path);
+      // all existing ancestor segments up to here are already verified within realBase.
+      return;
+    }
+
+    if (stat.isSymbolicLink()) {
+      let resolvedTarget: string;
+      try {
+        const rawTarget = await fs.readlink(cursor);
+        resolvedTarget = path.resolve(path.dirname(cursor), rawTarget);
+      } catch {
+        throw new Error('Blocked symlink pointing outside /workspace.');
+      }
+
+      if (resolvedTarget !== realBase && !resolvedTarget.startsWith(realBase + path.sep)) {
+        throw new Error('Blocked symlink pointing outside /workspace.');
+      }
+
+      try {
+        const canonical = await fs.realpath(cursor);
+        if (canonical !== realBase && !canonical.startsWith(realBase + path.sep)) {
+          throw new Error('Blocked symlink pointing outside /workspace.');
+        }
+      } catch {
+        throw new Error('Blocked symlink pointing outside /workspace.');
+      }
+    }
+  }
+}
+
+export async function resolveConfinedWorkspacePath(
+  baseDir: string,
+  virtualCwdOrTarget: string,
+  targetPath?: string
+): Promise<{ absolutePath: string; virtualPath: string }> {
+  const resolvedBase = path.resolve(baseDir);
+  const realBase = await fs.realpath(resolvedBase).catch(() => resolvedBase);
+
+  let relFromWorkspace: string;
+
+  if (targetPath !== undefined) {
+    if (virtualCwdOrTarget.includes('\0') || targetPath.includes('\0')) {
+      throw new Error('Blocked invalid null byte in workspace path.');
+    }
+
+    const baseVirtRaw = virtualCwdOrTarget.trim() || '/workspace';
+    const normalizedBaseVirt = path.posix.normalize(
+      baseVirtRaw.startsWith('/') ? baseVirtRaw : `/workspace/${baseVirtRaw}`
+    );
+    if (
+      normalizedBaseVirt !== '/workspace' &&
+      !normalizedBaseVirt.startsWith('/workspace/')
+    ) {
+      throw new Error('Blocked path traversal outside /workspace.');
+    }
+
+    const rawTarget = targetPath.trim();
+    if (rawTarget === '' || rawTarget === '.' || rawTarget === '~') {
+      const targetVirt = rawTarget === '~' ? '/workspace' : normalizedBaseVirt;
+      relFromWorkspace =
+        targetVirt === '/workspace' ? '' : targetVirt.slice('/workspace/'.length);
+    } else if (rawTarget.startsWith('/')) {
+      const normalizedTargetVirt = path.posix.normalize(rawTarget);
+      if (
+        normalizedTargetVirt !== '/workspace' &&
+        !normalizedTargetVirt.startsWith('/workspace/')
+      ) {
+        throw new Error('Path escapes /workspace (outside /workspace).');
+      }
+      relFromWorkspace =
+        normalizedTargetVirt === '/workspace'
+          ? ''
+          : normalizedTargetVirt.slice('/workspace/'.length);
+    } else {
+      const normalizedCombined = path.posix.normalize(
+        path.posix.join(normalizedBaseVirt, rawTarget)
+      );
+      if (
+        normalizedCombined !== '/workspace' &&
+        !normalizedCombined.startsWith('/workspace/')
+      ) {
+        throw new Error('Blocked path traversal outside /workspace.');
+      }
+      relFromWorkspace =
+        normalizedCombined === '/workspace'
+          ? ''
+          : normalizedCombined.slice('/workspace/'.length);
+    }
+  } else {
+    if (virtualCwdOrTarget.includes('\0')) {
+      throw new Error('Blocked invalid null byte in workspace path.');
+    }
+    const raw = virtualCwdOrTarget.trim();
+    if (raw.startsWith('/')) {
+      const normalizedTargetVirt = path.posix.normalize(raw);
+      if (
+        normalizedTargetVirt !== '/workspace' &&
+        !normalizedTargetVirt.startsWith('/workspace/')
+      ) {
+        throw new Error('Path escapes /workspace (outside /workspace).');
+      }
+      relFromWorkspace =
+        normalizedTargetVirt === '/workspace'
+          ? ''
+          : normalizedTargetVirt.slice('/workspace/'.length);
+    } else {
+      const normalized = path.posix.normalize(path.posix.join('/workspace', raw));
+      if (normalized !== '/workspace' && !normalized.startsWith('/workspace/')) {
+        throw new Error('Blocked path traversal outside /workspace.');
+      }
+      relFromWorkspace =
+        normalized === '/workspace' ? '' : normalized.slice('/workspace/'.length);
+    }
+  }
+
+  const abs = relFromWorkspace ? path.resolve(realBase, relFromWorkspace) : realBase;
+  if (abs !== realBase && !abs.startsWith(realBase + path.sep)) {
+    throw new Error('Blocked path traversal outside /workspace.');
+  }
+
+  await assertNoSymlinkEscape(realBase, abs);
+
+  const relCanonical = path.relative(realBase, abs);
+  const virt = relCanonical
+    ? `/workspace/${relCanonical.split(path.sep).join('/')}`
+    : '/workspace';
+
+  return {
+    absolutePath: abs,
+    virtualPath: virt,
+  };
 }
 
 export async function auditWorkspaceSymlinks(
-  workspaceRoot: string,
+  workspaceDir: string,
   options: { removeBlockedSymlinks?: boolean } = {}
-): Promise<{ clean: boolean; blockedPaths: string[] }> {
-  const realRoot = await fs.realpath(path.resolve(workspaceRoot));
+): Promise<SymlinkAuditResult> {
   const blockedPaths: string[] = [];
+  const resolvedBase = await fs.realpath(path.resolve(workspaceDir)).catch(() => path.resolve(workspaceDir));
 
-  const scanDir = async (dir: string): Promise<void> => {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
+  async function walk(dir: string): Promise<void> {
+    const entries = await fs.readdir(dir).catch(() => []);
     for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      const stat = await fs.lstat(fullPath);
+      const fullPath = path.join(dir, entry);
+      let stat;
+      try {
+        stat = await fs.lstat(fullPath);
+      } catch {
+        continue;
+      }
 
       if (stat.isSymbolicLink()) {
-        let escapes = false;
         try {
-          const resolved = await fs.realpath(fullPath);
-          if (resolved !== realRoot && !resolved.startsWith(realRoot + path.sep)) {
-            escapes = true;
+          const target = await fs.readlink(fullPath);
+          const resolvedTarget = path.resolve(path.dirname(fullPath), target);
+          if (
+            !resolvedTarget.startsWith(resolvedBase + path.sep) &&
+            resolvedTarget !== resolvedBase
+          ) {
+            blockedPaths.push(fullPath.replace(resolvedBase, '/workspace'));
+            if (options.removeBlockedSymlinks) {
+              await fs.rm(fullPath, { force: true });
+            }
           }
         } catch {
-          // Broken or dangling symlink inside workspace is also rejected
-          escapes = true;
-        }
-        // Reject all symlinks created inside workspace so host/container tools cannot pivot
-        if (escapes || stat.isSymbolicLink()) {
-          blockedPaths.push(toVirtualPath(realRoot, fullPath));
+          blockedPaths.push(fullPath.replace(resolvedBase, '/workspace'));
           if (options.removeBlockedSymlinks) {
             await fs.rm(fullPath, { force: true });
           }
         }
-        continue;
-      }
-
-      if (stat.isDirectory()) {
-        await scanDir(fullPath);
+      } else if (stat.isDirectory()) {
+        await walk(fullPath);
       }
     }
-  };
+  }
 
-  await scanDir(realRoot);
+  await walk(resolvedBase);
   return {
     clean: blockedPaths.length === 0,
     blockedPaths,
   };
 }
 
-export async function measureWorkspaceBytes(workspaceRoot: string): Promise<number> {
-  const realRoot = await fs.realpath(path.resolve(workspaceRoot));
-  let total = 0;
+export async function measureWorkspaceBytes(workspaceDir: string): Promise<number> {
+  let totalSize = 0;
+  const resolvedBase = path.resolve(workspaceDir);
 
-  const walk = async (dir: string): Promise<void> => {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
+  async function walk(dir: string): Promise<void> {
+    const entries = await fs.readdir(dir).catch(() => []);
     for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      const stat = await fs.lstat(fullPath);
-      if (stat.isSymbolicLink()) {
+      const fullPath = path.join(dir, entry);
+      let stat;
+      try {
+        stat = await fs.lstat(fullPath);
+      } catch {
         continue;
       }
-      if (stat.isDirectory()) {
+
+      if (stat.isSymbolicLink()) {
+        continue;
+      } else if (stat.isDirectory()) {
         await walk(fullPath);
       } else if (stat.isFile()) {
-        total += stat.size;
+        totalSize += stat.size;
       }
     }
-  };
-
-  await walk(realRoot);
-  return total;
-}
-
-export async function resolveConfinedWorkspacePath(
-  workspaceRoot: string,
-  currentVirtualCwd: string,
-  targetArg: string
-): Promise<ConfinedPathResult> {
-  if (targetArg.includes('\0')) {
-    throw new Error('Invalid null byte in path.');
   }
 
-  const realRoot = await fs.realpath(path.resolve(workspaceRoot));
-  const trimmed = targetArg.trim();
-
-  if (trimmed === '~' || trimmed.startsWith('~/')) {
-    throw new Error('Access outside /workspace is restricted.');
-  }
-
-  let candidate: string;
-  if (!trimmed || trimmed === '.') {
-    const cwdRel =
-      currentVirtualCwd === '/workspace'
-        ? ''
-        : currentVirtualCwd.replace(/^\/workspace\/?/, '');
-    candidate = path.resolve(realRoot, cwdRel);
-  } else if (trimmed === '/workspace' || trimmed.startsWith('/workspace/')) {
-    const sub = trimmed.slice('/workspace'.length).replace(/^\/+/, '');
-    candidate = path.resolve(realRoot, sub);
-  } else if (path.isAbsolute(trimmed)) {
-    throw new Error(`Access denied: "${trimmed}" is outside /workspace.`);
-  } else {
-    const cwdRel =
-      currentVirtualCwd === '/workspace'
-        ? ''
-        : currentVirtualCwd.replace(/^\/workspace\/?/, '');
-    candidate = path.resolve(realRoot, cwdRel, trimmed);
-  }
-
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
-    throw new Error('Path traversal outside /workspace is blocked.');
-  }
-
-  try {
-    const realTarget = await fs.realpath(candidate);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-      throw new Error('Symbolic link escape outside /workspace is blocked.');
-    }
-    return {
-      absolutePath: realTarget,
-      virtualPath: toVirtualPath(realRoot, realTarget),
-    };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return {
-        absolutePath: candidate,
-        virtualPath: toVirtualPath(realRoot, candidate),
-      };
-    }
-    throw err;
-  }
+  await walk(resolvedBase);
+  return totalSize;
 }

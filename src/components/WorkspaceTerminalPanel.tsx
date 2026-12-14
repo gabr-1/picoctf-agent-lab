@@ -2,25 +2,36 @@ import type { FitAddon } from '@xterm/addon-fit';
 import type { Terminal } from '@xterm/xterm';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Ban,
   Copy,
   History,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   TerminalSquare,
   Trash2,
   Wrench,
 } from 'lucide-react';
-import type { TerminalHistoryEntry, TerminalStatusResponse } from '@shared/types';
+import type {
+  ExecutionIsolationStatus,
+  TerminalHistoryEntry,
+  TerminalStatusResponse,
+} from '@shared/types';
 import {
   createTerminalWsTicket,
+  fetchTerminalChallengePolicy,
   fetchTerminalHistory,
   fetchTerminalStatus,
   getApiAuthToken,
   setApiAuthToken,
   subscribeAuthState,
+  type TerminalChallengePolicyResponse,
 } from '@/api/client';
 
 interface WorkspaceTerminalPanelProps {
   challengeId: string;
+  policyRefreshTrigger?: number;
   onMetadataSync?: (
     status: TerminalStatusResponse | null,
     history: TerminalHistoryEntry[]
@@ -39,9 +50,11 @@ type ServerWsMessage =
       driverName: string;
       executesHostCommands: boolean;
       historyCommands: string[];
+      isolation?: ExecutionIsolationStatus;
     }
   | { type: 'output'; stream: 'stdout' | 'stderr' | 'system'; data: string }
-  | { type: 'prompt'; virtualCwd: string; exitCode: number }
+  | { type: 'prompt'; virtualCwd: string; exitCode: number; timedOut?: boolean }
+  | { type: 'cancelled' }
   | { type: 'clear' }
   | { type: 'error'; message: string }
   | { type: 'pong' };
@@ -70,6 +83,7 @@ function normalizeTerminalText(text: string): string {
 
 export function WorkspaceTerminalPanel({
   challengeId,
+  policyRefreshTrigger = 0,
   onMetadataSync,
 }: WorkspaceTerminalPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -87,9 +101,15 @@ export function WorkspaceTerminalPanel({
   const [virtualCwd, setVirtualCwd] = useState('/workspace');
   const [driverLabel, setDriverLabel] = useState('Initializing sandbox...');
   const [executesHost, setExecutesHost] = useState(false);
+  const [commandBusy, setCommandBusy] = useState(false);
+  const [lastExitCode, setLastExitCode] = useState<number | null>(null);
+  const [lastTimedOut, setLastTimedOut] = useState(false);
+  const [expandedHeight, setExpandedHeight] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [activeSubPanel, setActiveSubPanel] = useState<'none' | 'tools' | 'history'>('none');
   const [terminalStatus, setTerminalStatus] = useState<TerminalStatusResponse | null>(null);
+  const [challengePolicy, setChallengePolicy] = useState<TerminalChallengePolicyResponse | null>(null);
+  const [readyIsolation, setReadyIsolation] = useState<ExecutionIsolationStatus | null>(null);
   const [historyEntries, setHistoryEntries] = useState<TerminalHistoryEntry[]>([]);
   const [reconnectToken, setReconnectToken] = useState(0);
   const [authPromptNeeded, setAuthPromptNeeded] = useState(false);
@@ -115,13 +135,17 @@ export function WorkspaceTerminalPanel({
   const refreshMetadata = useCallback(async () => {
     try {
       const token = activeAuthToken || undefined;
-      const [status, history] = await Promise.all([
+      const [status, history, policy] = await Promise.all([
         fetchTerminalStatus(token),
         fetchTerminalHistory(challengeId, token),
+        fetchTerminalChallengePolicy(challengeId, token).catch(() => null),
       ]);
       setAuthPromptNeeded(false);
       setTerminalStatus(status);
       setHistoryEntries(history);
+      if (policy) {
+        setChallengePolicy(policy);
+      }
       onMetadataSyncRef.current?.(status, history);
     } catch (err) {
       if (err instanceof Error && /unauthorized/i.test(err.message)) {
@@ -134,12 +158,19 @@ export function WorkspaceTerminalPanel({
   useEffect(() => {
     let active = true;
     const token = activeAuthToken || undefined;
-    Promise.all([fetchTerminalStatus(token), fetchTerminalHistory(challengeId, token)])
-      .then(([status, history]) => {
+    Promise.all([
+      fetchTerminalStatus(token),
+      fetchTerminalHistory(challengeId, token),
+      fetchTerminalChallengePolicy(challengeId, token).catch(() => null),
+    ])
+      .then(([status, history, policy]) => {
         if (active) {
           setAuthPromptNeeded(false);
           setTerminalStatus(status);
           setHistoryEntries(history);
+          if (policy) {
+            setChallengePolicy(policy);
+          }
           onMetadataSyncRef.current?.(status, history);
         }
       })
@@ -152,7 +183,7 @@ export function WorkspaceTerminalPanel({
     return () => {
       active = false;
     };
-  }, [challengeId, activeAuthToken]);
+  }, [challengeId, activeAuthToken, policyRefreshTrigger]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -243,7 +274,9 @@ export function WorkspaceTerminalPanel({
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
+      let openedOnce = false;
       ws.addEventListener('open', () => {
+        openedOnce = true;
         setConnectionState('connected');
         fitAddon.fit();
         ws.send(JSON.stringify({ type: 'resize', cols: activeTerm.cols, rows: activeTerm.rows }));
@@ -259,9 +292,15 @@ export function WorkspaceTerminalPanel({
 
         if (msg.type === 'ready') {
           cwdRef.current = msg.virtualCwd;
+          busyRef.current = false;
+          setCommandBusy(false);
+          setLastTimedOut(false);
           setVirtualCwd(msg.virtualCwd);
           setDriverLabel(msg.driverName);
           setExecutesHost(msg.executesHostCommands);
+          if (msg.isolation) {
+            setReadyIsolation(msg.isolation);
+          }
           historyRef.current = msg.historyCommands ?? [];
           historyIdxRef.current = -1;
 
@@ -288,10 +327,21 @@ export function WorkspaceTerminalPanel({
           return;
         }
 
+        if (msg.type === 'cancelled') {
+          activeTerm.writeln('\x1b[33m[Process cancelled]\x1b[0m');
+          return;
+        }
+
         if (msg.type === 'prompt') {
           busyRef.current = false;
+          setCommandBusy(false);
+          setLastExitCode(msg.exitCode);
+          setLastTimedOut(Boolean(msg.timedOut));
           cwdRef.current = msg.virtualCwd;
           setVirtualCwd(msg.virtualCwd);
+          if (msg.timedOut) {
+            activeTerm.writeln('\x1b[33m[Command timed out and was terminated]\x1b[0m');
+          }
           writePrompt();
           void refreshMetadata();
           return;
@@ -299,19 +349,28 @@ export function WorkspaceTerminalPanel({
 
         if (msg.type === 'error') {
           busyRef.current = false;
+          setCommandBusy(false);
           activeTerm.writeln(`\r\n\x1b[31mError: ${msg.message}\x1b[0m`);
           writePrompt();
         }
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (ev) => {
         busyRef.current = false;
+        setCommandBusy(false);
         setConnectionState((prev) => (prev === 'error' ? 'error' : 'disconnected'));
-        activeTerm.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
+        if (!openedOnce && !cancelled) {
+          activeTerm.writeln(
+            `\r\n\x1b[31m[terminal handshake failed (code ${ev.code}) — click Reconnect or verify server/origin settings]\x1b[0m`
+          );
+        } else {
+          activeTerm.writeln('\r\n\x1b[90m[terminal session closed]\x1b[0m');
+        }
       });
 
       ws.addEventListener('error', () => {
         busyRef.current = false;
+        setCommandBusy(false);
         setConnectionState('error');
       });
     };
@@ -331,7 +390,24 @@ export function WorkspaceTerminalPanel({
 
       dataDispose = activeTerm.onData((data) => {
         const activeWs = wsRef.current;
-        if (!activeWs || activeWs.readyState !== WebSocket.OPEN || busyRef.current) {
+        if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
+          return;
+        }
+
+        // Ctrl+C must work both while a command is running (process cancellation) and at an idle prompt.
+        if (data === '\x03') {
+          lineBufferRef.current = '';
+          historyIdxRef.current = -1;
+          activeTerm.write('^C\r\n');
+          if (busyRef.current) {
+            activeWs.send(JSON.stringify({ type: 'cancel' }));
+          } else {
+            writePrompt();
+          }
+          return;
+        }
+
+        if (busyRef.current) {
           return;
         }
 
@@ -347,16 +423,9 @@ export function WorkspaceTerminalPanel({
           }
 
           busyRef.current = true;
+          setCommandBusy(true);
+          setLastTimedOut(false);
           activeWs.send(JSON.stringify({ type: 'command', command }));
-          return;
-        }
-
-        if (data === '\x03') {
-          // Ctrl+C
-          lineBufferRef.current = '';
-          historyIdxRef.current = -1;
-          activeTerm.write('^C\r\n');
-          writePrompt();
           return;
         }
 
@@ -469,10 +538,22 @@ export function WorkspaceTerminalPanel({
     }
   };
 
+  const handleCancelRunning = () => {
+    const activeWs = wsRef.current;
+    if (!activeWs || activeWs.readyState !== WebSocket.OPEN || !busyRef.current) {
+      return;
+    }
+    terminalRef.current?.write('^C\r\n');
+    activeWs.send(JSON.stringify({ type: 'cancel' }));
+  };
+
   const handleReconnect = () => {
     setConnectionState('connecting');
     setReconnectToken((n) => n + 1);
   };
+
+  const isolationInfo = terminalStatus?.isolation ?? readyIsolation;
+  const toolSummary = terminalStatus?.toolSummary;
 
   return (
     <section className="overflow-hidden rounded-xl border border-white/10 bg-[#0b1120]/90 backdrop-blur-md">
@@ -503,14 +584,59 @@ export function WorkspaceTerminalPanel({
               />
               {CONNECTION_LABELS[connectionState]}
             </span>
+            {commandBusy ? (
+              <span className="rounded border border-cyan-400/35 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[11px] text-cyan-200">
+                Running
+              </span>
+            ) : lastExitCode !== null ? (
+              <span
+                className={`rounded border px-1.5 py-0.5 font-mono text-[11px] ${
+                  lastTimedOut
+                    ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                    : lastExitCode === 0
+                      ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                      : 'border-red-400/30 bg-red-500/15 text-red-200'
+                }`}
+              >
+                {lastTimedOut ? `Timed Out (exit ${lastExitCode})` : `exit ${lastExitCode}`}
+              </span>
+            ) : null}
           </div>
           <p className="truncate font-mono text-xs text-slate-400">
             Workspace: {challengeId} · CWD: {virtualCwd} · Driver: {driverLabel}
             {executesHost ? '' : ' (No host shell)'}
           </p>
+          <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+            <span className="text-slate-500">Terminal Allowed Targets:</span>
+            {challengePolicy && challengePolicy.allowedTargets.length > 0 ? (
+              challengePolicy.allowedTargets.map((target) => (
+                <span
+                  key={`${target.protocol}:${target.host}:${target.port}:${target.scope}`}
+                  className="rounded border border-emerald-400/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-emerald-200"
+                >
+                  {target.protocol}://{target.host}:{target.port} ({target.scope})
+                </span>
+              ))
+            ) : (
+              <span className="rounded border border-white/10 bg-slate-900 px-1.5 py-0.5 font-mono text-slate-400">
+                Offline (No external targets authorized)
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {commandBusy ? (
+            <button
+              type="button"
+              onClick={handleCancelRunning}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/15 px-2.5 py-1.5 text-xs font-medium text-red-200 transition-colors hover:bg-red-500/25 whitespace-nowrap shrink-0"
+            >
+              <Ban className="h-3.5 w-3.5" />
+              Cancel (Ctrl+C)
+            </button>
+          ) : null}
+
           <button
             type="button"
             onClick={() =>
@@ -523,7 +649,7 @@ export function WorkspaceTerminalPanel({
             }`}
           >
             <Wrench className="h-3.5 w-3.5" />
-            Tools
+            Tools{toolSummary ? ` (${toolSummary.installedCount}/${toolSummary.total})` : ''}
           </button>
 
           <button
@@ -561,6 +687,19 @@ export function WorkspaceTerminalPanel({
 
           <button
             type="button"
+            onClick={() => {
+              setExpandedHeight((prev) => !prev);
+              setTimeout(() => fitAddonRef.current?.fit(), 50);
+            }}
+            aria-label={expandedHeight ? 'Compact terminal height' : 'Expand terminal height'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
+          >
+            {expandedHeight ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            {expandedHeight ? 'Compact' : 'Expand'}
+          </button>
+
+          <button
+            type="button"
             onClick={handleReconnect}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
           >
@@ -572,10 +711,16 @@ export function WorkspaceTerminalPanel({
 
       {/* Optional Tools or History Inspection Drawer */}
       {activeSubPanel === 'tools' && terminalStatus ? (
-        <div className="border-b border-white/10 bg-[#060911]/80 p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <div className="space-y-3 border-b border-white/10 bg-[#060911]/80 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <span>
               Active Driver: <strong className="text-slate-100">{terminalStatus.driverName}</strong>
+              {toolSummary ? (
+                <span className="ml-2 font-mono text-[11px] text-slate-400">
+                  ({toolSummary.installedCount} installed · {toolSummary.missingCount} missing ·{' '}
+                  {toolSummary.disabledCount} disabled)
+                </span>
+              ) : null}
             </span>
             <span className="font-mono tabular-nums">
               Timeout {terminalStatus.resourceLimits.maxCommandTimeoutMs} ms · Output cap{' '}
@@ -583,26 +728,61 @@ export function WorkspaceTerminalPanel({
               {terminalStatus.aiCommandExecutionEnabled ? 'enabled' : 'disabled'}
             </span>
           </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {terminalStatus.tools.map((tool) => (
-              <div
-                key={tool.name}
-                className="flex items-start justify-between gap-2 rounded-lg border border-white/10 bg-[#0b1120] px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="font-mono font-medium text-slate-100">{tool.name}</div>
-                  <div className="text-slate-400">{tool.availabilityNote}</div>
-                </div>
-                <span
-                  className={`shrink-0 font-medium ${
-                    tool.availableInActiveDriver ? 'text-emerald-400' : 'text-slate-500'
-                  }`}
-                >
-                  {tool.availableInActiveDriver ? 'Ready' : 'Container Only'}
-                </span>
+
+          {isolationInfo ? (
+            <div className="flex items-start gap-2 rounded-lg border border-white/10 bg-[#0b1120] px-3 py-2 text-[11px] text-slate-300">
+              <AlertTriangle
+                className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                  isolationInfo.osSandboxed ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              />
+              <div>
+                <span className="font-medium text-slate-100">
+                  {isolationInfo.ptySupported ? 'PTY active' : 'No PTY (safe non-shell piped execution)'}:
+                </span>{' '}
+                {isolationInfo.summary}
               </div>
-            ))}
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {terminalStatus.tools.map((tool) => {
+              const state =
+                tool.status ?? (tool.availableInActiveDriver ? 'installed' : tool.hostInstalled ? 'disabled' : 'missing');
+              const stateLabel =
+                state === 'installed' ? 'Installed' : state === 'missing' ? 'Missing' : 'Disabled';
+              const stateColor =
+                state === 'installed'
+                  ? 'text-emerald-400'
+                  : state === 'missing'
+                    ? 'text-amber-300'
+                    : 'text-slate-500';
+              return (
+                <div
+                  key={tool.name}
+                  className="flex items-start justify-between gap-2 rounded-lg border border-white/10 bg-[#0b1120] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono font-medium text-slate-100">{tool.name}</div>
+                    <div className="text-slate-400">{tool.availabilityNote}</div>
+                    {state === 'missing' && tool.installHint ? (
+                      <div className="mt-0.5 font-mono text-[10px] text-amber-300/80">
+                        {tool.installHint}
+                      </div>
+                    ) : null}
+                  </div>
+                  <span className={`shrink-0 font-medium ${stateColor}`}>{stateLabel}</span>
+                </div>
+              );
+            })}
           </div>
+
+          {toolSummary?.installCommandHint ? (
+            <div className="rounded-lg border border-amber-400/20 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+              Optional manual apt install (never run automatically):{' '}
+              <code className="break-all font-mono text-amber-100">{toolSummary.installCommandHint}</code>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -666,20 +846,20 @@ export function WorkspaceTerminalPanel({
         </form>
       ) : null}
 
-      {/* Dark Linux xterm.js Canvas */}
+      {/* Dark Linux xterm.js Canvas (drag vertical edge or click Expand to resize) */}
       <div className="bg-[#060a12] p-3">
         <div
           ref={containerRef}
-          className="h-80 w-full overflow-hidden"
+          className={`${expandedHeight ? 'h-[34rem]' : 'h-80'} min-h-[14rem] w-full resize-y overflow-hidden`}
           aria-label="Isolated workspace Linux terminal"
         />
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#070b14] px-5 py-2.5 text-xs text-slate-400">
         <span>
-          Manual workspace inspection only. AI-proposed command execution remains disabled until Stage 4 approval gating.
+          Manual workspace inspection only. AI-proposed command execution remains disabled unless explicitly approved.
         </span>
-        <span className="font-mono">Up/Down: History · Ctrl+L: Clear · Ctrl+Shift+C: Copy</span>
+        <span className="font-mono">Ctrl+C: Cancel · Ctrl+L: Clear · Up/Down: History · Ctrl+Shift+C: Copy</span>
       </div>
     </section>
   );

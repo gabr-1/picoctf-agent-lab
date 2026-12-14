@@ -29,7 +29,10 @@ export interface ComposerSubmitPayload {
   title: string;
   objective: string;
   description: string;
+  instructions?: string;
+  officialLinks?: string[];
   category: ChallengeCategory;
+  autoDetectCategory: boolean;
   modelChoice: string;
   selectedModel?: PublicModelDescriptor | null;
   executionMode: ExecutionMode;
@@ -108,7 +111,11 @@ export function HeroComposer({
   const [title, setTitle] = useState('');
   const [objective, setObjective] = useState('');
   const [description, setDescription] = useState('');
+  const [instructions, setInstructions] = useState('');
+  const [officialLinksText, setOfficialLinksText] = useState('');
+  const [contextFieldsOpen, setContextFieldsOpen] = useState(false);
   const [category, setCategory] = useState<ChallengeCategory>('Cryptography');
+  const [categoryManuallySelected, setCategoryManuallySelected] = useState(false);
   const [targetChallengeId, setTargetChallengeId] = useState<string>('new');
   const [modelChoice, setModelChoice] = useState<string>('auto');
   const [selectedModelCache, setSelectedModelCache] = useState<PublicModelDescriptor | null>(null);
@@ -143,6 +150,7 @@ export function HeroComposer({
 
   const handleChipClick = (chipCategory: ChallengeCategory) => {
     setCategory(chipCategory);
+    setCategoryManuallySelected(true);
     setValidationError(null);
     if (!description.trim()) {
       setDescription(
@@ -197,12 +205,33 @@ export function HeroComposer({
       return;
     }
 
+    const parsedLinks = officialLinksText
+      .split(/[\s,\n]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+
+    for (const rawLink of parsedLinks) {
+      try {
+        const parsed = new URL(rawLink);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          setValidationError('Official competition links must start with http:// or https://.');
+          return;
+        }
+      } catch {
+        setValidationError(`Invalid official link URL: ${rawLink}`);
+        return;
+      }
+    }
+
     await onSubmit({
       targetChallengeId,
       title,
       objective,
       description,
+      ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+      ...(parsedLinks.length > 0 ? { officialLinks: parsedLinks } : {}),
       category,
+      autoDetectCategory: !categoryManuallySelected,
       modelChoice,
       selectedModel: activeSelectedModel,
       executionMode,
@@ -331,6 +360,64 @@ export function HeroComposer({
               }
               className="min-h-[104px] w-full resize-y bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-[15px]"
             />
+
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <button
+                type="button"
+                onClick={() => setContextFieldsOpen((prev) => !prev)}
+                aria-expanded={contextFieldsOpen}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-cyan-300/85 transition-colors hover:bg-white/5 hover:text-cyan-200"
+              >
+                <ChevronDown
+                  className={`h-3 w-3 transition-transform duration-150 ${
+                    contextFieldsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+                <span>Competition instructions &amp; official links (optional)</span>
+              </button>
+              <span className="text-slate-500">
+                Auto-detects category &amp; remote instance (confirmation required before network access)
+              </span>
+            </div>
+
+            {contextFieldsOpen ? (
+              <div className="mt-2.5 grid grid-cols-1 gap-2.5 rounded-xl border border-white/[0.07] bg-slate-950/60 p-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Competition Instructions
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={5000}
+                    value={instructions}
+                    onChange={(e) => {
+                      setInstructions(e.target.value);
+                      setValidationError(null);
+                    }}
+                    placeholder="Paste nc/ssh/HTTP instructions or portal launch guidance..."
+                    aria-label="Competition instructions"
+                    className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Official Competition Links
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={2000}
+                    value={officialLinksText}
+                    onChange={(e) => {
+                      setOfficialLinksText(e.target.value);
+                      setValidationError(null);
+                    }}
+                    placeholder="Optional http(s) links (instance URLs, artifact downloads, or docs)..."
+                    aria-label="Official competition links"
+                    className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                  />
+                </div>
+              </div>
+            ) : null}
           </div>
 
           {/* Queued Attachments Preview */}

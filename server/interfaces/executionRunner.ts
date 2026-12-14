@@ -58,6 +58,7 @@ export interface ExecutionRequest {
   limits: TerminalResourceLimits;
   networkPolicy: NetworkPolicySpec;
   approvalId?: string;
+  onOutput?: (stream: 'stdout' | 'stderr', data: string) => void;
 }
 
 export interface ExecutionRunnerSession {
@@ -84,6 +85,7 @@ export interface ExecutionRunnerOutcome {
   durationMs: number;
   virtualCwd: string;
   clearScreen?: boolean;
+  streamed?: boolean;
 }
 
 export interface ExecutionRunner {

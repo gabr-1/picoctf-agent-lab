@@ -29,4 +29,3 @@ export interface ChallengeStore {
   adoptLegacyChallenge?(challengeId: string, localOwnerId: string): Promise<Challenge | null>;
   adoptLegacyChallengesForLocalOwner?(localOwnerId: string): Promise<number>;
 }
-

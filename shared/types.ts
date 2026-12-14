@@ -42,6 +42,35 @@ export interface ChallengeInstanceConfig {
   allowedInNetworkPolicy?: boolean;
 }
 
+export const INSTANCE_DETECTION_STATUSES = [
+  'INSTANCE_AVAILABLE',
+  'NO_INSTANCE',
+  'INSTANCE_UNCONFIRMED',
+] as const;
+
+export type ChallengeInstanceDetectionStatus =
+  (typeof INSTANCE_DETECTION_STATUSES)[number];
+
+export interface ChallengeInstanceDetection {
+  status: ChallengeInstanceDetectionStatus;
+  detectedCategory: ChallengeCategory;
+  categoryConfidence: 'high' | 'medium' | 'low';
+  hostname: string | null;
+  port: number | null;
+  protocol: ChallengeInstanceProtocol | null;
+  connectionInstructions: string | null;
+  credentialsRequired: boolean;
+  credentialsHint?: string | null;
+  sourceExcerpt: string | null;
+  sourceLocation?: string | null;
+  missingInformation: string[];
+  downloadableFiles: string[];
+  referenceLinks: string[];
+  reason: string;
+  detectionMode: 'deterministic' | 'ai_assisted';
+  analyzedAt: string;
+}
+
 export interface Challenge {
   id: string;
   ownerId?: string;
@@ -57,6 +86,7 @@ export interface Challenge {
   submittedFlag: string;
   files: ChallengeFile[];
   instance?: ChallengeInstanceConfig;
+  instanceDetection?: ChallengeInstanceDetection;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,6 +104,11 @@ export interface ChallengeCreateInput {
   flagFormat?: string;
   submittedFlag?: string;
   instance?: Partial<ChallengeInstanceConfig>;
+  instanceDetection?: ChallengeInstanceDetection;
+  autoDetectInstance?: boolean;
+  autoDetectCategory?: boolean;
+  instructions?: string;
+  officialLinks?: string[];
 }
 
 export interface ChallengeUpdateInput {
@@ -88,6 +123,7 @@ export interface ChallengeUpdateInput {
   flagFormat?: string;
   submittedFlag?: string;
   instance?: Partial<ChallengeInstanceConfig> | null;
+  instanceDetection?: ChallengeInstanceDetection | null;
 }
 
 export type ModelTier = 'free' | 'local' | 'paid';
@@ -161,7 +197,6 @@ export interface ModelsRefreshResponse extends ModelsCatalogueResponse {
 
 export type TerminalDriverKind =
   | 'preview-sandbox'
-  | 'wsl2-ubuntu'
   | 'container-docker'
   | 'remote-sandbox'
   | 'cloud-shell-process'
@@ -171,9 +206,17 @@ export type HostEnvironmentKind =
   | 'cloud-shell'
   | 'generic-linux'
   | 'windows'
-  | 'windows-wsl2'
   | 'native-ubuntu'
   | 'container';
+
+export interface ExecutionIsolationStatus {
+  level: 'container' | 'workspace-confined-process' | 'virtual-sandbox';
+  osSandboxed: boolean;
+  ptySupported: boolean;
+  summary: string;
+  enforcedControls: string[];
+  limitations: string[];
+}
 
 export interface HostEnvironmentReport {
   environment: HostEnvironmentKind;
@@ -181,15 +224,16 @@ export interface HostEnvironmentReport {
   platform: string;
   arch: string;
   osRelease: string;
+  nodeVersion: string;
   isCloudShell: boolean;
   isContainer: boolean;
-  isWsl: boolean;
   isUbuntu: boolean;
   isWindows: boolean;
   workspaceRoot: string;
   bashAvailable: boolean;
   pythonAvailable: boolean;
   recommendedDriver: TerminalDriverKind;
+  isolation: ExecutionIsolationStatus;
   details: string;
   checkedAt: string;
 }
@@ -204,34 +248,9 @@ export type EnvVarConfigStatus =
   | 'missing_dependency'
   | 'invalid_configuration';
 
-export interface WslDistroInfo {
-  name: string;
-  state: string;
-  version: number;
-  isDefault: boolean;
-  isUbuntu: boolean;
-}
-
-export interface WslEnvironmentReport {
-  platform: string;
-  windowsDetected: boolean;
-  runningInsideWsl: boolean;
-  wsl2Detected: boolean;
-  ubuntuDetected: boolean;
-  selectedDistro: string | null;
-  distros: WslDistroInfo[];
-  workspacePathHost: string;
-  workspacePathWsl: string | null;
-  utilities: Record<string, boolean>;
-  missingUtilities: string[];
-  backendValidated: boolean;
-  validationReason: string;
-  checkedAt: string;
-}
-
 export interface EnvConfigVariableReport {
   key: string;
-  category: 'core' | 'ai_models' | 'terminal_wsl2' | 'security' | 'opencode' | 'legacy';
+  category: 'core' | 'ai_models' | 'terminal_env' | 'security' | 'opencode' | 'legacy';
   status: EnvVarConfigStatus;
   required: boolean;
   isSecret: boolean;
@@ -332,14 +351,41 @@ export interface ModelProvidersSettingsResponse {
   legacyArrayFormatDetected: boolean;
 }
 
+export type ToolAvailabilityState = 'installed' | 'missing' | 'disabled';
+
+export interface TerminalToolStatus {
+  name: string;
+  category: string;
+  description: string;
+  hostInstalled: boolean;
+  availableInActiveDriver: boolean;
+  status?: ToolAvailabilityState;
+  availabilityNote: string;
+  installHint?: string;
+}
+
+export interface TerminalToolsSummary {
+  total: number;
+  installedCount: number;
+  missingCount: number;
+  disabledCount: number;
+  installed: TerminalToolStatus[];
+  missing: TerminalToolStatus[];
+  disabled: TerminalToolStatus[];
+  installCommandHint: string | null;
+}
+
 export interface SystemConfigurationReport {
   initializedAt: string;
   envFilePath: string | null;
   envFilePresent: boolean;
   valid: boolean;
   activeTerminalBackend: TerminalDriverKind;
-  hostEnvironment?: HostEnvironmentReport;
-  wsl: WslEnvironmentReport;
+  hostEnvironment: HostEnvironmentReport;
+  nodeVersion: string;
+  workspaceRoot: string;
+  isolation: ExecutionIsolationStatus;
+  toolsSummary?: TerminalToolsSummary;
   terminalSecurity?: TerminalSecuritySettingsSummary;
   variables: EnvConfigVariableReport[];
   diagnostics: SystemConfigDiagnostic[];
@@ -352,15 +398,6 @@ export interface SystemConfigurationReport {
     aiCommandExecutionDisabled: boolean;
     explicitUserApprovalRequired: boolean;
   };
-}
-
-export interface TerminalToolStatus {
-  name: string;
-  category: string;
-  description: string;
-  hostInstalled: boolean;
-  availableInActiveDriver: boolean;
-  availabilityNote: string;
 }
 
 export interface TerminalHistoryEntry {
@@ -399,8 +436,9 @@ export interface TerminalStatusResponse {
   networkMode: NetworkPolicyMode;
   resourceLimits: TerminalResourceLimits;
   tools: TerminalToolStatus[];
+  toolSummary?: TerminalToolsSummary;
+  isolation?: ExecutionIsolationStatus;
   hostEnvironment?: HostEnvironmentReport;
-  wsl?: WslEnvironmentReport;
 }
 
 export interface SandboxPolicySummary {
@@ -414,6 +452,7 @@ export interface SandboxPolicySummary {
   maxOutputBytes: number;
   commandExecutionEnabled: boolean;
   manualTerminalEnabled: boolean;
+  isolationSummary?: string;
 }
 
 export interface ArchitectureOverviewResponse {

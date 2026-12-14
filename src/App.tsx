@@ -14,7 +14,6 @@ import {
   type ArchitectureOverviewResponse,
   type Challenge,
   type ChallengeCategory,
-  type ChallengeCreateInput,
   type ChallengeFile,
   type ChallengeStatus,
   type ChallengeUpdateInput,
@@ -24,6 +23,7 @@ import {
   createChallenge,
   deleteChallenge,
   deleteChallengeFile,
+  detectStoredChallengeInstance,
   fetchArchitectureOverview,
   fetchChallenges,
   fetchModelsCatalogue,
@@ -43,7 +43,10 @@ import {
   ChallengeDetailPanel,
   type WorkspaceTabId,
 } from './components/ChallengeDetailPanel';
-import { ChallengeFormModal } from './components/ChallengeFormModal';
+import {
+  ChallengeFormModal,
+  type ChallengeModalSubmitPayload,
+} from './components/ChallengeFormModal';
 import {
   HeroComposer,
   type ComposerSubmitPayload,
@@ -437,6 +440,7 @@ export function App() {
         const cleanTitle =
           payload.title.trim() || deriveChallengeTitle(cleanDesc, payload.category);
 
+        setComposerProgress('Creating isolated workspace & analyzing competition instance cues...');
         targetChallenge = await createChallenge({
           title: cleanTitle,
           category: payload.category,
@@ -445,7 +449,16 @@ export function App() {
           status: 'in_progress',
           source: 'Authorized Workspace',
           description: cleanDesc,
-          notes: cleanObjective ? `Objective: ${cleanObjective}` : '',
+          notes: [
+            cleanObjective ? `Objective: ${cleanObjective}` : '',
+            payload.instructions ? `Instructions: ${payload.instructions}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+          autoDetectInstance: true,
+          autoDetectCategory: payload.autoDetectCategory,
+          ...(payload.instructions ? { instructions: payload.instructions } : {}),
+          ...(payload.officialLinks ? { officialLinks: payload.officialLinks } : {}),
         });
         targetId = targetChallenge.id;
         setChallenges((prev) => [targetChallenge, ...prev]);
@@ -494,6 +507,26 @@ export function App() {
               : c
           )
         );
+      }
+
+      // Inspect uploaded workspace files & updated instructions/links for remote instance cues
+      if (
+        payload.files.length > 0 ||
+        payload.targetChallengeId !== 'new'
+      ) {
+        setComposerProgress('Checking workspace files & instructions for remote instances...');
+        try {
+          const detectedRes = await detectStoredChallengeInstance(targetId, {
+            ...(payload.instructions ? { instructions: payload.instructions } : {}),
+            ...(payload.officialLinks ? { officialLinks: payload.officialLinks } : {}),
+            modelChoice: payload.modelChoice || 'auto',
+          });
+          setChallenges((prev) =>
+            prev.map((c) => (c.id === detectedRes.challenge.id ? detectedRes.challenge : c))
+          );
+        } catch {
+          // Non-fatal if detection refresh fails; workspace remains ready for local analysis
+        }
       }
 
       if (payload.executionMode === 'agent') {
@@ -561,15 +594,19 @@ export function App() {
     }
   };
 
-  const handleModalSubmit = async (payload: ChallengeCreateInput) => {
+  const handleModalSubmit = async (payload: ChallengeModalSubmitPayload) => {
     setSubmittingModal(true);
     setModalError(null);
     try {
+      const { clearInstance, ...cleanPayload } = payload;
       if (editingChallenge) {
-        const updated = await updateChallenge(editingChallenge.id, payload);
+        const updated = await updateChallenge(editingChallenge.id, {
+          ...cleanPayload,
+          ...(clearInstance ? { instance: null } : {}),
+        });
         setChallenges((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       } else {
-        const created = await createChallenge(payload);
+        const created = await createChallenge(cleanPayload);
         setChallenges((prev) => [created, ...prev]);
         setSelectedChallengeId(created.id);
         setActiveNav('workspaces');
@@ -604,6 +641,14 @@ export function App() {
           : c
       )
     );
+    try {
+      const detectedRes = await detectStoredChallengeInstance(challengeId);
+      setChallenges((prev) =>
+        prev.map((c) => (c.id === detectedRes.challenge.id ? detectedRes.challenge : c))
+      );
+    } catch {
+      // Non-fatal
+    }
   };
 
   const handleFileDelete = async (challengeId: string, fileId: string) => {
@@ -1098,6 +1143,9 @@ export function App() {
             }}
             onEdit={openEditModal}
             onUpdate={handleChallengeUpdate}
+            onChallengeUpdated={(updated) =>
+              setChallenges((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+            }
             onDelete={handleChallengeDelete}
             onUploadFile={handleFileUpload}
             onDeleteFile={handleFileDelete}

@@ -334,7 +334,8 @@ export class PreviewSandboxDriver implements SandboxDriver {
           description: tool.description,
           hostInstalled,
           availableInActiveDriver: true,
-          availabilityNote: 'Available in preview sandbox (workspace-confined)',
+          status: 'installed',
+          availabilityNote: 'Available in preview sandbox (workspace-confined built-in)',
         };
       }
       return {
@@ -343,9 +344,10 @@ export class PreviewSandboxDriver implements SandboxDriver {
         description: tool.description,
         hostInstalled,
         availableInActiveDriver: false,
+        status: 'disabled',
         availabilityNote: hostInstalled
-          ? 'Installed on host, disabled in preview (requires container or remote runner)'
-          : 'Not installed on host; requires container or remote runner',
+          ? 'Installed on host, disabled in preview-sandbox (switch to Cloud Shell / Linux process driver)'
+          : 'Not installed on host; disabled in preview-sandbox',
       };
     });
   }

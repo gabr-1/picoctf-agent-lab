@@ -86,6 +86,7 @@ export interface CommandExecutionResult {
   truncated: boolean;
   durationMs: number;
   virtualCwd: string;
+  streamed?: boolean;
 }
 
 export interface TerminalService {
@@ -95,7 +96,9 @@ export interface TerminalService {
   executeManualCommand(
     sessionId: string,
     command: string,
-    ownerId?: string
+    ownerId?: string,
+    expectedChallengeId?: string,
+    onOutput?: (stream: 'stdout' | 'stderr', data: string) => void
   ): Promise<CommandExecutionResult & { clearScreen?: boolean }>;
   executeApprovedCommand(
     sessionId: string,

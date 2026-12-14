@@ -3,7 +3,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { HostEnvironmentKind, HostEnvironmentReport, TerminalDriverKind } from '../../shared/types.js';
+import type {
+  ExecutionIsolationStatus,
+  HostEnvironmentKind,
+  HostEnvironmentReport,
+  TerminalDriverKind,
+} from '../../shared/types.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -11,11 +16,14 @@ export interface HostDetectorOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   env?: NodeJS.ProcessEnv;
+  nodeVersion?: string;
   readProcVersion?: () => Promise<string>;
   readOsRelease?: () => Promise<string>;
   checkPathExists?: (p: string) => Promise<boolean>;
   probeBinary?: (bin: string) => Promise<boolean>;
+  rootDir?: string;
   dataDir?: string;
+  workspacesRoot?: string;
 }
 
 async function defaultReadProcVersion(): Promise<string> {
@@ -52,12 +60,87 @@ async function defaultProbeBinary(bin: string): Promise<boolean> {
   }
 }
 
+export function buildExecutionIsolationStatus(params: {
+  driver: TerminalDriverKind;
+  isCloudShell: boolean;
+  isContainer: boolean;
+}): ExecutionIsolationStatus {
+  const { driver, isCloudShell, isContainer } = params;
+
+  if (driver === 'container-docker') {
+    return {
+      level: 'container',
+      osSandboxed: true,
+      ptySupported: false,
+      summary:
+        'Containerized execution via Docker (--network=none, non-root user, read-only rootfs, capabilities dropped).',
+      enforcedControls: [
+        'OS container namespace and filesystem isolation (--read-only, --cap-drop=ALL)',
+        'Host workspace bind-mounted only to /workspace after symlink audit',
+        'Container network disabled (--network=none)',
+        'CPU, memory, PID, file descriptor, and timeout caps enforced',
+      ],
+      limitations: [
+        'Interactive PTY sessions are disabled; commands run per-invocation with buffered/streamed stdio.',
+      ],
+    };
+  }
+
+  if (driver === 'preview-sandbox') {
+    return {
+      level: 'virtual-sandbox',
+      osSandboxed: false,
+      ptySupported: false,
+      summary:
+        'Virtual workspace-confined interpreter (host shell and host process execution are disabled).',
+      enforcedControls: [
+        'Virtual command interpreter restricted to built-in inspection tools only',
+        'Strict workspace path & symlink confinement under DATA_DIR/workspaces',
+        'All outbound network commands blocked',
+        'Output size and execution timeout limits enforced',
+      ],
+      limitations: [
+        'No real host OS binary execution or interactive PTY shell in preview-sandbox mode.',
+      ],
+    };
+  }
+
+  const runtimeLabel = isCloudShell
+    ? 'Google Cloud Shell host'
+    : isContainer
+      ? 'containerized Linux runtime'
+      : 'Linux host';
+
+  return {
+    level: 'workspace-confined-process',
+    osSandboxed: isContainer,
+    ptySupported: false,
+    summary: isContainer
+      ? 'Workspace-confined process runner inside an existing Linux container runtime (no shell interpolation, no interactive PTY).'
+      : `Workspace-confined process runner on ${runtimeLabel} without separate kernel container sandboxing.`,
+    enforcedControls: [
+      'Direct spawn with argument arrays (shell: false) — arbitrary shell interpolation (/bin/bash -c) is blocked',
+      'Workspace path traversal and symlink-escape rejection confined to DATA_DIR/workspaces',
+      'API keys, terminal tokens, and OpenCode secrets stripped from child process environment',
+      'Explicit timeouts (SIGTERM/SIGINT -> SIGKILL), process cancellation, and output byte limits',
+      'Default-deny offline network policy; external competition endpoints require explicit opt-in & DNS SSRF validation',
+    ],
+    limitations: [
+      isContainer
+        ? 'Individual challenge commands share the container user UID without nested per-command chroot/namespaces.'
+        : 'Path and symlink checks do not create OS-level kernel namespaces or chroot; child binaries (e.g. python3/node/gcc) inherit host user OS permissions.',
+      'No pseudo-terminal (PTY) allocated; streaming stdout/stderr pipes run safely without interactive full-screen TTY programs (vim/less/gdb TUI).',
+    ],
+  };
+}
+
 export async function detectHostEnvironment(
   options: HostDetectorOptions = {}
 ): Promise<HostEnvironmentReport> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const env = options.env ?? process.env;
+  const nodeVersion = options.nodeVersion ?? process.version;
   const readProcVersion = options.readProcVersion ?? defaultReadProcVersion;
   const readOsRelease = options.readOsRelease ?? defaultReadOsRelease;
   const checkPathExists = options.checkPathExists ?? defaultCheckPathExists;
@@ -67,36 +150,33 @@ export async function detectHostEnvironment(
   const osRelease = platform === 'linux' ? await readOsRelease() : '';
 
   const prettyOsMatch = osRelease.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
-  const prettyOs = prettyOsMatch ? prettyOsMatch[1] : `${os.type()} ${os.release()}`;
+  const prettyOs =
+    platform === 'linux'
+      ? prettyOsMatch
+        ? prettyOsMatch[1]
+        : `${os.type()} ${os.release()}`
+      : `${os.type()} ${os.release()}`;
 
-  // 1. Google Cloud Shell detection
+  // 1. Google Cloud Shell detection (highest priority on Cloud Shell VMs/containers)
   const hasCloudShellEnv =
     env.CLOUD_SHELL === 'true' ||
-    Boolean(env.DEVSHELL_PROJECT_ID) ||
+    Boolean(env.DEVSHELL_PROJECT_ID?.trim()) ||
     env.GOOGLE_CLOUD_SHELL === 'true';
   const hasDevShellDir = platform === 'linux' && (await checkPathExists('/google/devshell'));
   const isCloudShell = platform === 'linux' && (hasCloudShellEnv || hasDevShellDir);
 
-  // 2. Container detection
-  const hasKService = Boolean(env.K_SERVICE);
+  // 2. Container runtime detection (Cloud Run, Docker, gVisor preview runtime)
+  const hasKService = Boolean(env.K_SERVICE?.trim());
   const hasDockerEnv = platform === 'linux' && (await checkPathExists('/.dockerenv'));
-  const isContainer = !isCloudShell && (hasKService || hasDockerEnv);
+  const isGvisor = platform === 'linux' && /gvisor/i.test(procVersion);
+  const isContainer = !isCloudShell && platform === 'linux' && (hasKService || hasDockerEnv || isGvisor);
 
-  // 3. WSL2 detection
-  const isWsl =
-    platform === 'linux' &&
-    !isCloudShell &&
-    (/microsoft|wsl/i.test(procVersion) || Boolean(env.WSL_DISTRO_NAME?.trim()));
-
-  // 4. Windows host detection
+  // 3. Windows host detection (fallback only)
   const isWindows = platform === 'win32';
 
-  // 5. Ubuntu detection
-  const isUbuntu =
-    platform === 'linux' &&
-    (/ubuntu/i.test(osRelease) || /ubuntu/i.test(env.WSL_DISTRO_NAME ?? ''));
+  // 4. Native Ubuntu detection
+  const isUbuntu = platform === 'linux' && /ubuntu/i.test(osRelease);
 
-  // Classify environment kind
   let environment: HostEnvironmentKind;
   let displayName: string;
   let recommendedDriver: TerminalDriverKind;
@@ -106,33 +186,27 @@ export async function detectHostEnvironment(
     environment = 'cloud-shell';
     displayName = `Google Cloud Shell (${prettyOs})`;
     recommendedDriver = 'cloud-shell-process';
-    details = `Running inside Google Cloud Shell on ${prettyOs} (${arch}). Real process execution via Cloud Shell sandbox driver.`;
-  } else if (isWsl) {
-    environment = 'windows-wsl2';
-    const distroName = env.WSL_DISTRO_NAME?.trim() || (isUbuntu ? 'Ubuntu' : 'WSL2-Linux');
-    displayName = `Windows WSL2 (${distroName})`;
-    recommendedDriver = 'wsl2-ubuntu';
-    details = `Running inside Windows Subsystem for Linux (${distroName}). Full Linux tooling available.`;
+    details = `Running inside Google Cloud Shell on ${prettyOs} (${arch}, Node ${nodeVersion}). Primary execution uses workspace-confined direct process spawning.`;
   } else if (isContainer) {
     environment = 'container';
-    displayName = `Container Runtime (${prettyOs})`;
+    displayName = `Linux Container Runtime (${prettyOs})`;
     recommendedDriver = 'linux-process';
-    details = `Running inside a Linux container environment (${prettyOs}, ${arch}).`;
+    details = `Running inside a containerized Linux environment (${prettyOs}, ${arch}, Node ${nodeVersion}).`;
   } else if (isUbuntu) {
     environment = 'native-ubuntu';
-    displayName = `Ubuntu Linux Native (${prettyOs})`;
+    displayName = `Ubuntu Linux (${prettyOs})`;
     recommendedDriver = 'linux-process';
-    details = `Running on native Ubuntu Linux (${prettyOs}, ${arch}). Standard process execution active.`;
+    details = `Running on Ubuntu Linux (${prettyOs}, ${arch}, Node ${nodeVersion}). Workspace-confined process execution active.`;
   } else if (isWindows) {
     environment = 'windows';
-    displayName = `Microsoft Windows (${os.release()})`;
+    displayName = `Windows (${os.release()})`;
     recommendedDriver = 'preview-sandbox';
-    details = `Running directly on Windows host (${os.release()}). Use WSL2 + Ubuntu for full CTF tools.`;
+    details = `Running on Windows (${os.release()}). Native Linux CTF execution is unavailable; using virtual preview sandbox. Deploy in Google Cloud Shell or Linux for full CTF tooling.`;
   } else {
     environment = 'generic-linux';
     displayName = `Linux (${prettyOs})`;
     recommendedDriver = 'linux-process';
-    details = `Running on ${prettyOs} (${arch}). Standard Linux process execution active.`;
+    details = `Running on ${prettyOs} (${arch}, Node ${nodeVersion}). Workspace-confined Linux process execution active.`;
   }
 
   const [bashAvailable, pythonAvailable] = await Promise.all([
@@ -140,10 +214,24 @@ export async function detectHostEnvironment(
     probeBinary('python3').then(async (hasPy3) => hasPy3 || (await probeBinary('python'))),
   ]);
 
-  // Compute clean, normalized workspace root (strictly POSIX on Linux/Cloud Shell)
-  const dataDirRaw = options.dataDir ?? env.DATA_DIR ?? './data';
-  const resolvedDataDir = path.resolve(process.cwd(), dataDirRaw);
-  const workspaceRoot = path.join(resolvedDataDir, 'workspaces');
+  const baseRoot = path.resolve(options.rootDir ?? process.cwd());
+  let workspaceRoot: string;
+  if (options.workspacesRoot) {
+    workspaceRoot = path.resolve(baseRoot, options.workspacesRoot);
+  } else {
+    const dataDirRaw = (options.dataDir ?? env.DATA_DIR ?? './data').trim() || './data';
+    const resolvedDataDir = path.resolve(baseRoot, dataDirRaw);
+    workspaceRoot =
+      path.basename(resolvedDataDir) === 'workspaces'
+        ? resolvedDataDir
+        : path.join(resolvedDataDir, 'workspaces');
+  }
+
+  const isolation = buildExecutionIsolationStatus({
+    driver: recommendedDriver,
+    isCloudShell,
+    isContainer,
+  });
 
   return {
     environment,
@@ -151,15 +239,16 @@ export async function detectHostEnvironment(
     platform,
     arch,
     osRelease: prettyOs,
+    nodeVersion,
     isCloudShell,
     isContainer,
-    isWsl,
     isUbuntu,
     isWindows,
     workspaceRoot,
     bashAvailable,
     pythonAvailable,
     recommendedDriver,
+    isolation,
     details,
     checkedAt: new Date().toISOString(),
   };

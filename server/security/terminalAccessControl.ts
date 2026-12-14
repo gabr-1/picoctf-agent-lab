@@ -92,20 +92,32 @@ export class TerminalAccessController {
       config.authRequired ??
       (this.isProduction || envAuthRequired || (!envAuthExplicitlyDisabled && this.configuredToken !== null));
 
-    const rawOrigins =
+    const explicitOrigins =
       config.allowedOrigins ??
       (process.env.ALLOWED_WS_ORIGINS ?? '')
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
 
+    const runtimeAppOrigins =
+      config.allowedOrigins === undefined
+        ? [
+            ...(process.env.APP_URL ? [process.env.APP_URL] : []),
+            ...(process.env.SHARED_APP_URL ? [process.env.SHARED_APP_URL] : []),
+          ]
+        : [];
+
+    const normalizedExplicit = explicitOrigins
+      .map((o) => normalizeOrigin(o))
+      .filter((o): o is string => Boolean(o));
+
     this.allowedOrigins = new Set(
-      rawOrigins.map((o) => normalizeOrigin(o)).filter((o): o is string => Boolean(o))
+      [...normalizedExplicit, ...runtimeAppOrigins.map((o) => normalizeOrigin(o)).filter((o): o is string => Boolean(o))]
     );
 
     const envRequireOrigin = process.env.TERMINAL_REQUIRE_WS_ORIGIN?.trim() === 'true';
     this.requireOrigin =
-      config.requireOrigin ?? (this.isProduction || this.allowedOrigins.size > 0 || envRequireOrigin);
+      config.requireOrigin ?? (this.isProduction || normalizedExplicit.length > 0 || envRequireOrigin);
 
     // Ephemeral per-process HMAC key used only for short-lived tickets or scoped dev tokens;
     // never a hardcoded production secret.
@@ -353,14 +365,11 @@ export class TerminalAccessController {
       return { ok: false, reason: 'Malformed Origin header.' };
     }
 
-    if (this.allowedOrigins.size > 0) {
-      if (!this.allowedOrigins.has(normalized)) {
-        return { ok: false, reason: `Untrusted WebSocket Origin: ${normalized}` };
-      }
+    if (this.allowedOrigins.has(normalized)) {
       return { ok: true };
     }
 
-    // No explicit allowlist configured: enforce strict same-host check against Host / X-Forwarded-Host
+    // Strict same-host check against Host / X-Forwarded-Host (supports Cloud Run, AI Studio & Cloud Shell preview proxies)
     const forwardedHost = req.headers['x-forwarded-host'];
     const rawHost =
       (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) ?? req.headers.host;
@@ -368,16 +377,23 @@ export class TerminalAccessController {
       return { ok: false, reason: 'Missing Host header.' };
     }
 
-    const originHost = new URL(normalized).host.toLowerCase();
-    const requestHost = rawHost.split(',')[0].trim().toLowerCase();
-    if (originHost !== requestHost) {
-      return {
-        ok: false,
-        reason: `Cross-origin WebSocket rejected (${originHost} !== ${requestHost}).`,
-      };
+    const parsedOrigin = new URL(normalized);
+    const originHost = parsedOrigin.host.toLowerCase();
+    let requestHost = rawHost.split(',')[0].trim().toLowerCase();
+    if (parsedOrigin.protocol === 'https:' && requestHost.endsWith(':443')) {
+      requestHost = requestHost.slice(0, -4);
+    } else if (parsedOrigin.protocol === 'http:' && requestHost.endsWith(':80')) {
+      requestHost = requestHost.slice(0, -3);
     }
 
-    return { ok: true };
+    if (originHost === requestHost) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      reason: `Cross-origin WebSocket rejected (${originHost} !== ${requestHost}).`,
+    };
   }
 
   public authorizeWebSocketUpgrade(

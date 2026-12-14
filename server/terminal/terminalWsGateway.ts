@@ -12,6 +12,10 @@ interface ClientCommandMessage {
   command: string;
 }
 
+interface ClientCancelMessage {
+  type: 'cancel';
+}
+
 interface ClientResizeMessage {
   type: 'resize';
   cols: number;
@@ -24,6 +28,7 @@ interface ClientPingMessage {
 
 type IncomingClientMessage =
   | ClientCommandMessage
+  | ClientCancelMessage
   | ClientResizeMessage
   | ClientPingMessage;
 
@@ -119,7 +124,8 @@ export function attachTerminalWebSocket(
         driver: status.activeDriver,
         driverName: status.driverName,
         executesHostCommands: status.executesHostCommands,
-        networkMode: status.networkMode,
+        networkMode: session.networkMode,
+        isolation: status.isolation,
         historyCommands,
       });
 
@@ -141,6 +147,12 @@ export function attachTerminalWebSocket(
           return;
         }
 
+        if (msg.type === 'cancel' && sessionId) {
+          const cancelled = terminalService.cancelSessionCommand(sessionId, ownerId);
+          sendJson(ws, { type: 'cancelled', cancelled });
+          return;
+        }
+
         if (msg.type === 'resize' && sessionId) {
           if (typeof msg.cols === 'number' && typeof msg.rows === 'number') {
             terminalService.resizeSession(sessionId, msg.cols, msg.rows, ownerId);
@@ -154,25 +166,33 @@ export function attachTerminalWebSocket(
 
           commandQueue = commandQueue
             .then(async () => {
+              let streamedChunks = false;
               const result = await terminalService.executeManualCommand(
                 activeSessionId,
                 cmd,
                 ownerId,
-                challengeId
+                challengeId,
+                (stream, data) => {
+                  streamedChunks = true;
+                  sendJson(ws, { type: 'output', stream, data });
+                }
               );
               if (result.clearScreen) {
                 sendJson(ws, { type: 'clear' });
               }
-              if (result.stdout) {
-                sendJson(ws, { type: 'output', stream: 'stdout', data: result.stdout });
-              }
-              if (result.stderr) {
-                sendJson(ws, { type: 'output', stream: 'stderr', data: result.stderr });
+              if (!result.streamed && !streamedChunks) {
+                if (result.stdout) {
+                  sendJson(ws, { type: 'output', stream: 'stdout', data: result.stdout });
+                }
+                if (result.stderr) {
+                  sendJson(ws, { type: 'output', stream: 'stderr', data: result.stderr });
+                }
               }
               sendJson(ws, {
                 type: 'prompt',
                 virtualCwd: result.virtualCwd,
                 exitCode: result.exitCode,
+                timedOut: result.timedOut,
               });
             })
             .catch((err) => {

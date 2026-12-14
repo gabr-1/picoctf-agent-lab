@@ -3,18 +3,28 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
   EnvConfigVariableReport,
+  HostEnvironmentReport,
   SystemConfigDiagnostic,
   SystemConfigurationReport,
   TerminalAllowedTargetEntry,
   TerminalDriverKind,
   TerminalSecuritySettingsSummary,
-  WslEnvironmentReport,
+  TerminalToolsSummary,
 } from '../../shared/types.js';
 import {
   parseAuthorizedTargetsEnv,
   validateCompetitionTarget,
 } from '../terminal/networkPolicy.js';
-import { detectWslEnvironment, type WslDetectorOptions } from './wslDetector.js';
+import {
+  categorizeToolStatuses,
+  PLANNED_CTF_TOOLS,
+  probeHostToolAvailability,
+} from '../terminal/toolAvailability.js';
+import {
+  buildExecutionIsolationStatus,
+  detectHostEnvironment,
+  type HostDetectorOptions,
+} from './hostEnvironmentDetector.js';
 
 export const SECRET_MASK = '[CONFIGURED · HIDDEN]';
 
@@ -39,9 +49,10 @@ export interface EnvConfigInitOptions {
   rootDir?: string;
   env?: NodeJS.ProcessEnv;
   writeEnvFile?: boolean;
-  detectorOptions?: WslDetectorOptions;
+  hostDetectorOptions?: HostDetectorOptions;
+  hostReportOverride?: HostEnvironmentReport;
   activeTerminalBackendOverride?: TerminalDriverKind;
-  wslReportOverride?: WslEnvironmentReport;
+  toolsSummaryOverride?: TerminalToolsSummary;
 }
 
 export function parseDotEnv(content: string): Record<string, string> {
@@ -179,77 +190,6 @@ export async function persistEnvUpdates(
     envExamplePath,
     options
   );
-}
-
-const BLOCKED_WSL_SYSTEM_ROOTS = new Set([
-  '/',
-  '/bin',
-  '/boot',
-  '/dev',
-  '/etc',
-  '/lib',
-  '/lib64',
-  '/opt',
-  '/proc',
-  '/root',
-  '/run',
-  '/sbin',
-  '/sys',
-  '/tmp',
-  '/usr',
-  '/var',
-  '/mnt',
-]);
-
-export function validateWslWorkspaceRootPath(
-  rawPath: string,
-  _hostWorkspacesRoot?: string
-): { ok: true; normalizedPath: string } | { ok: false; error: string } {
-  const trimmed = rawPath.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'WSL workspace root cannot be empty.' };
-  }
-  if (trimmed.includes('\0')) {
-    return { ok: false, error: 'WSL workspace root contains invalid null characters.' };
-  }
-  if (trimmed.includes('\\')) {
-    return {
-      ok: false,
-      error: 'WSL workspace root must use POSIX forward slashes (for example /mnt/c/.../workspaces or /home/user/...).',
-    };
-  }
-  if (!trimmed.startsWith('/')) {
-    return {
-      ok: false,
-      error: 'WSL workspace root must be an absolute Linux path starting with "/".',
-    };
-  }
-  const segments = trimmed.split('/').filter(Boolean);
-  if (segments.some((seg) => seg === '..')) {
-    return { ok: false, error: 'Path traversal segments ("..") are not allowed in WSL_WORKSPACE_ROOT.' };
-  }
-
-  let normalized = path.posix.normalize(trimmed);
-  if (normalized.length > 1 && normalized.endsWith('/')) {
-    normalized = normalized.slice(0, -1);
-  }
-
-  if (BLOCKED_WSL_SYSTEM_ROOTS.has(normalized)) {
-    return {
-      ok: false,
-      error: `Refusing to use protected system directory "${normalized}" as WSL_WORKSPACE_ROOT.`,
-    };
-  }
-
-  const lower = normalized.toLowerCase();
-  if (/^\/mnt\/[a-z]$/i.test(lower) || /^\/mnt\/[a-z]\/windows(?:\/|$)/i.test(lower)) {
-    return {
-      ok: false,
-      error: `Refusing to use bare drive or Windows system path "${normalized}" as WSL_WORKSPACE_ROOT.`,
-    };
-  }
-
-  return { ok: true, normalizedPath: normalized };
 }
 
 export function validateAndFormatAllowedTargets(
@@ -449,7 +389,6 @@ export async function initializeEnvironmentConfig(
     // .env will be created below when writeEnvFile is enabled
   }
 
-  // Track which variables were already provided before auto-configuration
   const preExistingNonEmpty = new Set<string>();
   for (const [k, v] of Object.entries(env)) {
     if (typeof v === 'string' && v.trim() !== '') {
@@ -471,21 +410,15 @@ export async function initializeEnvironmentConfig(
     dataDirWritable = false;
   }
 
-  // Step 3: Probe WSL2 + Ubuntu environment
-  const wslReport =
-    options.wslReportOverride ??
-    (await detectWslEnvironment({
-      ...options.detectorOptions,
-      workspacePathHost: resolvedWorkspacesDir,
+  // Step 3: Probe Google Cloud Shell / Linux host runtime environment
+  const hostEnvironment =
+    options.hostReportOverride ??
+    (await detectHostEnvironment({
+      ...options.hostDetectorOptions,
+      rootDir,
+      workspacesRoot: resolvedWorkspacesDir,
       env,
     }));
-
-  const wslReady = Boolean(
-    wslReport.wsl2Detected &&
-      wslReport.ubuntuDetected &&
-      wslReport.backendValidated &&
-      wslReport.selectedDistro
-  );
 
   // Step 4: Auto-populate safe non-secret defaults & locally generated terminal token
   const generatedKeys = new Set<string>();
@@ -511,15 +444,12 @@ export async function initializeEnvironmentConfig(
   setIfMissing('MAX_USD_BUDGET_PER_RUN', '0');
   setIfMissing('ENABLE_DOCKER_SANDBOX', 'false');
 
-  if (wslReport.selectedDistro) {
-    setIfMissing('WSL_DISTRO_NAME', wslReport.selectedDistro);
-  }
-  if (wslReport.workspacePathWsl) {
-    setIfMissing('WSL_WORKSPACE_ROOT', wslReport.workspacePathWsl);
-  }
-
-  const autoDriver: TerminalDriverKind = wslReady ? 'wsl2-ubuntu' : 'preview-sandbox';
-  if (!env.TERMINAL_DRIVER || env.TERMINAL_DRIVER.trim() === '' || env.TERMINAL_DRIVER.trim() === 'auto') {
+  const autoDriver: TerminalDriverKind = hostEnvironment.recommendedDriver;
+  if (
+    !env.TERMINAL_DRIVER ||
+    env.TERMINAL_DRIVER.trim() === '' ||
+    env.TERMINAL_DRIVER.trim() === 'auto'
+  ) {
     env.TERMINAL_DRIVER = autoDriver;
     autoConfiguredKeys.add('TERMINAL_DRIVER');
   }
@@ -543,8 +473,6 @@ export async function initializeEnvironmentConfig(
       { key: 'MAX_USD_BUDGET_PER_RUN', value: env.MAX_USD_BUDGET_PER_RUN ?? '0' },
       { key: 'ENABLE_DOCKER_SANDBOX', value: env.ENABLE_DOCKER_SANDBOX ?? 'false' },
       { key: 'TERMINAL_DRIVER', value: env.TERMINAL_DRIVER ?? autoDriver },
-      { key: 'WSL_DISTRO_NAME', value: env.WSL_DISTRO_NAME ?? '' },
-      { key: 'WSL_WORKSPACE_ROOT', value: env.WSL_WORKSPACE_ROOT ?? '' },
       { key: 'TERMINAL_AUTH_REQUIRED', value: env.TERMINAL_AUTH_REQUIRED ?? 'false' },
       { key: 'TERMINAL_ACCESS_TOKEN', value: env.TERMINAL_ACCESS_TOKEN ?? '' },
       { key: 'TERMINAL_NETWORK_MODE', value: env.TERMINAL_NETWORK_MODE ?? 'offline' },
@@ -575,10 +503,11 @@ export async function initializeEnvironmentConfig(
     envFilePresent,
     dataDirWritable,
     resolvedWorkspacesDir,
-    wslReport,
+    hostEnvironment,
     autoConfiguredKeys,
     generatedKeys,
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
+    toolsSummaryOverride: options.toolsSummaryOverride,
   });
 }
 
@@ -605,11 +534,12 @@ export async function validateEnvironmentConfig(
     dataDirWritable = false;
   }
 
-  const wslReport =
-    options.wslReportOverride ??
-    (await detectWslEnvironment({
-      ...options.detectorOptions,
-      workspacePathHost: resolvedWorkspacesDir,
+  const hostEnvironment =
+    options.hostReportOverride ??
+    (await detectHostEnvironment({
+      ...options.hostDetectorOptions,
+      rootDir,
+      workspacesRoot: resolvedWorkspacesDir,
       env,
     }));
 
@@ -622,10 +552,11 @@ export async function validateEnvironmentConfig(
     envFilePresent,
     dataDirWritable,
     resolvedWorkspacesDir,
-    wslReport,
+    hostEnvironment,
     autoConfiguredKeys: tracked?.autoConfiguredKeys ?? new Set(),
     generatedKeys: tracked?.generatedKeys ?? new Set(),
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
+    toolsSummaryOverride: options.toolsSummaryOverride,
   });
 }
 
@@ -636,39 +567,46 @@ async function buildConfigurationReport(params: {
   envFilePresent: boolean;
   dataDirWritable: boolean;
   resolvedWorkspacesDir: string;
-  wslReport: WslEnvironmentReport;
+  hostEnvironment: HostEnvironmentReport;
   autoConfiguredKeys: Set<string>;
   generatedKeys: Set<string>;
   activeTerminalBackendOverride?: TerminalDriverKind;
+  toolsSummaryOverride?: TerminalToolsSummary;
 }): Promise<SystemConfigurationReport> {
-  const { env, wslReport, autoConfiguredKeys, generatedKeys } = params;
+  const { env, hostEnvironment, autoConfiguredKeys, generatedKeys } = params;
   const envGitIgnored = await checkEnvGitIgnored(params.rootDir);
   const diagnostics: SystemConfigDiagnostic[] = [];
   const variables: EnvConfigVariableReport[] = [];
 
-  const wslReady = Boolean(
-    wslReport.wsl2Detected &&
-      wslReport.ubuntuDetected &&
-      wslReport.backendValidated &&
-      wslReport.selectedDistro
-  );
-
-  // Determine effective active backend safely (Docker is disabled unless explicitly forced)
+  const isLinuxHost = hostEnvironment.platform === 'linux';
   const rawDriver = (env.TERMINAL_DRIVER ?? '').trim();
   const dockerEnabled = env.ENABLE_DOCKER_SANDBOX?.trim() === 'true';
+
   let activeTerminalBackend: TerminalDriverKind =
     params.activeTerminalBackendOverride ??
-    (rawDriver === 'wsl2-ubuntu' && wslReady
-      ? 'wsl2-ubuntu'
-      : rawDriver === 'container' && dockerEnabled
-        ? 'container-docker'
-        : wslReady && (!rawDriver || rawDriver === 'auto')
-          ? 'wsl2-ubuntu'
-          : 'preview-sandbox');
+    (rawDriver === 'cloud-shell-process' && isLinuxHost
+      ? 'cloud-shell-process'
+      : rawDriver === 'linux-process' && isLinuxHost
+        ? 'linux-process'
+        : rawDriver === 'container' && dockerEnabled
+          ? 'container-docker'
+          : rawDriver === 'preview-sandbox' || rawDriver === 'preview'
+            ? 'preview-sandbox'
+            : !rawDriver || rawDriver === 'auto'
+              ? hostEnvironment.recommendedDriver
+              : isLinuxHost
+                ? hostEnvironment.recommendedDriver
+                : 'preview-sandbox');
 
   if (params.activeTerminalBackendOverride) {
     activeTerminalBackend = params.activeTerminalBackendOverride;
   }
+
+  const isolation = buildExecutionIsolationStatus({
+    driver: activeTerminalBackend,
+    isCloudShell: hostEnvironment.isCloudShell,
+    isContainer: hostEnvironment.isContainer,
+  });
 
   // Helper for source classification
   const sourceFor = (key: string): EnvConfigVariableReport['source'] => {
@@ -847,12 +785,12 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 7. ENABLE_DOCKER_SANDBOX (explicitly disabled for WSL2 architecture)
+  // 7. ENABLE_DOCKER_SANDBOX
   const dockerRaw = env.ENABLE_DOCKER_SANDBOX?.trim();
   const dockerValid = isBooleanString(dockerRaw);
   variables.push({
     key: 'ENABLE_DOCKER_SANDBOX',
-    category: 'terminal_wsl2',
+    category: 'terminal_env',
     status: !dockerValid
       ? 'invalid_configuration'
       : dockerEnabled
@@ -863,139 +801,68 @@ async function buildConfigurationReport(params: {
     hasValue: Boolean(dockerRaw),
     displayValue: dockerRaw ?? null,
     source: dockerEnabled ? 'existing_env' : sourceFor('ENABLE_DOCKER_SANDBOX'),
-    description: 'Obsolete Docker sandbox toggle; disabled in favor of WSL2 + Ubuntu or preview sandbox.',
+    description: 'Optional Docker container isolation toggle (disabled by default in Cloud Shell / preview environments).',
     ...(dockerEnabled
       ? {
           diagnostic:
-            'Docker sandboxing is deprecated under the WSL2 + Ubuntu architecture. Set ENABLE_DOCKER_SANDBOX=false unless intentionally testing legacy Docker mode.',
+            'ENABLE_DOCKER_SANDBOX is true; Docker daemon availability is required when TERMINAL_DRIVER=container.',
         }
       : {}),
   });
-  if (dockerEnabled) {
-    diagnostics.push({
-      severity: 'warning',
-      code: 'DOCKER_LEGACY_ENABLED',
-      message: 'ENABLE_DOCKER_SANDBOX is true; Docker has been replaced by WSL2 + Ubuntu.',
-      keys: ['ENABLE_DOCKER_SANDBOX'],
-    });
-  }
 
   // 8. TERMINAL_DRIVER
-  const validDrivers = new Set(['wsl2-ubuntu', 'preview-sandbox', 'preview', 'container', 'auto']);
+  const validDrivers = new Set([
+    'cloud-shell-process',
+    'linux-process',
+    'preview-sandbox',
+    'preview',
+    'container',
+    'auto',
+  ]);
   let driverStatus: EnvConfigVariableReport['status'] = 'automatically_configured';
   let driverDiag: string | undefined;
   if (!rawDriver || !validDrivers.has(rawDriver)) {
     driverStatus = 'invalid_configuration';
-    driverDiag = `Unsupported TERMINAL_DRIVER "${rawDriver}". Expected wsl2-ubuntu or preview-sandbox.`;
-  } else if (rawDriver === 'wsl2-ubuntu' && !wslReady) {
+    driverDiag = `Unsupported TERMINAL_DRIVER "${rawDriver}". Expected cloud-shell-process, linux-process, auto, container, or preview-sandbox.`;
+  } else if ((rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process') && !isLinuxHost) {
     driverStatus = 'missing_dependency';
-    driverDiag = `${wslReport.validationReason} Active fallback: ${activeTerminalBackend}.`;
+    driverDiag = `${rawDriver} requires a Linux / Google Cloud Shell host. Falling back to ${activeTerminalBackend}.`;
     diagnostics.push({
       severity: 'warning',
-      code: 'WSL2_DRIVER_FALLBACK',
+      code: 'LINUX_DRIVER_FALLBACK',
       message: driverDiag,
-      keys: ['TERMINAL_DRIVER', 'WSL_DISTRO_NAME'],
+      keys: ['TERMINAL_DRIVER'],
     });
-  } else if (rawDriver === 'wsl2-ubuntu' && wslReady) {
-    driverStatus = 'detected';
   } else if (rawDriver === 'container' && !dockerEnabled) {
     driverStatus = 'invalid_configuration';
-    driverDiag = 'TERMINAL_DRIVER=container requires ENABLE_DOCKER_SANDBOX=true, which is disabled.';
+    driverDiag = 'TERMINAL_DRIVER=container requires ENABLE_DOCKER_SANDBOX=true.';
     diagnostics.push({
       severity: 'warning',
       code: 'DOCKER_DRIVER_DISABLED',
       message: driverDiag,
       keys: ['TERMINAL_DRIVER', 'ENABLE_DOCKER_SANDBOX'],
     });
+  } else if (rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process') {
+    driverStatus = 'detected';
   }
   variables.push({
     key: 'TERMINAL_DRIVER',
-    category: 'terminal_wsl2',
+    category: 'terminal_env',
     status: driverStatus,
     required: true,
     isSecret: false,
     hasValue: Boolean(rawDriver),
     displayValue: rawDriver || null,
-    source: wslReady && rawDriver === 'wsl2-ubuntu' ? 'detected' : sourceFor('TERMINAL_DRIVER'),
-    description: 'Active terminal execution backend (wsl2-ubuntu when WSL2 + Ubuntu is ready, or preview-sandbox).',
+    source:
+      rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process'
+        ? 'detected'
+        : sourceFor('TERMINAL_DRIVER'),
+    description:
+      'Active terminal execution backend (cloud-shell-process / linux-process on Cloud Shell & Linux, container with Docker, or preview-sandbox).',
     ...(driverDiag ? { diagnostic: driverDiag } : {}),
   });
 
-  // 9. WSL_DISTRO_NAME
-  const wslDistroVal = env.WSL_DISTRO_NAME?.trim() || '';
-  const wslDistroStatus: EnvConfigVariableReport['status'] = wslReady
-    ? 'detected'
-    : wslDistroVal
-      ? 'missing_dependency'
-      : 'missing_dependency';
-  variables.push({
-    key: 'WSL_DISTRO_NAME',
-    category: 'terminal_wsl2',
-    status: wslDistroStatus,
-    required: false,
-    isSecret: false,
-    hasValue: Boolean(wslDistroVal),
-    displayValue: wslDistroVal || null,
-    source: wslDistroVal ? (wslReady ? 'detected' : 'existing_env') : 'optional_disabled',
-    description: 'Detected WSL2 Ubuntu distribution name used for workspace terminal execution.',
-    ...(!wslReady
-      ? {
-          diagnostic: wslReport.validationReason,
-        }
-      : {}),
-  });
-
-  // 10. WSL_WORKSPACE_ROOT
-  const wslWorkspaceVal = env.WSL_WORKSPACE_ROOT?.trim() || '';
-  const wslWorkspaceCheck = wslWorkspaceVal
-    ? validateWslWorkspaceRootPath(wslWorkspaceVal, params.resolvedWorkspacesDir)
-    : null;
-  let wslWorkspaceStatus: EnvConfigVariableReport['status'] = 'missing_dependency';
-  let wslWorkspaceDiag: string | undefined = !wslReady
-    ? 'Available automatically when running on Windows with WSL2 + Ubuntu.'
-    : undefined;
-  if (wslWorkspaceCheck && !wslWorkspaceCheck.ok) {
-    wslWorkspaceStatus = 'invalid_configuration';
-    wslWorkspaceDiag = wslWorkspaceCheck.error;
-    diagnostics.push({
-      severity: 'error',
-      code: 'INVALID_WSL_WORKSPACE_ROOT',
-      message: wslWorkspaceCheck.error,
-      keys: ['WSL_WORKSPACE_ROOT'],
-    });
-  } else if (wslReady && wslWorkspaceVal) {
-    wslWorkspaceStatus = 'detected';
-  }
-  variables.push({
-    key: 'WSL_WORKSPACE_ROOT',
-    category: 'terminal_wsl2',
-    status: wslWorkspaceStatus,
-    required: false,
-    isSecret: false,
-    hasValue: Boolean(wslWorkspaceVal),
-    displayValue: wslWorkspaceVal || null,
-    source: wslWorkspaceVal ? (wslReady ? 'detected' : 'existing_env') : 'optional_disabled',
-    description: 'Linux mount path inside WSL2 corresponding to host challenge workspaces.',
-    ...(wslWorkspaceDiag ? { diagnostic: wslWorkspaceDiag } : {}),
-  });
-
-  if (!wslReady) {
-    diagnostics.push({
-      severity: 'info',
-      code: 'WSL2_UNAVAILABLE_ON_HOST',
-      message: wslReport.validationReason,
-      keys: ['WSL_DISTRO_NAME', 'WSL_WORKSPACE_ROOT', 'TERMINAL_DRIVER'],
-    });
-  } else if (wslReport.missingUtilities.length > 0) {
-    diagnostics.push({
-      severity: 'info',
-      code: 'WSL2_OPTIONAL_UTILITIES_MISSING',
-      message: `Optional CTF tools missing inside WSL2 (${wslReport.selectedDistro}): ${wslReport.missingUtilities.join(', ')}.`,
-      keys: ['WSL_DISTRO_NAME'],
-    });
-  }
-
-  // 11. TERMINAL_AUTH_REQUIRED
+  // 9. TERMINAL_AUTH_REQUIRED
   const authReqRaw = env.TERMINAL_AUTH_REQUIRED?.trim();
   const authReqValid = isBooleanString(authReqRaw);
   const isProd = env.NODE_ENV?.trim() === 'production';
@@ -1023,7 +890,7 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 12. TERMINAL_ACCESS_TOKEN
+  // 10. TERMINAL_ACCESS_TOKEN
   const tokenVal = env.TERMINAL_ACCESS_TOKEN?.trim() ?? '';
   const tokenStrong = tokenVal.length >= 24;
   variables.push({
@@ -1049,7 +916,7 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 13. TERMINAL_NETWORK_MODE
+  // 11. TERMINAL_NETWORK_MODE
   const netMode = env.TERMINAL_NETWORK_MODE?.trim() ?? '';
   const netModeValid = netMode === 'offline' || netMode === 'restricted-competition';
   variables.push({
@@ -1065,7 +932,7 @@ async function buildConfigurationReport(params: {
     ...(!netModeValid ? { diagnostic: 'Expected offline or restricted-competition.' } : {}),
   });
 
-  // 14. TERMINAL_COMPETITION_MODE_ENABLED & TERMINAL_ALLOWED_TARGETS
+  // 12. TERMINAL_COMPETITION_MODE_ENABLED & TERMINAL_ALLOWED_TARGETS
   const compRaw = env.TERMINAL_COMPETITION_MODE_ENABLED?.trim();
   const compEnabled = compRaw?.toLowerCase() === 'true';
   variables.push({
@@ -1100,7 +967,8 @@ async function buildConfigurationReport(params: {
     }
   } else if (compEnabled && netMode === 'restricted-competition') {
     allowedTargetsStatus = 'requires_user_input';
-    allowedTargetsDiag = 'Competition mode is enabled with no TERMINAL_ALLOWED_TARGETS; terminal fails closed to offline.';
+    allowedTargetsDiag =
+      'Competition mode is enabled with no TERMINAL_ALLOWED_TARGETS; terminal fails closed to offline.';
   }
   variables.push({
     key: 'TERMINAL_ALLOWED_TARGETS',
@@ -1115,7 +983,7 @@ async function buildConfigurationReport(params: {
     ...(allowedTargetsDiag ? { diagnostic: allowedTargetsDiag } : {}),
   });
 
-  // 15. TERMINAL_REQUIRE_WS_ORIGIN & ALLOWED_WS_ORIGINS
+  // 13. TERMINAL_REQUIRE_WS_ORIGIN & ALLOWED_WS_ORIGINS
   const reqOriginRaw = env.TERMINAL_REQUIRE_WS_ORIGIN?.trim();
   variables.push({
     key: 'TERMINAL_REQUIRE_WS_ORIGIN',
@@ -1159,7 +1027,7 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 16. Stage 6 OpenCode Optional Variables (never invented; remain disabled until configured)
+  // 14. Stage 6 OpenCode Optional Variables
   const opencodeEnabledRaw = env.OPENCODE_ENABLED?.trim() ?? 'false';
   const opencodeEnabled = opencodeEnabledRaw.toLowerCase() === 'true';
   const opencodeServerUrl = env.OPENCODE_SERVER_URL?.trim() ?? '';
@@ -1283,7 +1151,7 @@ async function buildConfigurationReport(params: {
     description: 'Optional default model identifier passed to OpenCode sessions.',
   });
 
-  // Legacy Docker variables — only surface if user has them in env (marked deprecated/disabled)
+  // Optional Docker container configuration
   for (const legacyKey of ['SANDBOX_DOCKER_IMAGE', 'SANDBOX_CONTAINER_USER']) {
     const legacyVal = env[legacyKey]?.trim();
     if (legacyVal) {
@@ -1295,9 +1163,8 @@ async function buildConfigurationReport(params: {
         isSecret: false,
         hasValue: true,
         displayValue: legacyVal,
-        source: 'deprecated_disabled',
-        description: 'Legacy Docker container setting preserved for compatibility only; inactive under WSL2.',
-        diagnostic: 'Docker sandboxing is disabled; this setting is not used.',
+        source: dockerEnabled ? 'existing_env' : 'deprecated_disabled',
+        description: 'Docker container sandbox parameter (used only when ENABLE_DOCKER_SANDBOX=true).',
       });
     }
   }
@@ -1337,11 +1204,64 @@ async function buildConfigurationReport(params: {
     networkMode: netMode === 'restricted-competition' ? 'restricted-competition' : 'offline',
     competitionModeEnabled: compEnabled,
     allowedTargets: parsedAllowedTargets,
-    workspaceBoundaryRoot: params.resolvedWorkspacesDir,
+    workspaceBoundaryRoot: hostEnvironment.workspaceRoot,
     aiCommandExecutionEnabled: false,
     targetFormatNote:
       'TERMINAL_ALLOWED_TARGETS permits only explicit competition endpoints ([tcp://|udp://]host:port) when restricted competition mode is opted in. Filesystem access stays confined to DATA_DIR/workspaces.',
   };
+
+  let toolsSummary = params.toolsSummaryOverride;
+  if (!toolsSummary) {
+    const hostAvailability = await probeHostToolAvailability().catch(() => ({} as Record<string, boolean>));
+    const mappedTools = PLANNED_CTF_TOOLS.map((tool) => {
+      const hostInstalled = Boolean(hostAvailability[tool.name]);
+      if (activeTerminalBackend === 'preview-sandbox') {
+        const previewBuiltins = new Set([
+          'ls',
+          'pwd',
+          'cd',
+          'cat',
+          'head',
+          'tail',
+          'wc',
+          'find',
+          'grep',
+          'file',
+          'strings',
+          'xxd',
+          'hexdump',
+          'base64',
+          'sha256sum',
+          'md5sum',
+          'stat',
+        ]);
+        const available = previewBuiltins.has(tool.name);
+        return {
+          name: tool.name,
+          category: tool.category,
+          description: tool.description,
+          hostInstalled,
+          availableInActiveDriver: available,
+          status: available ? ('installed' as const) : ('disabled' as const),
+          availabilityNote: available
+            ? 'Built-in preview sandbox command.'
+            : 'Disabled in preview-sandbox mode.',
+        };
+      }
+      return {
+        name: tool.name,
+        category: tool.category,
+        description: tool.description,
+        hostInstalled,
+        availableInActiveDriver: hostInstalled,
+        status: hostInstalled ? ('installed' as const) : ('missing' as const),
+        availabilityNote: hostInstalled
+          ? 'Installed on host runtime and executable via workspace-confined spawn.'
+          : 'Not installed in current runtime environment.',
+      };
+    });
+    toolsSummary = categorizeToolStatuses(mappedTools);
+  }
 
   const hasError = diagnostics.some((d) => d.severity === 'error');
 
@@ -1351,7 +1271,11 @@ async function buildConfigurationReport(params: {
     envFilePresent: params.envFilePresent,
     valid: !hasError,
     activeTerminalBackend,
-    wsl: wslReport,
+    hostEnvironment,
+    nodeVersion: hostEnvironment.nodeVersion,
+    workspaceRoot: hostEnvironment.workspaceRoot,
+    isolation,
+    toolsSummary,
     terminalSecurity,
     variables,
     diagnostics,

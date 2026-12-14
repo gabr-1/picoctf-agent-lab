@@ -335,6 +335,7 @@ export class SharedEvidenceStore {
         'notes',
         'flagFormat',
         'source',
+        'instanceDetection',
         this.challenge.id,
       ]);
       const normalizedRef = allowedFields.has(src.refId) ? src.refId : 'description';

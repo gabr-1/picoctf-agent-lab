@@ -6,6 +6,8 @@ import type {
   Challenge,
   ChallengeCreateInput,
   ChallengeFile,
+  ChallengeInstanceConfig,
+  ChallengeInstanceDetection,
   ChallengeIntelligenceResponse,
   ChallengeLearningState,
   ChallengeProfile,
@@ -50,7 +52,6 @@ import type {
   TerminalStatusResponse,
   VerificationAndReportsResponse,
   VerificationAssessment,
-  WslEnvironmentReport,
 } from '@shared/types';
 
 export interface ModelsCatalogueQuery {
@@ -316,26 +317,112 @@ export async function saveTerminalAllowedTargets(
   }>(res);
 }
 
-export async function detectWslSettings(): Promise<{ wsl: WslEnvironmentReport }> {
-  const res = await authorizedFetch('/api/system/config/wsl/detect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  return parseJsonResponse<{ wsl: WslEnvironmentReport }>(res);
+export async function probeChallengeInstance(challengeId: string): Promise<{
+  challenge: Challenge;
+  probe: {
+    reachable: boolean;
+    status: string;
+    latencyMs: number;
+    message: string;
+    probedAt: string;
+  };
+}> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/instance/probe`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }
+  );
+  return parseJsonResponse(res);
 }
 
-export async function saveWslSettings(payload: {
-  distroName?: string;
-  workspaceRoot?: string;
-  clearManualOverrides?: boolean;
-}): Promise<{ ok: boolean; report: SystemConfigurationReport }> {
-  const res = await authorizedFetch('/api/system/config/wsl', {
-    method: 'PUT',
+export async function detectChallengeInstance(payload: {
+  title?: string;
+  description?: string;
+  notes?: string;
+  instructions?: string;
+  officialLinks?: string[];
+  uploadedFiles?: Array<{ name: string; contentPreview?: string }>;
+  useAi?: boolean;
+  modelChoice?: string;
+}): Promise<{
+  detection: ChallengeInstanceDetection;
+  proposedInstance: Partial<ChallengeInstanceConfig> | null;
+}> {
+  const res = await authorizedFetch('/api/challenges/detect-instance', {
+    method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<{ ok: boolean; report: SystemConfigurationReport }>(res);
+  return parseJsonResponse(res);
+}
+
+export async function detectStoredChallengeInstance(
+  challengeId: string,
+  payload: {
+    instructions?: string;
+    officialLinks?: string[];
+    useAi?: boolean;
+    modelChoice?: string;
+  } = {}
+): Promise<{
+  challenge: Challenge;
+  detection: ChallengeInstanceDetection;
+}> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/instance/detect`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJsonResponse(res);
+}
+
+export interface TerminalChallengePolicyResponse {
+  challengeId: string;
+  networkMode: 'offline' | 'restricted-competition';
+  defaultEgress: 'deny' | 'allow';
+  allowedTargets: Array<{
+    host: string;
+    port: number;
+    protocol: 'tcp' | 'udp';
+    scope: 'workspace' | 'global';
+  }>;
+}
+
+export async function fetchTerminalChallengePolicy(
+  challengeId: string,
+  explicitToken?: string
+): Promise<TerminalChallengePolicyResponse> {
+  const res = await authorizedFetch(
+    `/api/terminal/${encodeURIComponent(challengeId)}/policy`,
+    {},
+    explicitToken
+  );
+  return parseJsonResponse<TerminalChallengePolicyResponse>(res);
+}
+
+export async function allowChallengeInstanceTarget(
+  challengeId: string,
+  approved: boolean
+): Promise<{
+  ok: boolean;
+  challenge: Challenge;
+  allowedTarget: { protocol: string; host: string; port: number } | null;
+}> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/instance/allow`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved }),
+    }
+  );
+  return parseJsonResponse(res);
 }
 
 export interface SaveProviderRequestPayload {

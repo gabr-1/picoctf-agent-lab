@@ -6,9 +6,8 @@ import {
   persistEnvUpdates,
   validateAndFormatAllowedTargets,
   validateEnvironmentConfig,
-  validateWslWorkspaceRootPath,
 } from '../config/environmentConfig.js';
-import { detectWslEnvironment, type WslDetectorOptions } from '../config/wslDetector.js';
+import type { HostDetectorOptions } from '../config/hostEnvironmentDetector.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { SandboxPolicy } from '../interfaces/terminal.js';
 import {
@@ -27,12 +26,10 @@ export interface SystemRouterOptions {
   terminalService?: SandboxTerminalService;
   accessController?: TerminalAccessController;
   providerManager?: ProviderManagerService;
-  wslDetectorOptions?: WslDetectorOptions;
+  hostDetectorOptions?: HostDetectorOptions;
   env?: NodeJS.ProcessEnv;
   rootDir?: string;
 }
-
-const DISTRO_NAME_REGEX = /^[a-zA-Z0-9._-]{1,80}$/;
 
 export function createSystemRouter(
   store: ChallengeStore,
@@ -50,7 +47,7 @@ export function createSystemRouter(
     terminalService,
     accessController,
     providerManager,
-    wslDetectorOptions,
+    hostDetectorOptions,
     env: targetEnv = process.env,
     rootDir = process.cwd(),
   } = options;
@@ -58,17 +55,18 @@ export function createSystemRouter(
   const resolvedRootDir = path.resolve(rootDir);
   const router = express.Router();
 
-  const buildReport = async () =>
-    validateEnvironmentConfig({
+  const buildReport = async () => {
+    const termStatus = terminalService?.getStatus();
+    return validateEnvironmentConfig({
       rootDir: resolvedRootDir,
       env: targetEnv,
-      detectorOptions: wslDetectorOptions,
+      hostDetectorOptions,
       activeTerminalBackendOverride:
         terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver,
-      wslReportOverride: wslDetectorOptions
-        ? undefined
-        : (terminalService?.getWslReport() ?? undefined),
+      hostReportOverride: hostDetectorOptions ? undefined : (termStatus?.hostEnvironment ?? undefined),
+      toolsSummaryOverride: termStatus?.toolSummary,
     });
+  };
 
   router.get('/health', (_req, res) => {
     res.json({
@@ -126,16 +124,16 @@ export function createSystemRouter(
       if (terminalService) {
         await terminalService.init();
       }
+      const termStatus = terminalService?.getStatus();
       const report = await initializeEnvironmentConfig({
         rootDir: resolvedRootDir,
         env: targetEnv,
         writeEnvFile: false,
-        detectorOptions: wslDetectorOptions,
+        hostDetectorOptions,
         activeTerminalBackendOverride:
           terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver,
-        wslReportOverride: wslDetectorOptions
-          ? undefined
-          : (terminalService?.getWslReport() ?? undefined),
+        hostReportOverride: hostDetectorOptions ? undefined : (termStatus?.hostEnvironment ?? undefined),
+        toolsSummaryOverride: termStatus?.toolSummary,
       });
       res.json(report);
     } catch (err) {
@@ -240,138 +238,7 @@ export function createSystemRouter(
     }
   });
 
-  // ===== B. WSL Environment Configuration =====
-
-  router.post('/config/wsl/detect', requireAuthIfConfigured, async (_req, res) => {
-    try {
-      const dataDirRaw = targetEnv.DATA_DIR?.trim() || './data';
-      const workspacesHost = path.join(path.resolve(resolvedRootDir, dataDirRaw), 'workspaces');
-      const wsl = await detectWslEnvironment({
-        ...wslDetectorOptions,
-        workspacePathHost: workspacesHost,
-        env: targetEnv,
-      });
-      res.json({ wsl });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to detect WSL environment.',
-      });
-    }
-  });
-
-  router.put('/config/wsl', requireAuthIfConfigured, async (req, res) => {
-    try {
-      const clearManualOverrides = Boolean(req.body?.clearManualOverrides);
-      const rawDistro =
-        typeof req.body?.distroName === 'string' ? req.body.distroName.trim() : undefined;
-      const rawWorkspaceRoot =
-        typeof req.body?.workspaceRoot === 'string' ? req.body.workspaceRoot.trim() : undefined;
-
-      const dataDirRaw = targetEnv.DATA_DIR?.trim() || './data';
-      const workspacesHost = path.join(path.resolve(resolvedRootDir, dataDirRaw), 'workspaces');
-
-      if (clearManualOverrides) {
-        delete targetEnv.WSL_DISTRO_NAME;
-        delete targetEnv.WSL_WORKSPACE_ROOT;
-        const probe = await detectWslEnvironment({
-          ...wslDetectorOptions,
-          workspacePathHost: workspacesHost,
-          env: targetEnv,
-        });
-        const nextDistro = probe.wsl2Detected && probe.selectedDistro ? probe.selectedDistro : '';
-        const nextWs = probe.wsl2Detected && probe.workspacePathWsl ? probe.workspacePathWsl : '';
-        if (nextDistro) targetEnv.WSL_DISTRO_NAME = nextDistro;
-        if (nextWs) targetEnv.WSL_WORKSPACE_ROOT = nextWs;
-
-        await persistEnvUpdates(resolvedRootDir, [
-          { key: 'WSL_DISTRO_NAME', value: nextDistro },
-          { key: 'WSL_WORKSPACE_ROOT', value: nextWs },
-        ]);
-
-        if (terminalService) {
-          await terminalService.init();
-        }
-        const report = await buildReport();
-        res.json({ ok: true, report });
-        return;
-      }
-
-      const probeEnv: NodeJS.ProcessEnv = { ...targetEnv };
-      delete probeEnv.WSL_DISTRO_NAME;
-      delete probeEnv.WSL_WORKSPACE_ROOT;
-      const detected = await detectWslEnvironment({
-        ...wslDetectorOptions,
-        workspacePathHost: workspacesHost,
-        env: probeEnv,
-      });
-
-      const envUpdates: Array<{ key: string; value: string }> = [];
-
-      if (rawDistro !== undefined) {
-        if (rawDistro === '') {
-          delete targetEnv.WSL_DISTRO_NAME;
-          envUpdates.push({ key: 'WSL_DISTRO_NAME', value: '' });
-        } else {
-          if (!DISTRO_NAME_REGEX.test(rawDistro)) {
-            res.status(400).json({
-              error:
-                'WSL_DISTRO_NAME may only contain letters, numbers, dots, underscores, and hyphens (max 80 chars).',
-            });
-            return;
-          }
-          if (!detected.wsl2Detected) {
-            res.status(400).json({
-              error:
-                'WSL2 is unavailable on this host; cannot activate a WSL distribution. WSL remains optional.',
-            });
-            return;
-          }
-          const matchingDistro = detected.distros.find(
-            (d) => d.version === 2 && d.name.toLowerCase() === rawDistro.toLowerCase()
-          );
-          if (!matchingDistro) {
-            res.status(400).json({
-              error: `Distribution "${rawDistro}" was not found among available WSL2 distributions.`,
-            });
-            return;
-          }
-          targetEnv.WSL_DISTRO_NAME = matchingDistro.name;
-          envUpdates.push({ key: 'WSL_DISTRO_NAME', value: matchingDistro.name });
-        }
-      }
-
-      if (rawWorkspaceRoot !== undefined) {
-        if (rawWorkspaceRoot === '') {
-          delete targetEnv.WSL_WORKSPACE_ROOT;
-          envUpdates.push({ key: 'WSL_WORKSPACE_ROOT', value: '' });
-        } else {
-          const pathCheck = validateWslWorkspaceRootPath(rawWorkspaceRoot, workspacesHost);
-          if (!pathCheck.ok) {
-            res.status(400).json({ error: pathCheck.error });
-            return;
-          }
-          targetEnv.WSL_WORKSPACE_ROOT = pathCheck.normalizedPath;
-          envUpdates.push({ key: 'WSL_WORKSPACE_ROOT', value: pathCheck.normalizedPath });
-        }
-      }
-
-      if (envUpdates.length > 0) {
-        await persistEnvUpdates(resolvedRootDir, envUpdates);
-      }
-
-      if (terminalService) {
-        await terminalService.init();
-      }
-      const report = await buildReport();
-      res.json({ ok: true, report });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to save WSL configuration.',
-      });
-    }
-  });
-
-  // ===== C. Visual Model Provider Manager =====
+  // ===== B. Visual Model Provider Manager =====
 
   const ensureProviderManager = (res: express.Response): ProviderManagerService | null => {
     if (!providerManager) {
@@ -458,7 +325,7 @@ export function createSystemRouter(
     }
   });
 
-  // ===== D. OpenCode Integration Configuration =====
+  // ===== C. OpenCode Integration Configuration =====
   router.put('/config/opencode', requireAuthIfConfigured, async (req, res) => {
     try {
       const body = req.body ?? {};

@@ -269,6 +269,9 @@ export class AgentAnalysisService {
       challenge.notes.trim()
         ? `Existing Notes:\n${escapeUntrustedTag(challenge.notes)}`
         : 'Existing Notes: (none)',
+      challenge.instance
+        ? `Competition Instance Metadata (advisory only; no network calls executed):\n${challenge.instance.protocol}://${escapeUntrustedTag(challenge.instance.host)}:${challenge.instance.port} (active=${challenge.instance.active}, status=${challenge.instance.status}, cmd="${escapeUntrustedTag(challenge.instance.connectionCommand ?? '')}", expiresAt=${challenge.instance.expiresAt ?? 'none'})`
+        : '',
       input.userPrompt?.trim()
         ? `User Focus Prompt:\n${escapeUntrustedTag(input.userPrompt.trim())}`
         : '',

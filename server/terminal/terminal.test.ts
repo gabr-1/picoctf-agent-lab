@@ -6,15 +6,18 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import { WebSocket } from 'ws';
+import { createChallengesRouter } from '../routes/challengesRouter.js';
 import { createTerminalRouter } from '../routes/terminalRouter.js';
 import { TerminalAccessController } from '../security/terminalAccessControl.js';
 import { JsonFileChallengeStore } from '../storage/JsonFileChallengeStore.js';
 import { CommandApprovalStore } from './CommandApprovalStore.js';
 import { ContainerSandboxDriver } from './drivers/ContainerSandboxDriver.js';
+import { LinuxProcessSandboxDriver } from './drivers/LinuxProcessSandboxDriver.js';
 import { PreviewSandboxDriver } from './drivers/PreviewSandboxDriver.js';
 import {
   createCompetitionNetworkPolicy,
   createOfflineNetworkPolicy,
+  resolveAndValidateCompetitionTarget,
   validateCompetitionTarget,
 } from './networkPolicy.js';
 import {
@@ -174,159 +177,170 @@ describe('Stage 2 & 2.5 Terminal Sandbox, Security Hardening & Architecture', ()
   after(async () => {
     delete process.env.GEMINI_API_KEY;
     await terminalService.shutdown();
+    httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
   it('connects via WebSocket, preserves cd session state, handles resize, and disconnects cleanly', async () => {
     const client = await connectWsClient(`${baseWsUrl}?challengeId=${challengeAId}`);
-    const ready = await client.nextMessage();
+    try {
+      const ready = await client.nextMessage();
 
-    assert.equal(ready.type, 'ready');
-    assert.equal(ready.challengeId, challengeAId);
-    assert.equal(ready.virtualCwd, '/workspace');
-    assert.equal(ready.driver, 'preview-sandbox');
+      assert.equal(ready.type, 'ready');
+      assert.equal(ready.challengeId, challengeAId);
+      assert.equal(ready.virtualCwd, '/workspace');
+      assert.ok(
+        ready.driver === 'preview-sandbox' ||
+          ready.driver === 'linux-process' ||
+          ready.driver === 'cloud-shell-process'
+      );
 
-    client.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 36 }));
-    client.ws.send(JSON.stringify({ type: 'ping' }));
-    const pong = await client.nextMessage();
-    assert.equal(pong.type, 'pong');
+      client.ws.send(JSON.stringify({ type: 'resize', cols: 120, rows: 36 }));
+      client.ws.send(JSON.stringify({ type: 'ping' }));
+      const pong = await client.nextMessage();
+      assert.equal(pong.type, 'pong');
 
-    // Persistent cd state across sequential commands
-    const cdRes = await client.runCmd('cd subdir');
-    assert.equal(cdRes.prompt.exitCode, 0);
-    assert.equal(cdRes.prompt.virtualCwd, '/workspace/subdir');
+      // Persistent cd state across sequential commands
+      const cdRes = await client.runCmd('cd subdir');
+      assert.equal(cdRes.prompt.exitCode, 0);
+      assert.equal(cdRes.prompt.virtualCwd, '/workspace/subdir');
 
-    const pwdRes = await client.runCmd('pwd');
-    assert.equal(pwdRes.outputs.map((o) => o.data ?? '').join(''), '/workspace/subdir\n');
+      const pwdRes = await client.runCmd('pwd');
+      assert.equal(pwdRes.outputs.map((o) => o.data ?? '').join(''), '/workspace/subdir\n');
 
-    const clueRes = await client.runCmd('cat clue.txt');
-    assert.equal(clueRes.outputs.map((o) => o.data ?? '').join(''), 'nested-clue\n');
+      const clueRes = await client.runCmd('cat clue.txt');
+      assert.equal(clueRes.outputs.map((o) => o.data ?? '').join(''), 'nested-clue\n');
 
-    await client.runCmd('cd /workspace');
+      await client.runCmd('cd /workspace');
 
-    const decodeRes = await client.runCmd(`cat ${uploadedStoredNameA} | base64 -d`);
-    assert.equal(decodeRes.prompt.exitCode, 0);
-    assert.equal(decodeRes.outputs.map((o) => o.data ?? '').join(''), 'picoCTF{sandbox_verified}\n');
+      const decodeRes = await client.runCmd(`cat ${uploadedStoredNameA} | base64 -d`);
+      assert.equal(decodeRes.prompt.exitCode, 0);
+      assert.equal(decodeRes.outputs.map((o) => o.data ?? '').join(''), 'picoCTF{sandbox_verified}\n');
 
-    const fileRes = await client.runCmd(`file ${uploadedStoredNameA}`);
-    assert.equal(fileRes.prompt.exitCode, 0);
-    assert.match(fileRes.outputs.map((o) => o.data ?? '').join(''), /ASCII text/);
+      const fileRes = await client.runCmd(`file ${uploadedStoredNameA}`);
+      assert.equal(fileRes.prompt.exitCode, 0);
+      assert.match(fileRes.outputs.map((o) => o.data ?? '').join(''), /ASCII text/);
 
-    const history = await terminalService.getHistory(challengeAId);
-    assert.ok(history.some((h) => h.command === `cat ${uploadedStoredNameA} | base64 -d`));
-
-    client.ws.close();
+      const history = await terminalService.getHistory(challengeAId);
+      assert.ok(history.some((h) => h.command === `cat ${uploadedStoredNameA} | base64 -d`));
+    } finally {
+      client.ws.close();
+    }
   });
 
   it('enforces workspace isolation, blocks host traversal, symlinks, shells, and secrets', async () => {
     const client = await connectWsClient(`${baseWsUrl}?challengeId=${challengeAId}`);
-    const ready = await client.nextMessage();
-    assert.equal(ready.type, 'ready');
+    try {
+      const ready = await client.nextMessage();
+      assert.equal(ready.type, 'ready');
 
-    const workspaceADir = await store.resolveWorkspacePath(challengeAId);
-    assert.ok(workspaceADir);
-    const linkPath = path.join(workspaceADir, 'escape_link');
-    await fs.symlink('/etc/passwd', linkPath).catch(() => {});
+      const workspaceADir = await store.resolveWorkspacePath(challengeAId);
+      assert.ok(workspaceADir);
+      const linkPath = path.join(workspaceADir, 'escape_link');
+      await fs.symlink('/etc/passwd', linkPath).catch(() => {});
 
-    // Host files blocked
-    const etcRes = await client.runCmd('cat /etc/passwd');
-    assert.notEqual(etcRes.prompt.exitCode, 0);
-    assert.match(etcRes.outputs.map((o) => o.data ?? '').join(''), /outside \/workspace/i);
+      // Host files blocked
+      const etcRes = await client.runCmd('cat /etc/passwd');
+      assert.notEqual(etcRes.prompt.exitCode, 0);
+      assert.match(etcRes.outputs.map((o) => o.data ?? '').join(''), /outside \/workspace/i);
 
-    // Directory traversal blocked
-    const travRes = await client.runCmd('cd ../..');
-    assert.notEqual(travRes.prompt.exitCode, 0);
-    assert.match(travRes.outputs.map((o) => o.data ?? '').join(''), /blocked/i);
+      // Directory traversal blocked
+      const travRes = await client.runCmd('cd ../..');
+      assert.notEqual(travRes.prompt.exitCode, 0);
+      assert.match(travRes.outputs.map((o) => o.data ?? '').join(''), /blocked/i);
 
-    // Other challenge workspace inaccessible
-    const crossRes = await client.runCmd(`ls ../${challengeBId}`);
-    assert.notEqual(crossRes.prompt.exitCode, 0);
+      // Other challenge workspace inaccessible
+      const crossRes = await client.runCmd(`ls ../${challengeBId}`);
+      assert.notEqual(crossRes.prompt.exitCode, 0);
 
-    // Symlink escape blocked during command read and cleaned up by auditWorkspaceSymlinks
-    const symRes = await client.runCmd('cat escape_link');
-    assert.notEqual(symRes.prompt.exitCode, 0);
-    assert.match(symRes.outputs.map((o) => o.data ?? '').join(''), /symlink|blocked/i);
+      // Symlink escape blocked during command read and cleaned up by auditWorkspaceSymlinks
+      const symRes = await client.runCmd('cat escape_link');
+      assert.notEqual(symRes.prompt.exitCode, 0);
+      assert.match(symRes.outputs.map((o) => o.data ?? '').join(''), /symlink|blocked/i);
 
-    const audit = await auditWorkspaceSymlinks(workspaceADir, { removeBlockedSymlinks: true });
-    assert.equal(audit.clean, false);
-    assert.deepEqual(audit.blockedPaths, ['/workspace/escape_link']);
+      const audit = await auditWorkspaceSymlinks(workspaceADir, { removeBlockedSymlinks: true });
+      assert.equal(audit.clean, false);
+      assert.deepEqual(audit.blockedPaths, ['/workspace/escape_link']);
 
-    // Host shells and network tools blocked
-    const bashRes = await client.runCmd('bash');
-    assert.equal(bashRes.prompt.exitCode, 126);
-    const curlRes = await client.runCmd('curl https://example.com');
-    assert.equal(curlRes.prompt.exitCode, 126);
+      // Host shells and network tools blocked
+      const bashRes = await client.runCmd('bash');
+      assert.equal(bashRes.prompt.exitCode, 126);
+      const curlRes = await client.runCmd('curl https://example.com');
+      assert.equal(curlRes.prompt.exitCode, 126);
 
-    // Env never leaks GEMINI_API_KEY
-    const envRes = await client.runCmd('env');
-    assert.equal(envRes.prompt.exitCode, 0);
-    const envOutput = envRes.outputs.map((o) => o.data ?? '').join('');
-    assert.doesNotMatch(envOutput, /GEMINI_API_KEY|secret-should-never-leak/);
-
-    client.ws.close();
+      // Env never leaks GEMINI_API_KEY
+      const envRes = await client.runCmd('env');
+      assert.equal(envRes.prompt.exitCode, 0);
+      const envOutput = envRes.outputs.map((o) => o.data ?? '').join('');
+      assert.doesNotMatch(envOutput, /GEMINI_API_KEY|secret-should-never-leak/);
+    } finally {
+      client.ws.close();
+    }
   });
 
   it('enforces output truncation, timeout cancellation, idle session cleanup, and keeps AI execution disabled', async () => {
     const client = await connectWsClient(`${baseWsUrl}?challengeId=${challengeAId}`);
-    const ready = await client.nextMessage();
-    assert.ok(ready.sessionId);
+    try {
+      const ready = await client.nextMessage();
+      assert.ok(ready.sessionId);
 
-    const files = (await store.getById(challengeAId))?.files ?? [];
-    const largeFile = files.find((f) => f.originalName === 'large.txt');
-    assert.ok(largeFile);
+      const files = (await store.getById(challengeAId))?.files ?? [];
+      const largeFile = files.find((f) => f.originalName === 'large.txt');
+      assert.ok(largeFile);
 
-    const truncRes = await client.runCmd(`cat ${largeFile.storedName}`);
-    assert.equal(truncRes.prompt.exitCode, 0);
-    const truncText = truncRes.outputs.map((o) => o.data ?? '').join('');
-    assert.match(truncText, /output truncated at 256 KB limit/);
+      const truncRes = await client.runCmd(`cat ${largeFile.storedName}`);
+      assert.equal(truncRes.prompt.exitCode, 0);
+      const truncText = truncRes.outputs.map((o) => o.data ?? '').join('');
+      assert.match(truncText, /output truncated at 256 KB limit/);
 
-    // AbortSignal / timeout enforcement on runner
-    const preview = new PreviewSandboxDriver(DEFAULT_TERMINAL_RESOURCE_LIMITS);
-    const abortCtrl = new AbortController();
-    abortCtrl.abort();
-    const session = await preview.createSession(
-      challengeAId,
-      (await store.resolveWorkspacePath(challengeAId))!
-    );
-    const abortedOutcome = await preview.runCommand(
-      session,
-      {
-        sessionId: session.sessionId,
-        challengeId: challengeAId,
-        command: 'ls',
-        virtualCwd: '/workspace',
-        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
-        networkPolicy: createOfflineNetworkPolicy(),
-      },
-      abortCtrl.signal
-    );
-    assert.equal(abortedOutcome.timedOut, true);
-    assert.equal(abortedOutcome.exitCode, 124);
-
-    // AI command execution remains locked
-    await assert.rejects(
-      () =>
-        terminalService.executeApprovedCommand(ready.sessionId!, {
-          approvalId: 'appr_1',
+      // AbortSignal / timeout enforcement on runner
+      const preview = new PreviewSandboxDriver(DEFAULT_TERMINAL_RESOURCE_LIMITS);
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      const session = await preview.createSession(
+        challengeAId,
+        (await store.resolveWorkspacePath(challengeAId))!
+      );
+      const abortedOutcome = await preview.runCommand(
+        session,
+        {
+          sessionId: session.sessionId,
           challengeId: challengeAId,
-          proposedByRole: 'command_proposer',
           command: 'ls',
-          rationale: 'Test',
-          approved: true,
-        }),
-      /disabled/i
-    );
+          virtualCwd: '/workspace',
+          limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+          networkPolicy: createOfflineNetworkPolicy(),
+        },
+        abortCtrl.signal
+      );
+      assert.equal(abortedOutcome.timedOut, true);
+      assert.equal(abortedOutcome.exitCode, 124);
 
-    // Idle reaper cleans up expired sessions
-    const idleSession = await terminalService.createSession(challengeAId, 'idle-tester');
-    const reaped = await terminalService.reapIdleSessions(
-      Date.now() + DEFAULT_TERMINAL_RESOURCE_LIMITS.maxSessionIdleMs + 5000
-    );
-    assert.ok(reaped >= 1);
-    assert.equal(terminalService.getSession(idleSession.sessionId), null);
+      // AI command execution remains locked
+      await assert.rejects(
+        () =>
+          terminalService.executeApprovedCommand(ready.sessionId!, {
+            approvalId: 'appr_1',
+            challengeId: challengeAId,
+            proposedByRole: 'command_proposer',
+            command: 'ls',
+            rationale: 'Test',
+            approved: true,
+          }),
+        /disabled/i
+      );
 
-    client.ws.close();
+      // Idle reaper cleans up expired sessions
+      const idleSession = await terminalService.createSession(challengeAId, 'idle-tester');
+      const reaped = await terminalService.reapIdleSessions(
+        Date.now() + DEFAULT_TERMINAL_RESOURCE_LIMITS.maxSessionIdleMs + 5000
+      );
+      assert.ok(reaped >= 1);
+      assert.equal(terminalService.getSession(idleSession.sessionId), null);
+    } finally {
+      client.ws.close();
+    }
 
     // Nonexistent challengeId closes with policy code 1008
     await new Promise<void>((resolve) => {
@@ -682,5 +696,307 @@ describe('Stage 2 & 2.5 Terminal Sandbox, Security Hardening & Architecture', ()
     assert.equal(validPolicy.mode, 'restricted-competition');
     assert.equal(validPolicy.defaultEgress, 'deny');
     assert.equal(validPolicy.allowedTargets.length, 1);
+
+    // DNS rebinding / SSRF protection rejects hostnames resolving to loopback or cloud metadata IPs
+    await assert.rejects(
+      () =>
+        resolveAndValidateCompetitionTarget(
+          { host: 'rebind.example.test', port: 443, protocol: 'tcp' },
+          async () => [{ address: '127.0.0.1', family: 4 }]
+        ),
+      /restricted IP "127\.0\.0\.1"/i
+    );
+    await assert.rejects(
+      () =>
+        resolveAndValidateCompetitionTarget(
+          { host: 'metadata.example.test', port: 80, protocol: 'tcp' },
+          async () => [{ address: '169.254.169.254', family: 4 }]
+        ),
+      /restricted IP "169\.254\.169\.254"/i
+    );
+    const resolvedPublic = await resolveAndValidateCompetitionTarget(
+      { host: 'saturn.picoctf.net', port: 54321, protocol: 'tcp' },
+      async () => [{ address: '93.184.216.34', family: 4 }]
+    );
+    assert.deepEqual(resolvedPublic.resolvedIps, ['93.184.216.34']);
+  });
+
+  it('runs LinuxProcessSandboxDriver without shell interpolation, streams chunks, cancels active processes, and confines paths/symlinks', async () => {
+    if (process.platform !== 'linux') {
+      return;
+    }
+
+    const linuxWs = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-linux-driver-'));
+    try {
+      await fs.mkdir(path.join(linuxWs, 'sub'), { recursive: true });
+      await fs.writeFile(path.join(linuxWs, 'sub', 'msg.b64'), 'cGljb0NURntsaW51eF9zYWZlfQo=\n', 'utf-8');
+      await fs.symlink('/etc/passwd', path.join(linuxWs, 'escape_link')).catch(() => {});
+
+      const driver = new LinuxProcessSandboxDriver(DEFAULT_TERMINAL_RESOURCE_LIMITS, 'cloud-shell-process');
+      const session = await driver.createSession('chal_linux', linuxWs);
+      assert.equal(driver.executesHostCommands, true);
+
+      // Persistent cd & non-shell pipeline with streaming chunks
+      const streamedChunks: string[] = [];
+      const cdOut = await driver.runCommand(session, {
+        sessionId: session.sessionId,
+        challengeId: 'chal_linux',
+        command: 'cd sub && cat msg.b64 | base64 -d',
+        virtualCwd: '/workspace',
+        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+        networkPolicy: createOfflineNetworkPolicy(),
+        onOutput: (_stream, chunk) => streamedChunks.push(chunk),
+      });
+      assert.equal(cdOut.exitCode, 0);
+      assert.equal(cdOut.virtualCwd, '/workspace/sub');
+      assert.equal(cdOut.stdout, 'picoCTF{linux_safe}\n');
+      assert.equal(cdOut.streamed, true);
+      assert.ok(streamedChunks.join('').includes('picoCTF{linux_safe}'));
+
+      // Reset to /workspace and block path traversal, symlinks, shells, and shell injection
+      const pwdRes = await driver.runCommand(session, {
+        sessionId: session.sessionId,
+        challengeId: 'chal_linux',
+        command: 'cd /workspace && pwd',
+        virtualCwd: cdOut.virtualCwd,
+        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+        networkPolicy: createOfflineNetworkPolicy(),
+      });
+      assert.equal(pwdRes.virtualCwd, '/workspace');
+
+      const symlinkOut = await driver.runCommand(session, {
+        sessionId: session.sessionId,
+        challengeId: 'chal_linux',
+        command: 'cat escape_link',
+        virtualCwd: '/workspace',
+        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+        networkPolicy: createOfflineNetworkPolicy(),
+      });
+      assert.equal(symlinkOut.exitCode, 126);
+      assert.match(symlinkOut.stderr, /symlink|outside \/workspace/i);
+
+      const shellInject = await driver.runCommand(session, {
+        sessionId: session.sessionId,
+        challengeId: 'chal_linux',
+        command: 'echo $(id)',
+        virtualCwd: '/workspace',
+        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+        networkPolicy: createOfflineNetworkPolicy(),
+      });
+      assert.equal(shellInject.exitCode, 126);
+      assert.match(shellInject.stderr, /shell substitution|redirection|metacharacters/i);
+
+      const envOut = await driver.runCommand(session, {
+        sessionId: session.sessionId,
+        challengeId: 'chal_linux',
+        command: 'env',
+        virtualCwd: '/workspace',
+        limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+        networkPolicy: createOfflineNetworkPolicy(),
+      });
+      assert.doesNotMatch(envOut.stdout, /GEMINI_API_KEY|secret-should-never-leak/);
+
+      // AbortSignal cancellation terminates running child process promptly
+      const abortCtrl = new AbortController();
+      setTimeout(() => abortCtrl.abort(), 120);
+      const cancelledOut = await driver.runCommand(
+        session,
+        {
+          sessionId: session.sessionId,
+          challengeId: 'chal_linux',
+          command: 'sleep 5',
+          virtualCwd: '/workspace',
+          limits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
+          networkPolicy: createOfflineNetworkPolicy(),
+        },
+        abortCtrl.signal
+      );
+      assert.equal(cancelledOut.timedOut, true);
+      assert.equal(cancelledOut.exitCode, 124);
+    } finally {
+      await fs.rm(linuxWs, { recursive: true, force: true });
+    }
+  });
+
+  it('persists challenge instance metadata and enforces opt-in network policy and DNS validation on probe/allow routes', async () => {
+    const tmpInstDir = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-instance-route-'));
+    try {
+      const localStore = new JsonFileChallengeStore(tmpInstDir);
+      await localStore.init();
+      const localTerminal = new SandboxTerminalService(
+        localStore,
+        tmpInstDir,
+        path.join(tmpInstDir, 'workspaces')
+      );
+      await localTerminal.init();
+
+      const access = new TerminalAccessController({ authRequired: false, nodeEnv: 'test' });
+      const app = express();
+      app.use(express.json());
+      app.use(
+        '/api/challenges',
+        createChallengesRouter(localStore, access, {
+          terminalService: localTerminal,
+          dnsLookup: async (hostname: string) =>
+            hostname === 'rebind.picoctf.test'
+              ? [{ address: '127.0.0.1', family: 4 }]
+              : [{ address: '93.184.216.34', family: 4 }],
+        })
+      );
+
+      const srv = http.createServer(app);
+      await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+
+      try {
+        const addr = srv.address();
+        assert.ok(addr && typeof addr === 'object');
+        const base = `http://127.0.0.1:${addr.port}/api/challenges`;
+
+        // Reject private loopback target on creation
+        const badCreate = await fetch(base, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Bad Private Target',
+            category: 'Web Exploitation',
+            difficulty: 'easy',
+            points: 50,
+            description: 'Should reject private instance',
+            instance: { protocol: 'http', host: '127.0.0.1', port: 8080, active: true },
+          }),
+        });
+        assert.equal(badCreate.status, 400);
+
+        // DNS rebinding hostname resolving to 127.0.0.1 is rejected when probing/allowlisting
+        const rebindCreate = await fetch(base, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'DNS Rebind Target',
+            category: 'Web Exploitation',
+            difficulty: 'easy',
+            points: 50,
+            description: 'Host resolves to private loopback on DNS validation',
+            instance: { protocol: 'nc', host: 'rebind.picoctf.test', port: 9001, active: true },
+          }),
+        });
+        assert.equal(rebindCreate.status, 201);
+        const rebindBody = (await rebindCreate.json()) as { challenge: { id: string } };
+        const rebindAllow = await fetch(`${base}/${rebindBody.challenge.id}/instance/allow`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approved: true }),
+        });
+        assert.equal(rebindAllow.status, 400);
+
+        // Create valid challenge instance
+        const okCreate = await fetch(base, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Remote Netcat Challenge',
+            category: 'Binary Exploitation',
+            difficulty: 'medium',
+            points: 200,
+            description: 'Connect to remote challenge instance',
+            instance: {
+              protocol: 'nc',
+              host: 'saturn.picoctf.net',
+              port: 54321,
+              connectionCommand: 'nc saturn.picoctf.net 54321',
+              active: true,
+              status: 'running',
+            },
+          }),
+        });
+        assert.equal(okCreate.status, 201);
+        const { challenge } = (await okCreate.json()) as {
+          challenge: { id: string; instance?: { allowedInNetworkPolicy?: boolean; host: string; port: number } };
+        };
+        assert.equal(challenge.instance?.host, 'saturn.picoctf.net');
+        assert.equal(challenge.instance?.port, 54321);
+        assert.equal(challenge.instance?.allowedInNetworkPolicy, false);
+
+        // Explicitly approve and verify per-challenge policy updates, then revoke
+        const allowRes = await fetch(`${base}/${challenge.id}/instance/allow`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approved: true }),
+        });
+        assert.equal(allowRes.status, 200);
+        const allowJson = (await allowRes.json()) as {
+          challenge: { instance?: { allowedInNetworkPolicy?: boolean } };
+        };
+        assert.equal(allowJson.challenge.instance?.allowedInNetworkPolicy, true);
+        assert.equal(
+          localTerminal.getEffectiveNetworkPolicyForChallenge(challenge.id).mode,
+          'restricted-competition'
+        );
+
+        const revokeRes = await fetch(`${base}/${challenge.id}/instance/allow`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approved: false }),
+        });
+        assert.equal(revokeRes.status, 200);
+        assert.equal(
+          localTerminal.getEffectiveNetworkPolicyForChallenge(challenge.id).mode,
+          'offline'
+        );
+      } finally {
+        await localTerminal.shutdown();
+        srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    } finally {
+      await fs.rm(tmpInstDir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows same-host proxied WebSocket upgrades and APP_URL origins while still rejecting cross-origin upgrades', () => {
+    const prevAppUrl = process.env.APP_URL;
+    const prevAllowed = process.env.ALLOWED_WS_ORIGINS;
+    process.env.APP_URL = 'https://ais-dev-preview.example.run.app';
+    process.env.ALLOWED_WS_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000';
+    try {
+      const access = new TerminalAccessController({
+        authRequired: false,
+        requireOrigin: true,
+        nodeEnv: 'development',
+      });
+
+      // 1. Runtime APP_URL is allowed even if Host header is rewritten by proxy
+      const appUrlReq = {
+        headers: {
+          origin: 'https://ais-dev-preview.example.run.app',
+          host: '127.0.0.1:3000',
+        },
+      } as unknown as import('node:http').IncomingMessage;
+      assert.equal(access.validateWebSocketOrigin(appUrlReq).ok, true);
+
+      // 2. Same-host X-Forwarded-Host (Cloud Shell Web Preview / Cloud Run) is allowed
+      const proxiedSameHostReq = {
+        headers: {
+          origin: 'https://3000-cs-demo.cloudshell.dev',
+          'x-forwarded-host': '3000-cs-demo.cloudshell.dev:443',
+          host: '127.0.0.1:3000',
+        },
+      } as unknown as import('node:http').IncomingMessage;
+      assert.equal(access.validateWebSocketOrigin(proxiedSameHostReq).ok, true);
+
+      // 3. Cross-origin attacker is still strictly rejected
+      const evilReq = {
+        headers: {
+          origin: 'https://evil.attacker.example',
+          host: '127.0.0.1:3000',
+        },
+      } as unknown as import('node:http').IncomingMessage;
+      assert.equal(access.validateWebSocketOrigin(evilReq).ok, false);
+    } finally {
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+      if (prevAllowed === undefined) delete process.env.ALLOWED_WS_ORIGINS;
+      else process.env.ALLOWED_WS_ORIGINS = prevAllowed;
+    }
   });
 });

@@ -229,6 +229,7 @@ export class ContainerSandboxDriver implements SandboxDriver {
         description: tool.description,
         hostInstalled: Boolean(hostAvailability[tool.name]),
         availableInActiveDriver: installedInImage,
+        status: installedInImage ? 'installed' : 'missing',
         availabilityNote: installedInImage
           ? `Verified inside container image (${this.imageName})`
           : probed

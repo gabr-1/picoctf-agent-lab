@@ -735,6 +735,9 @@ export class OpenCodeService {
       `Challenge Title: ${redactAllSecrets(challenge.title)}`,
       `Category: ${challenge.category} | Difficulty: ${challenge.difficulty}`,
       `Description:\n${redactAllSecrets(challenge.description).slice(0, 2000)}`,
+      challenge.instanceDetection
+        ? `Instance Detection: ${challenge.instanceDetection.status}${challenge.instanceDetection.hostname && challenge.instanceDetection.port ? ` (${challenge.instanceDetection.protocol ?? 'tcp'}://${challenge.instanceDetection.hostname}:${challenge.instanceDetection.port}, terminalAllowed=${Boolean(challenge.instance?.allowedInNetworkPolicy)})` : ''}. Never invent remote endpoints or credentials.`
+        : '',
       challenge.notes ? `Operator Notes:\n${redactAllSecrets(challenge.notes).slice(0, 1000)}` : '',
       snippets.length > 0
         ? `Bounded Workspace Files (${snippets.length}):\n${snippets.join('\n\n')}`

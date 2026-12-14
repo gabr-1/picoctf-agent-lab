@@ -120,6 +120,25 @@ export class JsonFileChallengeStore implements ChallengeStore {
     const now = new Date().toISOString();
     const id = `chal_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
+    const instanceConfig =
+      input.instance && input.instance.host && input.instance.port
+        ? {
+            host: input.instance.host.trim().toLowerCase(),
+            port: input.instance.port,
+            protocol: input.instance.protocol ?? 'nc',
+            ...(input.instance.connectionCommand
+              ? { connectionCommand: input.instance.connectionCommand.trim() }
+              : {}),
+            active: input.instance.active ?? true,
+            status: input.instance.status ?? 'unknown',
+            expiresAt: input.instance.expiresAt ?? null,
+            lastProbedAt: input.instance.lastProbedAt ?? null,
+            probeLatencyMs: input.instance.probeLatencyMs ?? null,
+            probeMessage: input.instance.probeMessage ?? null,
+            allowedInNetworkPolicy: false,
+          }
+        : undefined;
+
     const challenge: Challenge = {
       id,
       ...(input.ownerId ? { ownerId: input.ownerId } : {}),
@@ -134,6 +153,8 @@ export class JsonFileChallengeStore implements ChallengeStore {
       flagFormat: input.flagFormat?.trim() || 'picoCTF{...}',
       submittedFlag: input.submittedFlag?.trim() ?? '',
       files: [],
+      ...(instanceConfig ? { instance: instanceConfig } : {}),
+      ...(input.instanceDetection ? { instanceDetection: input.instanceDetection } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -162,6 +183,59 @@ export class JsonFileChallengeStore implements ChallengeStore {
       }
 
       const current = items[index];
+      let nextInstance = current.instance;
+      if (patch.instance === null) {
+        nextInstance = undefined;
+      } else if (patch.instance !== undefined) {
+        const nextHost = (patch.instance.host ?? current.instance?.host ?? '').trim().toLowerCase();
+        const nextPort = patch.instance.port ?? current.instance?.port ?? 0;
+        const nextProtocol = patch.instance.protocol ?? current.instance?.protocol ?? 'nc';
+        if (nextHost && nextPort > 0) {
+          const targetChanged =
+            !current.instance ||
+            current.instance.host !== nextHost ||
+            current.instance.port !== nextPort ||
+            current.instance.protocol !== nextProtocol;
+          nextInstance = {
+            host: nextHost,
+            port: nextPort,
+            protocol: nextProtocol,
+            connectionCommand:
+              patch.instance.connectionCommand !== undefined
+                ? patch.instance.connectionCommand
+                : current.instance?.connectionCommand,
+            active: patch.instance.active ?? current.instance?.active ?? true,
+            status: patch.instance.status ?? (targetChanged ? 'unknown' : current.instance?.status ?? 'unknown'),
+            expiresAt:
+              patch.instance.expiresAt !== undefined
+                ? patch.instance.expiresAt
+                : (current.instance?.expiresAt ?? null),
+            lastProbedAt:
+              patch.instance.lastProbedAt !== undefined
+                ? patch.instance.lastProbedAt
+                : (targetChanged ? null : (current.instance?.lastProbedAt ?? null)),
+            probeLatencyMs:
+              patch.instance.probeLatencyMs !== undefined
+                ? patch.instance.probeLatencyMs
+                : (targetChanged ? null : (current.instance?.probeLatencyMs ?? null)),
+            probeMessage:
+              patch.instance.probeMessage !== undefined
+                ? patch.instance.probeMessage
+                : (targetChanged ? null : (current.instance?.probeMessage ?? null)),
+            allowedInNetworkPolicy: targetChanged
+              ? false
+              : (patch.instance.allowedInNetworkPolicy ?? current.instance?.allowedInNetworkPolicy ?? false),
+          };
+        }
+      }
+
+      let nextDetection = current.instanceDetection;
+      if (patch.instanceDetection === null) {
+        nextDetection = undefined;
+      } else if (patch.instanceDetection !== undefined) {
+        nextDetection = patch.instanceDetection;
+      }
+
       updated = {
         ...current,
         title: patch.title !== undefined ? patch.title.trim() : current.title,
@@ -181,6 +255,16 @@ export class JsonFileChallengeStore implements ChallengeStore {
             : current.submittedFlag,
         updatedAt: new Date().toISOString(),
       };
+      if (nextInstance) {
+        updated.instance = nextInstance;
+      } else {
+        delete updated.instance;
+      }
+      if (nextDetection) {
+        updated.instanceDetection = nextDetection;
+      } else {
+        delete updated.instanceDetection;
+      }
 
       items[index] = updated;
       await this.writeAll(items);

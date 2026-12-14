@@ -1,13 +1,16 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Download,
   FileUp,
+  Globe,
   Loader2,
   Pencil,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -23,7 +26,11 @@ import {
   type TerminalHistoryEntry,
   type TerminalStatusResponse,
 } from '@shared/types';
-import { downloadChallengeFile } from '@/api/client';
+import {
+  allowChallengeInstanceTarget,
+  downloadChallengeFile,
+  probeChallengeInstance,
+} from '@/api/client';
 import { AdaptiveLearningPanel } from '@/components/AdaptiveLearningPanel';
 import { AgentActivityFeed } from '@/components/AgentActivityFeed';
 import { ChallengeIntelligencePanel } from '@/components/ChallengeIntelligencePanel';
@@ -66,6 +73,7 @@ interface ChallengeDetailPanelProps {
   onBack: () => void;
   onEdit: (challenge: Challenge) => void;
   onUpdate: (id: string, patch: ChallengeUpdateInput) => Promise<void>;
+  onChallengeUpdated?: (updated: Challenge) => void;
   onDelete: (id: string) => Promise<void>;
   onUploadFile: (challengeId: string, file: File) => Promise<void>;
   onDeleteFile: (challengeId: string, fileId: string) => Promise<void>;
@@ -92,6 +100,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function ChallengeDetailPanel({
   challenge,
   architecture,
@@ -111,6 +128,7 @@ export function ChallengeDetailPanel({
   onBack,
   onEdit,
   onUpdate,
+  onChallengeUpdated,
   onDelete,
   onUploadFile,
   onDeleteFile,
@@ -121,6 +139,10 @@ export function ChallengeDetailPanel({
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [probingInstance, setProbingInstance] = useState(false);
+  const [togglingInstancePolicy, setTogglingInstancePolicy] = useState(false);
+  const [instanceFeedback, setInstanceFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [policyRefreshNonce, setPolicyRefreshNonce] = useState(0);
   const [terminalStatus, setTerminalStatus] = useState<TerminalStatusResponse | null>(null);
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryEntry[]>([]);
 
@@ -244,6 +266,50 @@ export function ChallengeDetailPanel({
     );
   };
 
+  const handleProbeInstance = async () => {
+    setProbingInstance(true);
+    setInstanceFeedback(null);
+    try {
+      const res = await probeChallengeInstance(challenge.id);
+      onChallengeUpdated?.(res.challenge);
+      setPolicyRefreshNonce((n) => n + 1);
+      setInstanceFeedback({
+        kind: res.probe.reachable ? 'ok' : 'err',
+        text: res.probe.message,
+      });
+    } catch (err) {
+      setInstanceFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to probe challenge instance.',
+      });
+    } finally {
+      setProbingInstance(false);
+    }
+  };
+
+  const handleToggleInstancePolicy = async (approved: boolean) => {
+    setTogglingInstancePolicy(true);
+    setInstanceFeedback(null);
+    try {
+      const res = await allowChallengeInstanceTarget(challenge.id, approved);
+      onChallengeUpdated?.(res.challenge);
+      setPolicyRefreshNonce((n) => n + 1);
+      setInstanceFeedback({
+        kind: 'ok',
+        text: approved
+          ? 'Competition endpoint explicitly allowlisted for this workspace terminal.'
+          : 'Removed competition endpoint from workspace terminal allowlist.',
+      });
+    } catch (err) {
+      setInstanceFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update network policy opt-in.',
+      });
+    } finally {
+      setTogglingInstancePolicy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -347,6 +413,210 @@ export function ChallengeDetailPanel({
         </div>
 
         <p className="mt-5 text-sm leading-relaxed text-slate-300">{challenge.description}</p>
+
+        {challenge.instance ? (
+          <div className="mt-5 rounded-xl border border-white/10 bg-slate-950/60 p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Globe className="h-4 w-4 text-cyan-300" />
+                <span className="font-semibold text-white">Competition Challenge Instance</span>
+                <span className="rounded border border-white/10 bg-slate-900 px-2 py-0.5 font-mono text-cyan-200">
+                  {challenge.instance.protocol}://{challenge.instance.host}:{challenge.instance.port}
+                </span>
+                <span
+                  className={`rounded border px-2 py-0.5 font-mono text-[11px] uppercase ${
+                    challenge.instance.status === 'running'
+                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                      : challenge.instance.status === 'unreachable' ||
+                          challenge.instance.status === 'expired' ||
+                          challenge.instance.status === 'stopped'
+                        ? 'border-red-400/35 bg-red-500/15 text-red-200'
+                        : 'border-slate-500/35 bg-slate-500/15 text-slate-300'
+                  }`}
+                >
+                  {challenge.instance.status}
+                </span>
+                <span className="text-slate-400">
+                  {challenge.instance.active ? 'Active' : 'Stopped / Inactive'}
+                </span>
+                {challenge.instanceDetection?.credentialsRequired ? (
+                  <span
+                    title={challenge.instanceDetection.credentialsHint ?? undefined}
+                    className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-200"
+                  >
+                    Credentials Required
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleProbeInstance()}
+                  disabled={probingInstance}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 font-medium text-slate-200 hover:border-cyan-400/40 disabled:opacity-50"
+                >
+                  <Activity className={`h-3.5 w-3.5 text-cyan-300 ${probingInstance ? 'animate-pulse' : ''}`} />
+                  <span>{probingInstance ? 'Probing...' : 'Probe Connectivity'}</span>
+                </button>
+
+                {challenge.instance.active &&
+                challenge.instance.status !== 'stopped' &&
+                challenge.instance.status !== 'expired' ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleToggleInstancePolicy(!challenge.instance?.allowedInNetworkPolicy)
+                    }
+                    disabled={togglingInstancePolicy}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors disabled:opacity-50 ${
+                      challenge.instance.allowedInNetworkPolicy
+                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                        : 'border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>
+                      {challenge.instance.allowedInNetworkPolicy
+                        ? 'Allowed in Terminal Policy (Revoke)'
+                        : 'Confirm & Allow in Terminal Policy'}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="rounded-lg border border-red-400/30 bg-red-950/30 px-2.5 py-1.5 text-red-200">
+                    Network Access Revoked (Stopped/Expired)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {!challenge.instance.allowedInNetworkPolicy &&
+            challenge.instance.active &&
+            challenge.instance.status !== 'stopped' &&
+            challenge.instance.status !== 'expired' ? (
+              <div className="mt-2.5 rounded-lg border border-amber-400/30 bg-amber-950/25 px-3 py-2 text-amber-100">
+                Network egress stays blocked until you confirm activation. Confirming adds{' '}
+                <code className="font-mono text-amber-200">
+                  {challenge.instance.protocol === 'udp' ? 'udp' : 'tcp'}://{challenge.instance.host}:
+                  {challenge.instance.port}
+                </code>{' '}
+                to this workspace&apos;s terminal allowlist and revokes automatically if the instance stops or expires.
+              </div>
+            ) : null}
+
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+              {challenge.instance.connectionCommand ? (
+                <span>
+                  Command:{' '}
+                  <code className="font-mono text-slate-200">
+                    {challenge.instance.connectionCommand}
+                  </code>
+                </span>
+              ) : null}
+              {challenge.instance.expiresAt ? (
+                <span>Expires: {challenge.instance.expiresAt}</span>
+              ) : null}
+              {challenge.instance.lastProbedAt ? (
+                <span>
+                  Last probe: {new Date(challenge.instance.lastProbedAt).toLocaleTimeString()}
+                  {challenge.instance.probeLatencyMs !== null &&
+                  challenge.instance.probeLatencyMs !== undefined
+                    ? ` (${challenge.instance.probeLatencyMs}ms)`
+                    : ''}
+                </span>
+              ) : null}
+            </div>
+
+            {challenge.instanceDetection?.sourceExcerpt ? (
+              <p className="mt-2 rounded-md border border-white/10 bg-slate-900/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                Source: {challenge.instanceDetection.sourceExcerpt}
+              </p>
+            ) : null}
+
+            {instanceFeedback ? (
+              <p
+                className={`mt-2 ${
+                  instanceFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-red-300'
+                }`}
+              >
+                {instanceFeedback.text}
+              </p>
+            ) : challenge.instance.probeMessage ? (
+              <p className="mt-2 text-slate-400">{challenge.instance.probeMessage}</p>
+            ) : null}
+          </div>
+        ) : challenge.instanceDetection?.status === 'INSTANCE_UNCONFIRMED' ? (
+          <div className="mt-5 rounded-xl border border-amber-400/30 bg-amber-950/25 p-4 text-xs text-amber-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-amber-200">
+                <AlertTriangle className="h-4 w-4 text-amber-300" />
+                <span>Remote Instance Unconfirmed (INSTANCE_UNCONFIRMED)</span>
+                {challenge.instanceDetection.credentialsRequired ? (
+                  <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-100">
+                    Credentials Mentioned
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => onEdit(challenge)}
+                className="rounded-lg border border-amber-300/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
+              >
+                Add Endpoint Details
+              </button>
+            </div>
+            <p className="mt-1.5 text-amber-100/90">
+              {challenge.instanceDetection.reason}
+            </p>
+            {challenge.instanceDetection.missingInformation.length > 0 ? (
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-amber-200/90">
+                {challenge.instanceDetection.missingInformation.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            ) : null}
+            {challenge.instanceDetection.sourceExcerpt ? (
+              <p className="mt-2 rounded-md border border-amber-400/20 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px] text-amber-100/85">
+                Detected Clue: {challenge.instanceDetection.sourceExcerpt}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {challenge.instanceDetection &&
+        (challenge.instanceDetection.downloadableFiles.length > 0 ||
+          challenge.instanceDetection.referenceLinks.length > 0) ? (
+          <div className="mt-4 rounded-xl border border-white/10 bg-slate-950/50 px-4 py-3 text-xs text-slate-300">
+            <div className="flex flex-wrap gap-x-6 gap-y-2">
+              {challenge.instanceDetection.downloadableFiles.length > 0 ? (
+                <div>
+                  <span className="font-medium text-slate-200">Referenced Downloadable Files: </span>
+                  <span className="font-mono text-cyan-200">
+                    {challenge.instanceDetection.downloadableFiles.join(', ')}
+                  </span>
+                </div>
+              ) : null}
+              {challenge.instanceDetection.referenceLinks.filter(isSafeHttpUrl).length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-slate-200">Reference Links:</span>
+                  {challenge.instanceDetection.referenceLinks
+                    .filter(isSafeHttpUrl)
+                    .map((link) => (
+                      <a
+                        key={link}
+                        href={link}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline decoration-cyan-400/50 underline-offset-2 hover:text-cyan-200"
+                      >
+                        {link}
+                      </a>
+                    ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
       </section>
 
       {/* Stage 5 Unified Intelligent CTF Workspace Tabs */}
@@ -911,6 +1181,7 @@ export function ChallengeDetailPanel({
       <WorkspaceTerminalPanel
         key={challenge.id}
         challengeId={challenge.id}
+        policyRefreshTrigger={policyRefreshNonce}
         onMetadataSync={handleMetadataSync}
       />
     </div>

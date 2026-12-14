@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { NetworkPolicyMode } from '../../shared/types.js';
 import type { AuthorizedTargetRule, NetworkPolicySpec } from '../interfaces/executionRunner.js';
@@ -23,6 +24,11 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.google.internal',
   '169.254.169.254',
 ]);
+
+export type DnsLookupFn = (
+  hostname: string,
+  options: { all: true }
+) => Promise<Array<{ address: string; family: number }>>;
 
 function ipv4ToUint32(ip: string): number {
   const octets = ip.split('.').map((part) => Number.parseInt(part, 10));
@@ -64,7 +70,11 @@ export function isRestrictedIpAddress(rawIp: string): boolean {
 }
 
 export function validateCompetitionTarget(rule: AuthorizedTargetRule): AuthorizedTargetRule {
-  const host = rule.host.trim().toLowerCase();
+  let host = rule.host.trim().toLowerCase();
+  // Strip optional IPv6 brackets
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
   if (!host || host.includes('*') || host.includes('/')) {
     throw new Error(`Invalid competition target host "${rule.host}": wildcards and CIDR ranges are disallowed.`);
   }
@@ -94,6 +104,45 @@ export function validateCompetitionTarget(rule: AuthorizedTargetRule): Authorize
   }
 
   return { host, port: rule.port, protocol: rule.protocol };
+}
+
+export async function resolveAndValidateCompetitionTarget(
+  rule: AuthorizedTargetRule,
+  lookupFn: DnsLookupFn = (hostname, opts) => dns.lookup(hostname, opts)
+): Promise<{ target: AuthorizedTargetRule; resolvedIps: string[] }> {
+  const validated = validateCompetitionTarget(rule);
+
+  if (net.isIP(validated.host)) {
+    if (isRestrictedIpAddress(validated.host)) {
+      throw new Error(`Blocked private, loopback, or metadata IP target "${validated.host}".`);
+    }
+    return { target: validated, resolvedIps: [validated.host] };
+  }
+
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await lookupFn(validated.host, { all: true });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'DNS resolution failed';
+    throw new Error(`DNS resolution failed for competition target "${validated.host}": ${detail}`, {
+      cause: err,
+    });
+  }
+
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for "${validated.host}".`);
+  }
+
+  const resolvedIps = addresses.map((a) => a.address.trim());
+  for (const ip of resolvedIps) {
+    if (isRestrictedIpAddress(ip)) {
+      throw new Error(
+        `[SECURITY] DNS resolution blocked: "${validated.host}" resolved to restricted IP "${ip}".`
+      );
+    }
+  }
+
+  return { target: validated, resolvedIps };
 }
 
 export function createOfflineNetworkPolicy(): NetworkPolicySpec {

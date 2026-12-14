@@ -17,9 +17,8 @@ import { TerminalAccessController } from '../security/terminalAccessControl.js';
 import { JsonFileChallengeStore } from '../storage/JsonFileChallengeStore.js';
 import { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 import { initializeEnvironmentConfig, parseDotEnv } from './environmentConfig.js';
-import type { WslDetectorOptions } from './wslDetector.js';
 
-describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Provider Manager', () => {
+describe('Extended Settings: Terminal Security, Cloud Shell Detection, and Visual Provider Manager', () => {
   it('regenerates and copies TERMINAL_ACCESS_TOKEN cleanly without exposing it in config reports or accepting cross-origin calls', async () => {
     const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-settings-token-'));
     try {
@@ -40,11 +39,12 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         rootDir: tmpProject,
         env: isolatedEnv,
         writeEnvFile: true,
-        detectorOptions: {
+        hostDetectorOptions: {
           platform: 'linux',
+          env: isolatedEnv,
           readProcVersion: async () => 'Linux 6.1',
-          readOsRelease: async () => 'PRETTY_NAME="Debian 12"',
-          hostToolProbe: async () => ({ python3: true }),
+          readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+          probeBinary: async (bin) => bin === 'python3',
         },
       });
 
@@ -149,6 +149,23 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         });
         assert.equal(newAuthCheck.status, 200);
 
+        // Obsolete WSL routes must return 404
+        const obsoleteDetect = await fetch(`${baseUrl}/config/wsl/detect`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${regenJson.token}` },
+        });
+        assert.equal(obsoleteDetect.status, 404);
+
+        const obsoletePut = await fetch(`${baseUrl}/config/wsl`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${regenJson.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ distroName: 'Ubuntu-24.04' }),
+        });
+        assert.equal(obsoletePut.status, 404);
+
         // Managed TERMINAL_ALLOWED_TARGETS validation & persistence
         const badTargetsRes = await fetch(`${baseUrl}/config/terminal-security`, {
           method: 'PUT',
@@ -188,7 +205,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
           goodTargetsJson.allowedTargets.map((t) => t.raw),
           ['saturn.picoctf.net:54321', 'udp://chal.example.org:9000']
         );
-        // Boundary E preserved
         assert.equal(goodTargetsJson.report.terminalSecurity.networkMode, 'offline');
         assert.equal(goodTargetsJson.report.terminalSecurity.competitionModeEnabled, false);
         assert.equal(goodTargetsJson.report.terminalSecurity.aiCommandExecutionEnabled, false);
@@ -201,17 +217,19 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
     }
   });
 
-  it('validates and persists WSL_DISTRO_NAME and WSL_WORKSPACE_ROOT safely while keeping WSL optional when unavailable', async () => {
-    const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-settings-wsl-'));
+  it('reports Google Cloud Shell runtime, Node version, isolation disclosures, and CTF tools without Windows paths via /api/system/config/validate', async () => {
+    const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-settings-cs-'));
     try {
       await fs.writeFile(path.join(tmpProject, '.gitignore'), '.env\n', 'utf-8');
-      await fs.writeFile(
-        path.join(tmpProject, '.env.example'),
-        'DATA_DIR=./data\nWSL_DISTRO_NAME=\nWSL_WORKSPACE_ROOT=\n',
-        'utf-8'
-      );
+      await fs.writeFile(path.join(tmpProject, '.env.example'), 'DATA_DIR=./data\n', 'utf-8');
 
-      const isolatedEnv: NodeJS.ProcessEnv = { NODE_ENV: 'development', DATA_DIR: './data' };
+      const csEnv: NodeJS.ProcessEnv = {
+        NODE_ENV: 'development',
+        DATA_DIR: './data',
+        CLOUD_SHELL: 'true',
+        DEVSHELL_PROJECT_ID: 'ctf-demo-proj',
+      };
+
       const store = new JsonFileChallengeStore(path.join(tmpProject, 'data'));
       await store.init();
       const registry = new ProviderRegistry();
@@ -222,34 +240,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
       );
       await terminalSvc.init();
 
-      let simulateWindowsWsl = false;
-      const dynamicDetector: WslDetectorOptions = {
-        platform: 'linux',
-        readProcVersion: async () => 'Linux 6.1',
-        readOsRelease: async () => 'PRETTY_NAME="Debian 12"',
-        hostToolProbe: async () => ({ python3: true }),
-      };
-
-      const winWslDetector: WslDetectorOptions = {
-        platform: 'win32',
-        execRunner: async (_cmd, args) => {
-          if (args[0] === '-l') {
-            return {
-              stdout: [
-                '  NAME            STATE           VERSION',
-                '* Ubuntu-24.04    Running         2',
-                '  Ubuntu-22.04    Stopped         2',
-              ].join('\r\n'),
-              stderr: '',
-            };
-          }
-          if (args.includes('wslpath')) {
-            return { stdout: '/mnt/c/lab/workspaces\n', stderr: '' };
-          }
-          return { stdout: '__PICO_WSL_OK__\npython3=1\nfile=1\n', stderr: '' };
-        },
-      };
-
       const app = express();
       app.use(express.json());
       app.use(
@@ -257,131 +247,52 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         createSystemRouter(store, registry, terminalSvc.getPolicy(), {
           terminalService: terminalSvc,
           accessController: new TerminalAccessController({ authRequired: false, nodeEnv: 'test' }),
-          env: isolatedEnv,
+          env: csEnv,
           rootDir: tmpProject,
-          wslDetectorOptions: {
-            ...dynamicDetector,
-            platform: undefined,
-            execRunner: (...args) => {
-              if (!simulateWindowsWsl) throw new Error('no wsl');
-              return winWslDetector.execRunner!(...args);
-            },
-            readProcVersion: async () => 'Linux 6.1',
-            readOsRelease: async () => 'PRETTY_NAME="Debian 12"',
-            hostToolProbe: async () => ({ python3: true }),
+          hostDetectorOptions: {
+            platform: 'linux',
+            arch: 'x64',
+            env: csEnv,
+            readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+            readProcVersion: async () => 'Linux 6.1.0-cloud',
+            checkPathExists: async (p) => p === '/google/devshell',
+            probeBinary: async (bin) => bin === 'bash' || bin === 'python3',
           },
         })
       );
 
-      // Build two dedicated routers cleanly: unavailable host & Windows WSL host
-      const unavailableApp = express();
-      unavailableApp.use(express.json());
-      unavailableApp.use(
-        '/api/system',
-        createSystemRouter(store, registry, terminalSvc.getPolicy(), {
-          accessController: new TerminalAccessController({ authRequired: false, nodeEnv: 'test' }),
-          env: { ...isolatedEnv },
-          rootDir: tmpProject,
-          wslDetectorOptions: dynamicDetector,
-        })
-      );
-
-      const unavailServer = http.createServer(unavailableApp);
-      await new Promise<void>((resolve) => unavailServer.listen(0, '127.0.0.1', () => resolve()));
-      try {
-        const addr = unavailServer.address();
-        assert.ok(addr && typeof addr === 'object');
-        const res = await fetch(`http://127.0.0.1:${addr.port}/api/system/config/wsl`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ distroName: 'Ubuntu-24.04' }),
-        });
-        assert.equal(res.status, 400);
-      } finally {
-        await new Promise<void>((resolve) => unavailServer.close(() => resolve()));
-      }
-
-      simulateWindowsWsl = true;
-      const winApp = express();
-      winApp.use(express.json());
-      winApp.use(
-        '/api/system',
-        createSystemRouter(store, registry, terminalSvc.getPolicy(), {
-          accessController: new TerminalAccessController({ authRequired: false, nodeEnv: 'test' }),
-          env: isolatedEnv,
-          rootDir: tmpProject,
-          wslDetectorOptions: winWslDetector,
-        })
-      );
-
-      const winServer = http.createServer(winApp);
-      await new Promise<void>((resolve) => winServer.listen(0, '127.0.0.1', () => resolve()));
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
 
       try {
-        const addr = winServer.address();
+        const addr = server.address();
         assert.ok(addr && typeof addr === 'object');
-        const base = `http://127.0.0.1:${addr.port}/api/system`;
-
-        const detectRes = await fetch(`${base}/config/wsl/detect`, { method: 'POST' });
-        assert.equal(detectRes.status, 200);
-        const detectJson = (await detectRes.json()) as {
-          wsl: { distros: Array<{ name: string }> };
+        const validateRes = await fetch(`http://127.0.0.1:${addr.port}/api/system/config/validate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(validateRes.status, 200);
+        const body = (await validateRes.json()) as {
+          nodeVersion: string;
+          workspaceRoot: string;
+          hostEnvironment: { environment: string; osRelease: string; isCloudShell: boolean };
+          isolation: { osSandboxed: boolean; level: string };
+          toolsSummary: { installedCount: number; missingCount: number };
         };
-        assert.deepEqual(
-          detectJson.wsl.distros.map((d) => d.name),
-          ['Ubuntu-24.04', 'Ubuntu-22.04']
-        );
-
-        // System path / traversal rejected
-        const badPathRes = await fetch(`${base}/config/wsl`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workspaceRoot: '/etc' }),
-        });
-        assert.equal(badPathRes.status, 400);
-
-        const winSysRes = await fetch(`${base}/config/wsl`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workspaceRoot: '/mnt/c/Windows' }),
-        });
-        assert.equal(winSysRes.status, 400);
-
-        // Valid selection & confined workspace path saved
-        const saveRes = await fetch(`${base}/config/wsl`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            distroName: 'Ubuntu-22.04',
-            workspaceRoot: '/mnt/d/ctf/workspaces',
-          }),
-        });
-        assert.equal(saveRes.status, 200);
-        const saveJson = (await saveRes.json()) as {
-          report: { wsl: { selectedDistro: string; workspacePathWsl: string } };
-        };
-        assert.equal(saveJson.report.wsl.selectedDistro, 'Ubuntu-22.04');
-        assert.equal(saveJson.report.wsl.workspacePathWsl, '/mnt/d/ctf/workspaces');
-
-        const diskEnv = parseDotEnv(await fs.readFile(path.join(tmpProject, '.env'), 'utf-8'));
-        assert.equal(diskEnv.WSL_DISTRO_NAME, 'Ubuntu-22.04');
-        assert.equal(diskEnv.WSL_WORKSPACE_ROOT, '/mnt/d/ctf/workspaces');
-
-        // Reset to auto
-        const resetRes = await fetch(`${base}/config/wsl`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clearManualOverrides: true }),
-        });
-        assert.equal(resetRes.status, 200);
-        const resetJson = (await resetRes.json()) as {
-          report: { wsl: { selectedDistro: string; workspacePathWsl: string } };
-        };
-        assert.equal(resetJson.report.wsl.selectedDistro, 'Ubuntu-24.04');
-        assert.equal(resetJson.report.wsl.workspacePathWsl, '/mnt/c/lab/workspaces');
+        assert.equal(body.hostEnvironment.environment, 'cloud-shell');
+        assert.equal(body.hostEnvironment.isCloudShell, true);
+        assert.match(body.hostEnvironment.osRelease, /Debian GNU\/Linux 12/);
+        assert.equal(body.nodeVersion, process.version);
+        assert.ok(body.workspaceRoot.endsWith(path.join('data', 'workspaces')));
+        assert.doesNotMatch(body.workspaceRoot, /^\/mnt\/c/);
+        assert.equal(body.isolation.osSandboxed, false);
+        assert.equal(body.isolation.level, 'workspace-confined-process');
+        assert.ok(body.toolsSummary.installedCount >= 3);
+        assert.ok(body.toolsSummary.missingCount >= 1);
       } finally {
         await terminalSvc.shutdown();
-        await new Promise<void>((resolve) => winServer.close(() => resolve()));
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     } finally {
       await fs.rm(tmpProject, { recursive: true, force: true });
@@ -401,7 +312,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
       let expectedBearer = 'sk-local-provider-secret-12345';
       let forceServerError = false;
 
-      // Real local mock HTTP OpenAI-compatible provider server
       const mockLlmServer = http.createServer((req, res) => {
         if (forceServerError) {
           res.statusCode = 500;
@@ -442,6 +352,7 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
       const isolatedEnv: NodeJS.ProcessEnv = {
         NODE_ENV: 'development',
         DATA_DIR: './data',
+        CLOUD_SHELL: 'true',
         OPENROUTER_API_KEY: 'sk-or-v1-preserved-openrouter-key-xyz',
       };
 
@@ -483,7 +394,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         assert.ok(apiAddr && typeof apiAddr === 'object');
         const base = `http://127.0.0.1:${apiAddr.port}/api/system`;
 
-        // Create custom provider
         const createRes = await fetch(`${base}/config/providers`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -510,13 +420,11 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
           provider: { status: string; hasCredential: boolean };
           state: ModelProvidersSettingsResponse;
         };
-        // Must NOT claim 'connected' before real test succeeds
         assert.equal(createJson.provider.status, 'configured');
         assert.equal(createJson.provider.hasCredential, true);
         assert.doesNotMatch(JSON.stringify(createJson), new RegExp(expectedBearer));
         assert.doesNotMatch(JSON.stringify(createJson), /sk-or-v1-preserved-openrouter-key-xyz/);
 
-        // Duplicate create without confirmOverwrite returns 409
         const dupRes = await fetch(`${base}/config/providers`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -529,7 +437,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         });
         assert.equal(dupRes.status, 409);
 
-        // Update without confirmOverwrite returns 409
         const noConfirmPut = await fetch(`${base}/config/providers/local-openai`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -537,7 +444,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         });
         assert.equal(noConfirmPut.status, 409);
 
-        // Real connection test succeeds -> status becomes 'connected'
         const testOkRes = await fetch(`${base}/config/providers/local-openai/test`, {
           method: 'POST',
         });
@@ -550,7 +456,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         assert.equal(testOkJson.result.status, 'connected');
         assert.equal(testOkJson.result.discoveredModelsCount, 1);
 
-        // Verify intelligent routing works across registered custom model + preserves OpenRouter
         const routing = registry.selectModelForTask({
           challengeCategory: 'Cryptography',
           requiredCapabilities: ['coding'],
@@ -560,7 +465,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         assert.equal(routing.selectedModel?.id, 'local-coder-free');
         assert.ok(registry.getProvider('openrouter')?.isConfigured());
 
-        // Real endpoint failure -> status must NOT report connected
         forceServerError = true;
         const testFailRes = await fetch(`${base}/config/providers/local-openai/test`, {
           method: 'POST',
@@ -573,7 +477,6 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         assert.equal(testFailJson.result.status, 'unavailable');
         forceServerError = false;
 
-        // Invalid key update + test -> status 'invalid'
         expectedBearer = 'sk-different-secret';
         const test401Res = await fetch(`${base}/config/providers/local-openai/test`, {
           method: 'POST',
@@ -584,21 +487,20 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         assert.equal(test401Json.result.ok, false);
         assert.equal(test401Json.result.status, 'invalid');
 
-        // Check .env isolation: secret stored in PROVIDER_API_KEY_LOCAL_OPENAI, NOT MODEL_PROVIDER_CONFIG
         const diskEnv = parseDotEnv(await fs.readFile(path.join(tmpProject, '.env'), 'utf-8'));
         assert.equal(diskEnv.PROVIDER_API_KEY_LOCAL_OPENAI, 'sk-local-provider-secret-12345');
         assert.doesNotMatch(diskEnv.MODEL_PROVIDER_CONFIG, /sk-local-provider-secret-12345/);
 
-        // SSR rendering check of SettingsView with all 3 new panels and zero leaked secrets
         const report = await initializeEnvironmentConfig({
           rootDir: tmpProject,
           env: isolatedEnv,
           writeEnvFile: false,
-          detectorOptions: {
+          hostDetectorOptions: {
             platform: 'linux',
+            env: isolatedEnv,
             readProcVersion: async () => 'Linux 6.1',
-            readOsRelease: async () => 'PRETTY_NAME="Debian 12"',
-            hostToolProbe: async () => ({ python3: true }),
+            readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+            probeBinary: async (bin) => bin === 'python3',
           },
         });
         const html = renderToStaticMarkup(
@@ -614,14 +516,15 @@ describe('Extended Settings: Terminal Security, WSL Configuration, and Visual Pr
         );
         assert.match(html, /Terminal Security Configuration/);
         assert.match(html, /TERMINAL_ALLOWED_TARGETS/);
-        assert.match(html, /WSL_DISTRO_NAME/);
-        assert.match(html, /WSL_WORKSPACE_ROOT/);
+        assert.match(html, /Cloud Shell &amp; Linux Execution Environment/);
+        assert.match(html, /Process Execution &amp; Isolation Status/);
+        assert.match(html, /Lightweight CTF Tools/);
         assert.match(html, /Model Provider Configuration/);
         assert.match(html, /Local OpenAI Server/);
+        assert.doesNotMatch(html, /WSL_DISTRO_NAME|WSL_WORKSPACE_ROOT|Detect WSL/);
         assert.doesNotMatch(html, /sk-local-provider-secret-12345/);
         assert.doesNotMatch(html, /sk-or-v1-preserved-openrouter-key-xyz/);
 
-        // Disable & delete with confirmOverwrite
         const disableRes = await fetch(`${base}/config/providers/local-openai`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },

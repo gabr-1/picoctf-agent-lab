@@ -73,5 +73,23 @@ export function createTerminalRouter(
     res.json({ history });
   });
 
+  router.get('/:challengeId/policy', async (req, res) => {
+    const challengeId = paramStr(req.params.challengeId);
+    const challenge = await store.getById(challengeId);
+    if (!challenge) {
+      res.status(404).json({ error: 'Challenge not found.' });
+      return;
+    }
+
+    const auth = getRequestTerminalAuth(req);
+    if (challenge.ownerId && challenge.ownerId !== auth.ownerId) {
+      res.status(403).json({ error: 'Cross-user challenge access denied.' });
+      return;
+    }
+
+    await terminalService.enforceChallengeTargetLifecycle(challengeId);
+    res.json(terminalService.getChallengeNetworkPolicySummary(challengeId));
+  });
+
   return router;
 }

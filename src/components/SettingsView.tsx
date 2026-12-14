@@ -34,19 +34,16 @@ import type {
   ProviderTestResult,
   SystemConfigurationReport,
   TerminalAllowedTargetEntry,
-  WslEnvironmentReport,
 } from '@shared/types';
 import {
   configureOpenRouterApiKey,
   copyTerminalToken,
   createManagedProvider,
   deleteManagedProvider,
-  detectWslSettings,
   fetchManagedProviders,
   regenerateTerminalToken,
   saveOpenCodeSettings,
   saveTerminalAllowedTargets,
-  saveWslSettings,
   testManagedProvider,
   updateManagedProvider,
 } from '@/api/client';
@@ -158,7 +155,7 @@ const ALL_CAPABILITIES: ModelCapability[] = [
 const CATEGORY_LABEL: Record<string, string> = {
   core: 'Core Storage',
   ai_models: 'AI Models & Budget',
-  terminal_wsl2: 'Terminal & WSL2 Ubuntu',
+  terminal_env: 'Cloud Shell & Terminal Execution',
   security: 'Access & Network Security',
   opencode: 'Optional OpenCode Integration',
   legacy: 'Legacy Compatibility (Inactive)',
@@ -262,20 +259,10 @@ export function SettingsView({
   const [savingTargets, setSavingTargets] = useState(false);
   const [targetsMessage, setTargetsMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // B. WSL Environment Configuration state
-  const [wslDetecting, setWslDetecting] = useState(false);
-  const [wslLiveOverride, setWslLiveOverride] = useState<WslEnvironmentReport | null>(null);
-  const [wslDistroInput, setWslDistroInput] = useState(
-    config?.wsl.selectedDistro ?? ''
+  // B. Host Environment & Tool Inventory view state
+  const [toolFilterTab, setToolFilterTab] = useState<'installed' | 'missing' | 'disabled'>(
+    'installed'
   );
-  const [wslWorkspaceInput, setWslWorkspaceInput] = useState(
-    config?.wsl.workspacePathWsl ?? ''
-  );
-  const [wslSyncedSignature, setWslSyncedSignature] = useState<string>(
-    `${config?.wsl.selectedDistro ?? ''}||${config?.wsl.workspacePathWsl ?? ''}`
-  );
-  const [savingWsl, setSavingWsl] = useState(false);
-  const [wslMessage, setWslMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // C. Visual Model Provider Manager state (NEVER holds raw API keys beyond transient form input)
   const [providersState, setProvidersState] = useState<ModelProvidersSettingsResponse | null>(
@@ -295,14 +282,6 @@ export function SettingsView({
   if (config && nextTargetsSig !== targetsSyncedSignature) {
     setTargetsSyncedSignature(nextTargetsSig);
     setTargetsDraft(config.terminalSecurity?.allowedTargets ?? []);
-  }
-
-  const nextWslSig = `${config?.wsl.selectedDistro ?? ''}||${config?.wsl.workspacePathWsl ?? ''}`;
-  if (config && nextWslSig !== wslSyncedSignature) {
-    setWslSyncedSignature(nextWslSig);
-    setWslDistroInput(config.wsl.selectedDistro ?? '');
-    setWslWorkspaceInput(config.wsl.workspacePathWsl ?? '');
-    setWslLiveOverride(null);
   }
 
   const findVar = (k: string) => config?.variables.find((v) => v.key === k)?.displayValue ?? '';
@@ -562,80 +541,6 @@ export function SettingsView({
     }
   };
 
-  const handleDetectWsl = async () => {
-    setWslDetecting(true);
-    setWslMessage(null);
-    try {
-      const res = await detectWslSettings();
-      setWslLiveOverride(res.wsl);
-      if (res.wsl.selectedDistro) {
-        setWslDistroInput(res.wsl.selectedDistro);
-      }
-      if (res.wsl.workspacePathWsl) {
-        setWslWorkspaceInput(res.wsl.workspacePathWsl);
-      }
-      setWslMessage({
-        kind: 'ok',
-        text: res.wsl.backendValidated
-          ? `Detected validated WSL2 distro "${res.wsl.selectedDistro}".`
-          : res.wsl.validationReason,
-      });
-    } catch (err) {
-      setWslMessage({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to probe WSL environment.',
-      });
-    } finally {
-      setWslDetecting(false);
-    }
-  };
-
-  const handleSaveWsl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingWsl(true);
-    setWslMessage(null);
-    try {
-      const res = await saveWslSettings({
-        distroName: wslDistroInput.trim(),
-        workspaceRoot: wslWorkspaceInput.trim(),
-      });
-      setWslLiveOverride(null);
-      await applyConfigReport(res.report);
-      setWslMessage({
-        kind: 'ok',
-        text: 'WSL configuration validated and saved to backend .env.',
-      });
-    } catch (err) {
-      setWslMessage({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save WSL configuration.',
-      });
-    } finally {
-      setSavingWsl(false);
-    }
-  };
-
-  const handleResetWslAuto = async () => {
-    setSavingWsl(true);
-    setWslMessage(null);
-    try {
-      const res = await saveWslSettings({ clearManualOverrides: true });
-      setWslLiveOverride(null);
-      await applyConfigReport(res.report);
-      setWslMessage({
-        kind: 'ok',
-        text: 'Reset WSL_DISTRO_NAME and WSL_WORKSPACE_ROOT to automatic host detection.',
-      });
-    } catch (err) {
-      setWslMessage({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to reset WSL configuration.',
-      });
-    } finally {
-      setSavingWsl(false);
-    }
-  };
-
   const handleTestProvider = async (providerId: string) => {
     setTestingProviderId(providerId);
     setProvidersError(null);
@@ -777,10 +682,16 @@ export function SettingsView({
     return null;
   }
 
-  const wsl = wslLiveOverride ?? config.wsl;
-  const utilityEntries = Object.entries(wsl.utilities);
-  const wsl2Distros = wsl.distros.filter((d) => d.version === 2);
+  const hostEnv = config.hostEnvironment;
+  const isolation = config.isolation;
+  const toolsSummary = config.toolsSummary;
   const terminalSecurity = config.terminalSecurity;
+  const visibleTools =
+    toolFilterTab === 'installed'
+      ? (toolsSummary?.installed ?? [])
+      : toolFilterTab === 'missing'
+        ? (toolsSummary?.missing ?? [])
+        : (toolsSummary?.disabled ?? []);
 
   return (
     <div className="space-y-6">
@@ -795,7 +706,7 @@ export function SettingsView({
               </h1>
             </div>
             <p className="mt-1 text-sm text-slate-400">
-              Manage terminal access tokens, allowlisted competition targets, WSL2 workspace paths, and AI model providers. Credentials remain strictly server-side in local <code className="font-mono text-slate-300">.env</code>.
+              Manage terminal access tokens, allowlisted competition targets, Cloud Shell / Linux workspace isolation, and AI model providers. Credentials remain strictly server-side in local <code className="font-mono text-slate-300">.env</code>.
             </p>
           </div>
 
@@ -836,11 +747,13 @@ export function SettingsView({
           </div>
 
           <div>
-            <div className="text-xs text-slate-400">Docker Sandboxing</div>
+            <div className="text-xs text-slate-400">Container Isolation</div>
             <div className="mt-1 text-sm font-medium text-slate-200">
-              {config.securityInvariants.dockerDisabled
-                ? 'Disabled (WSL2 / Preview)'
-                : 'Legacy Enabled'}
+              {isolation.osSandboxed
+                ? 'OS Container Active'
+                : config.securityInvariants.dockerDisabled
+                  ? 'Disabled (Cloud Shell / Confined)'
+                  : 'Virtual Sandbox'}
             </div>
           </div>
 
@@ -895,7 +808,7 @@ export function SettingsView({
         </section>
       ) : null}
 
-      {/* A. Terminal Security Configuration + B. WSL Environment Configuration */}
+      {/* A. Terminal Security Configuration + B. Cloud Shell & Linux Execution Environment */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* A. Terminal Security Configuration */}
         <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
@@ -1005,7 +918,7 @@ export function SettingsView({
               </span>
             </div>
             <p className="mt-1 text-[11px] text-slate-400">
-              Managed allowlist for explicit competition <code className="font-mono text-slate-300">[tcp://|udp://]host:port</code> endpoints only. Filesystem access remains strictly confined to{' '}
+              Global allowlist for explicit competition <code className="font-mono text-slate-300">[tcp://|udp://]host:port</code> endpoints. Challenge-specific instances detected in HeroComposer remain workspace-scoped and revoke automatically when stopped or expired. Filesystem access stays strictly confined to{' '}
               <code className="font-mono text-slate-300">
                 {terminalSecurity?.workspaceBoundaryRoot ?? 'DATA_DIR/workspaces'}
               </code>
@@ -1103,171 +1016,208 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* B. WSL2 + Ubuntu Detection & Configuration */}
+        {/* B. Google Cloud Shell & Linux Execution Environment */}
         <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
             <div className="flex items-center gap-2">
               <TerminalSquare className="h-4 w-4 text-cyan-300" />
               <h2 className="font-display text-base font-semibold text-white">
-                WSL2 + Ubuntu Terminal Detection
+                Cloud Shell &amp; Linux Execution Environment
               </h2>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleDetectWsl()}
-                disabled={wslDetecting}
+                onClick={() => void onRevalidate()}
+                disabled={validating}
                 className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-400/50 hover:bg-white/10 disabled:opacity-50"
               >
-                <RefreshCw className={`h-3 w-3 text-cyan-300 ${wslDetecting ? 'animate-spin' : ''}`} />
-                <span>{wslDetecting ? 'Probing...' : 'Detect WSL'}</span>
+                <RefreshCw className={`h-3 w-3 text-cyan-300 ${validating ? 'animate-spin' : ''}`} />
+                <span>{validating ? 'Probing...' : 'Probe Host'}</span>
               </button>
               <span
                 className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                  wsl.backendValidated
-                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
-                    : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                  hostEnv.isCloudShell
+                    ? 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200'
+                    : hostEnv.isContainer
+                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-500/35 bg-slate-500/15 text-slate-200'
                 }`}
               >
-                {wsl.backendValidated ? 'WSL2 Available' : 'WSL Unavailable · Optional'}
+                {hostEnv.isCloudShell
+                  ? 'Google Cloud Shell'
+                  : hostEnv.isContainer
+                    ? 'Container Runtime'
+                    : hostEnv.platform === 'linux'
+                      ? 'Linux Host'
+                      : 'Windows Fallback'}
               </span>
             </div>
           </div>
 
-          <p className="mt-3 text-xs text-slate-300">{wsl.validationReason}</p>
+          <p className="mt-3 text-xs text-slate-300">{hostEnv.details}</p>
 
           <dl className="mt-3 grid grid-cols-2 gap-2.5 text-xs">
             <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
               <dt className="text-slate-400">Host Platform</dt>
-              <dd className="mt-0.5 font-mono text-slate-100">{wsl.platform}</dd>
-            </div>
-            <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
-              <dt className="text-slate-400">Windows / WSL Host</dt>
               <dd className="mt-0.5 font-mono text-slate-100">
-                {wsl.windowsDetected ? (wsl.runningInsideWsl ? 'Inside WSL' : 'Windows Host') : 'Not Detected'}
+                {hostEnv.platform} ({hostEnv.arch})
               </dd>
             </div>
             <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
-              <dt className="text-slate-400">WSL2 / Ubuntu</dt>
-              <dd className="mt-0.5 font-mono text-slate-100">
-                {wsl.wsl2Detected ? 'WSL2 Yes' : 'WSL2 No'} ·{' '}
-                {wsl.ubuntuDetected ? 'Ubuntu Yes' : 'Ubuntu No'}
+              <dt className="text-slate-400">Operating System</dt>
+              <dd className="mt-0.5 truncate font-mono text-slate-100" title={hostEnv.osRelease}>
+                {hostEnv.osRelease}
               </dd>
             </div>
             <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
-              <dt className="text-slate-400">Active Distro</dt>
+              <dt className="text-slate-400">Runtime Environment</dt>
+              <dd className="mt-0.5 truncate font-mono text-slate-100" title={hostEnv.displayName}>
+                {hostEnv.displayName}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
+              <dt className="text-slate-400">Node.js Version</dt>
+              <dd className="mt-0.5 font-mono text-slate-100">{config.nodeVersion}</dd>
+            </div>
+            <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
+              <dt className="text-slate-400">Active Execution Driver</dt>
+              <dd className="mt-0.5 font-mono text-cyan-300">{config.activeTerminalBackend}</dd>
+            </div>
+            <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
+              <dt className="text-slate-400">Network Policy</dt>
               <dd className="mt-0.5 font-mono text-slate-100">
-                {wsl.selectedDistro ?? 'None (Preview Sandbox)'}
+                {terminalSecurity?.networkMode ?? 'offline'}
+              </dd>
+            </div>
+            <div className="col-span-2 rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
+              <dt className="text-slate-400">Workspace Root (DATA_DIR/workspaces)</dt>
+              <dd className="mt-0.5 break-all font-mono text-[11px] text-slate-100">
+                {config.workspaceRoot}
               </dd>
             </div>
           </dl>
 
-          {/* WSL Manual Override Form */}
-          <form
-            onSubmit={(e) => void handleSaveWsl(e)}
-            className="mt-4 space-y-3 rounded-lg border border-white/10 bg-slate-950/55 p-4"
-          >
-            <div>
-              <label className="block font-mono text-[11px] font-semibold text-slate-200">
-                WSL_DISTRO_NAME
-              </label>
-              {wsl2Distros.length > 0 ? (
-                <select
-                  value={wslDistroInput}
-                  onChange={(e) => setWslDistroInput(e.target.value)}
-                  aria-label="WSL distribution selection"
-                  className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-cyan-400/50 focus:outline-none"
-                >
-                  <option value="">Auto-detect default Ubuntu</option>
-                  {wsl2Distros.map((d) => (
-                    <option key={d.name} value={d.name}>
-                      {d.name} ({d.state} · WSL{d.version}
-                      {d.isDefault ? ' · Default' : ''}
-                      {d.isUbuntu ? ' · Ubuntu' : ''})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <p className="mt-1 rounded-md border border-white/5 bg-slate-900/60 px-2.5 py-2 text-[11px] text-slate-400">
-                  No WSL2 distributions detected on this host. PicoCTF Agent Lab continues working with the confined preview sandbox.
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label
-                htmlFor="wsl-workspace-root-input"
-                className="block font-mono text-[11px] font-semibold text-slate-200"
-              >
-                WSL_WORKSPACE_ROOT
-              </label>
-              <input
-                id="wsl-workspace-root-input"
-                type="text"
-                value={wslWorkspaceInput}
-                onChange={(e) => setWslWorkspaceInput(e.target.value)}
-                placeholder={wsl.workspacePathWsl ?? '/mnt/c/.../data/workspaces'}
-                className="mt-1 w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400/50 focus:outline-none"
-              />
-              <p className="mt-1 text-[11px] text-slate-500">
-                Host workspaces root: <code className="font-mono text-slate-400">{wsl.workspacePathHost}</code>
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleResetWslAuto()}
-                disabled={savingWsl}
-                className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 disabled:opacity-50"
-              >
-                Reset to Auto
-              </button>
-              <button
-                type="submit"
-                disabled={savingWsl}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" />
-                <span>{savingWsl ? 'Saving...' : 'Save WSL Config'}</span>
-              </button>
-            </div>
-
-            {wslMessage ? (
-              <p
-                className={`text-xs ${
-                  wslMessage.kind === 'ok' ? 'text-emerald-300' : 'text-red-300'
+          {/* Truthful Isolation Status */}
+          <div className="mt-4 rounded-lg border border-white/10 bg-slate-950/60 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">Process Execution &amp; Isolation Status</span>
+              <span
+                className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                  isolation.osSandboxed
+                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                    : isolation.level === 'workspace-confined-process'
+                      ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                      : 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200'
                 }`}
               >
-                {wslMessage.text}
-              </p>
+                {isolation.osSandboxed
+                  ? 'OS Container Sandbox'
+                  : isolation.level === 'workspace-confined-process'
+                    ? 'Workspace Confined · Not OS Sandboxed'
+                    : 'Virtual Sandbox (No Host Exec)'}
+              </span>
+            </div>
+            <p className="mt-2 leading-relaxed text-slate-300">{isolation.summary}</p>
+            <p className="mt-1.5 font-mono text-[11px] text-slate-400">
+              PTY Support: {isolation.ptySupported ? 'Available' : 'Not allocated (safe non-shell piped streams)'}
+            </p>
+            {isolation.enforcedControls.length > 0 ? (
+              <div className="mt-2">
+                <div className="text-[11px] font-medium text-emerald-300">Enforced Controls:</div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-slate-300">
+                  {isolation.enforcedControls.map((ctrl) => (
+                    <li key={ctrl}>{ctrl}</li>
+                  ))}
+                </ul>
+              </div>
             ) : null}
-          </form>
+            {isolation.limitations.length > 0 ? (
+              <div className="mt-2">
+                <div className="text-[11px] font-medium text-amber-300">Environment Limitations:</div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-200/85">
+                  {isolation.limitations.map((lim) => (
+                    <li key={lim}>{lim}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
 
+          {/* Categorized Lightweight CTF Tool Availability */}
           <div className="mt-4 border-t border-white/10 pt-3">
-            <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
-              <span className="inline-flex items-center gap-1.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
                 <Cpu className="h-3.5 w-3.5 text-cyan-300" />
-                <span>Linux CTF Utilities</span>
+                <span>Lightweight CTF Tools</span>
               </span>
-              <span className="font-mono tabular-nums">
-                {utilityEntries.filter(([, ok]) => ok).length}/{utilityEntries.length} present
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {utilityEntries.map(([name, ok]) => (
-                <span
-                  key={name}
-                  className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
-                    ok
-                      ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
-                      : 'border-white/10 bg-slate-950/70 text-slate-500'
-                  }`}
-                >
-                  {name}
+              {toolsSummary ? (
+                <span className="font-mono text-[11px] tabular-nums">
+                  {toolsSummary.installedCount} installed · {toolsSummary.missingCount} missing ·{' '}
+                  {toolsSummary.disabledCount} disabled
                 </span>
-              ))}
+              ) : null}
             </div>
+
+            {toolsSummary ? (
+              <>
+                <div className="mb-2.5 flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { key: 'installed', label: `Installed (${toolsSummary.installedCount})` },
+                      { key: 'missing', label: `Missing (${toolsSummary.missingCount})` },
+                      { key: 'disabled', label: `Disabled (${toolsSummary.disabledCount})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setToolFilterTab(tab.key)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        toolFilterTab === tab.key
+                          ? 'border-cyan-400/45 bg-cyan-500/15 text-cyan-200'
+                          : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {visibleTools.length === 0 ? (
+                  <p className="rounded-lg border border-white/5 bg-slate-950/50 px-3 py-2 text-[11px] text-slate-400">
+                    No tools in the &ldquo;{toolFilterTab}&rdquo; category for this environment.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {visibleTools.map((tool) => (
+                      <span
+                        key={tool.name}
+                        title={`${tool.category}: ${tool.availabilityNote}${tool.installHint ? ` (${tool.installHint})` : ''}`}
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                          toolFilterTab === 'installed'
+                            ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                            : toolFilterTab === 'missing'
+                              ? 'border-amber-400/25 bg-amber-500/10 text-amber-200'
+                              : 'border-white/10 bg-slate-950/70 text-slate-500'
+                        }`}
+                      >
+                        {tool.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {toolsSummary.installCommandHint ? (
+                  <div className="mt-2.5 rounded-lg border border-amber-400/20 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+                    <span className="font-semibold">Optional manual apt install (never run automatically): </span>
+                    <code className="break-all font-mono text-amber-100">
+                      {toolsSummary.installCommandHint}
+                    </code>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
           </div>
         </section>
       </div>

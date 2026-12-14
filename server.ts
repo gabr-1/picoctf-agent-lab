@@ -17,6 +17,7 @@ import { AgentOrchestratorService } from './server/services/AgentOrchestratorSer
 import { AgentRunManager } from './server/services/AgentRunManager.js';
 import { AdaptiveLearningService } from './server/services/AdaptiveLearningService.js';
 import { ChallengeIntelligenceService } from './server/services/ChallengeIntelligenceService.js';
+import { ChallengeInstanceDetectionService } from './server/services/ChallengeInstanceDetectionService.js';
 import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
@@ -136,6 +137,11 @@ async function startServer(): Promise<void> {
 
   app.use(express.json({ limit: '1mb' }));
 
+  const detectionService = new ChallengeInstanceDetectionService({
+    store,
+    registry: providerRegistry,
+  });
+
   app.use(
     '/api/challenges',
     createChallengesRouter(store, accessController, {
@@ -144,6 +150,7 @@ async function startServer(): Promise<void> {
       usageLedger,
       terminalService,
       openCodeStore,
+      detectionService,
     })
   );
   app.use('/api/models', createModelsRouter(providerRegistry, accessController));

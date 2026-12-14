@@ -1,13 +1,17 @@
 import type {
+  ExecutionIsolationStatus,
   HostEnvironmentReport,
   TerminalHistoryEntry,
   TerminalResourceLimits,
   TerminalStatusResponse,
-  WslEnvironmentReport,
 } from '../../shared/types.js';
-import { detectHostEnvironment } from '../config/hostEnvironmentDetector.js';
-import type { WslDetectorOptions } from '../config/wslDetector.js';
+import {
+  buildExecutionIsolationStatus,
+  detectHostEnvironment,
+  type HostDetectorOptions,
+} from '../config/hostEnvironmentDetector.js';
 import type {
+  AuthorizedTargetRule,
   ExecutionRunner,
   NetworkPolicySpec,
   WorkspaceSyncBundle,
@@ -26,10 +30,13 @@ import { CommandApprovalStore } from './CommandApprovalStore.js';
 import { ContainerSandboxDriver } from './drivers/ContainerSandboxDriver.js';
 import { LinuxProcessSandboxDriver } from './drivers/LinuxProcessSandboxDriver.js';
 import { PreviewSandboxDriver } from './drivers/PreviewSandboxDriver.js';
-import { Wsl2SandboxDriver } from './drivers/Wsl2SandboxDriver.js';
-import { buildNetworkPolicyFromEnv, createOfflineNetworkPolicy } from './networkPolicy.js';
+import {
+  buildNetworkPolicyFromEnv,
+  createOfflineNetworkPolicy,
+  PROTECTED_INTERNAL_CIDRS,
+} from './networkPolicy.js';
 import { TerminalHistoryStore } from './TerminalHistoryStore.js';
-import { probeHostToolAvailability } from './toolAvailability.js';
+import { categorizeToolStatuses, probeHostToolAvailability } from './toolAvailability.js';
 import { auditWorkspaceSymlinks, measureWorkspaceBytes } from './workspacePathGuard.js';
 
 export const DEFAULT_TERMINAL_RESOURCE_LIMITS: TerminalResourceLimits = {
@@ -51,7 +58,7 @@ export interface SandboxTerminalServiceOptions {
   runner?: ExecutionRunner;
   approvalStore?: CommandApprovalStore;
   resourceLimits?: Partial<TerminalResourceLimits>;
-  wslDetectorOptions?: WslDetectorOptions;
+  hostDetectorOptions?: HostDetectorOptions;
 }
 
 export class SandboxTerminalService implements TerminalService {
@@ -59,15 +66,18 @@ export class SandboxTerminalService implements TerminalService {
   private readonly historyStore: TerminalHistoryStore;
   private readonly approvalStore: CommandApprovalStore;
   private readonly previewDriver: PreviewSandboxDriver;
-  private readonly wslDriver: Wsl2SandboxDriver;
   private readonly containerDriver: ContainerSandboxDriver;
   private readonly linuxDriver: LinuxProcessSandboxDriver;
+  private readonly hostDetectorOptions?: HostDetectorOptions;
   private activeDriver: ExecutionRunner;
   private containerAvailable = false;
-  private wslReport: WslEnvironmentReport | null = null;
   private hostEnvironment: HostEnvironmentReport | null = null;
   private authRequired: boolean;
   private networkPolicy: NetworkPolicySpec;
+  private readonly perChallengeAllowedTargets = new Map<
+    string,
+    { rules: AuthorizedTargetRule[]; expiresAtMs: number | null }
+  >();
   private hostTools: Record<string, boolean> = {};
   private runnerTools: Record<string, boolean> | undefined;
   private readonly sessions = new Map<string, SandboxSession>();
@@ -83,19 +93,22 @@ export class SandboxTerminalService implements TerminalService {
     this.store = store;
     this.historyStore = new TerminalHistoryStore(dataDir);
     this.approvalStore = options.approvalStore ?? new CommandApprovalStore();
+    this.hostDetectorOptions = options.hostDetectorOptions;
     const limits: TerminalResourceLimits = {
       ...DEFAULT_TERMINAL_RESOURCE_LIMITS,
       ...options.resourceLimits,
     };
 
+    const isCloudShell =
+      process.env.CLOUD_SHELL === 'true' ||
+      Boolean(process.env.DEVSHELL_PROJECT_ID?.trim()) ||
+      process.env.GOOGLE_CLOUD_SHELL === 'true';
+
     this.previewDriver = new PreviewSandboxDriver(limits);
-    this.wslDriver = new Wsl2SandboxDriver(limits, {
-      detectorOptions: options.wslDetectorOptions,
-    });
     this.containerDriver = new ContainerSandboxDriver(limits);
     this.linuxDriver = new LinuxProcessSandboxDriver(limits, {
-      kind: process.env.CLOUD_SHELL === 'true' || Boolean(process.env.DEVSHELL_PROJECT_ID) ? 'cloud-shell-process' : 'linux-process',
-      displayName: process.env.CLOUD_SHELL === 'true' || Boolean(process.env.DEVSHELL_PROJECT_ID) ? 'Google Cloud Shell Linux Process' : 'Linux Process Sandbox',
+      kind: isCloudShell ? 'cloud-shell-process' : 'linux-process',
+      displayName: isCloudShell ? 'Google Cloud Shell Linux Process' : 'Linux Process Sandbox',
     });
     this.activeDriver = options.runner ?? this.previewDriver;
     this.authRequired = Boolean(options.authRequired);
@@ -110,7 +123,7 @@ export class SandboxTerminalService implements TerminalService {
       requireUserApprovalForAI: true,
       maxCommandTimeoutMs: limits.maxCommandTimeoutMs,
       maxOutputBytes: limits.maxOutputBytes,
-      // AI command execution MUST stay disabled until Stage 4 approval UI & agent pipeline
+      // AI command execution MUST stay disabled unless explicit user-approval flow is unlocked
       commandExecutionEnabled: false,
       manualTerminalEnabled: true,
       allowedWorkspaceRoot: workspacesRoot,
@@ -129,16 +142,9 @@ export class SandboxTerminalService implements TerminalService {
     await this.historyStore.init();
     this.hostTools = await probeHostToolAvailability();
     this.hostEnvironment = await detectHostEnvironment({
-      dataDir: this.policy.allowedWorkspaceRoot,
+      ...this.hostDetectorOptions,
+      workspacesRoot: this.policy.allowedWorkspaceRoot,
     });
-    this.wslReport = await this.wslDriver.detect(true);
-
-    const wslAvailable = Boolean(
-      this.wslReport.wsl2Detected &&
-        this.wslReport.ubuntuDetected &&
-        this.wslReport.backendValidated &&
-        this.wslReport.selectedDistro
-    );
 
     const preferred = process.env.TERMINAL_DRIVER?.trim();
     const dockerOptedIn =
@@ -146,16 +152,14 @@ export class SandboxTerminalService implements TerminalService {
     this.containerAvailable = dockerOptedIn ? await this.containerDriver.isAvailable() : false;
 
     if (!this.optionsHadCustomRunner()) {
-      if ((preferred === 'wsl2-ubuntu' || (!preferred && this.hostEnvironment.isWsl)) && wslAvailable) {
-        this.activeDriver = this.wslDriver;
-      } else if (dockerOptedIn && this.containerAvailable) {
+      if (dockerOptedIn && this.containerAvailable) {
         this.activeDriver = this.containerDriver;
+      } else if (preferred === 'preview-sandbox' || preferred === 'preview') {
+        this.activeDriver = this.previewDriver;
       } else if (
         preferred === 'cloud-shell-process' ||
         preferred === 'linux-process' ||
-        ((!preferred || preferred === 'auto' || preferred === 'preview-sandbox') &&
-          process.platform === 'linux' &&
-          !wslAvailable)
+        ((!preferred || preferred === 'auto') && process.platform === 'linux')
       ) {
         this.activeDriver = this.linuxDriver;
       } else {
@@ -178,8 +182,14 @@ export class SandboxTerminalService implements TerminalService {
     this.policy.networkMode = this.networkPolicy.mode;
     this.runnerTools = await this.activeDriver.probeTools();
 
+    const isolation = this.getIsolationStatus();
+    this.policy.isolationSummary = isolation.summary;
+
     if (!this.idleReaper) {
-      const intervalMs = Math.min(30_000, Math.max(500, Math.floor(this.policy.resourceLimits.maxSessionIdleMs / 2)));
+      const intervalMs = Math.min(
+        30_000,
+        Math.max(500, Math.floor(this.policy.resourceLimits.maxSessionIdleMs / 2))
+      );
       this.idleReaper = setInterval(() => {
         void this.reapIdleSessions();
       }, intervalMs);
@@ -190,13 +200,9 @@ export class SandboxTerminalService implements TerminalService {
   private optionsHadCustomRunner(): boolean {
     return (
       this.activeDriver !== this.previewDriver &&
-      this.activeDriver !== this.wslDriver &&
-      this.activeDriver !== this.containerDriver
+      this.activeDriver !== this.containerDriver &&
+      this.activeDriver !== this.linuxDriver
     );
-  }
-
-  public getWslReport(): WslEnvironmentReport | null {
-    return this.wslReport;
   }
 
   public setAuthRequired(required: boolean): void {
@@ -219,7 +225,114 @@ export class SandboxTerminalService implements TerminalService {
     return this.networkPolicy;
   }
 
+  public getEffectiveNetworkPolicyForChallenge(challengeId: string): NetworkPolicySpec {
+    const entry = this.perChallengeAllowedTargets.get(challengeId);
+    if (entry && entry.expiresAtMs !== null && Date.now() >= entry.expiresAtMs) {
+      this.perChallengeAllowedTargets.delete(challengeId);
+      return this.networkPolicy;
+    }
+
+    const challengeTargets = entry?.rules ?? [];
+    if (challengeTargets.length === 0) {
+      return this.networkPolicy;
+    }
+
+    const merged = new Map<string, AuthorizedTargetRule>();
+    for (const rule of this.networkPolicy.allowedTargets) {
+      merged.set(`${rule.protocol}:${rule.host.toLowerCase()}:${rule.port}`, rule);
+    }
+    for (const rule of challengeTargets) {
+      merged.set(`${rule.protocol}:${rule.host.toLowerCase()}:${rule.port}`, rule);
+    }
+
+    return {
+      mode: 'restricted-competition',
+      defaultEgress: 'deny',
+      allowedTargets: Array.from(merged.values()),
+      blockedCidrs: PROTECTED_INTERNAL_CIDRS,
+    };
+  }
+
+  public getChallengeNetworkPolicySummary(challengeId: string): {
+    challengeId: string;
+    networkMode: NetworkPolicySpec['mode'];
+    defaultEgress: NetworkPolicySpec['defaultEgress'];
+    allowedTargets: Array<{
+      host: string;
+      port: number;
+      protocol: 'tcp' | 'udp';
+      scope: 'workspace' | 'global';
+    }>;
+  } {
+    const effective = this.getEffectiveNetworkPolicyForChallenge(challengeId);
+    const globalKeys = new Set(
+      this.networkPolicy.allowedTargets.map(
+        (rule) => `${rule.protocol}:${rule.host.toLowerCase()}:${rule.port}`
+      )
+    );
+    return {
+      challengeId,
+      networkMode: effective.mode,
+      defaultEgress: effective.defaultEgress,
+      allowedTargets: effective.allowedTargets.map((rule) => {
+        const key = `${rule.protocol}:${rule.host.toLowerCase()}:${rule.port}`;
+        return {
+          host: rule.host,
+          port: rule.port,
+          protocol: rule.protocol,
+          scope: globalKeys.has(key) ? 'global' : 'workspace',
+        };
+      }),
+    };
+  }
+
+  public async enforceChallengeTargetLifecycle(challengeId: string): Promise<void> {
+    const challenge = await this.store.getById(challengeId);
+    if (!challenge) {
+      this.perChallengeAllowedTargets.delete(challengeId);
+      return;
+    }
+
+    const inst = challenge.instance;
+    if (!inst) {
+      this.perChallengeAllowedTargets.delete(challengeId);
+      return;
+    }
+
+    const expiresAtMs = inst.expiresAt ? Date.parse(inst.expiresAt) : NaN;
+    const isExpiredByTime = Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now();
+    const shouldRevoke =
+      !inst.active ||
+      inst.status === 'stopped' ||
+      inst.status === 'expired' ||
+      isExpiredByTime;
+
+    if (shouldRevoke) {
+      this.revokeChallengeTarget(challengeId);
+      if (inst.allowedInNetworkPolicy || (isExpiredByTime && inst.status !== 'expired')) {
+        await this.store.update(challengeId, {
+          instance: {
+            ...inst,
+            allowedInNetworkPolicy: false,
+            ...(isExpiredByTime ? { active: false, status: 'expired' as const } : {}),
+          },
+        });
+      }
+    }
+  }
+
+  public getIsolationStatus(): ExecutionIsolationStatus {
+    return buildExecutionIsolationStatus({
+      driver: this.activeDriver.kind,
+      isCloudShell: Boolean(this.hostEnvironment?.isCloudShell),
+      isContainer: Boolean(this.hostEnvironment?.isContainer),
+    });
+  }
+
   public getStatus(): TerminalStatusResponse {
+    const tools = this.activeDriver.getToolStatuses(this.hostTools, this.runnerTools);
+    const toolSummary = categorizeToolStatuses(tools);
+    const isolation = this.getIsolationStatus();
     return {
       activeDriver: this.activeDriver.kind,
       driverName: this.activeDriver.displayName,
@@ -229,9 +342,10 @@ export class SandboxTerminalService implements TerminalService {
       authRequired: this.authRequired,
       networkMode: this.networkPolicy.mode,
       resourceLimits: this.policy.resourceLimits,
-      tools: this.activeDriver.getToolStatuses(this.hostTools, this.runnerTools),
+      tools,
+      toolSummary,
+      isolation,
       hostEnvironment: this.hostEnvironment ?? undefined,
-      ...(this.wslReport ? { wsl: this.wslReport } : {}),
     };
   }
 
@@ -248,13 +362,42 @@ export class SandboxTerminalService implements TerminalService {
     return false;
   }
 
-  public allowChallengeTarget(host: string, port: number, protocol: 'tcp' | 'udp' = 'tcp'): void {
+  public allowChallengeTarget(
+    host: string,
+    port: number,
+    protocol: 'tcp' | 'udp' = 'tcp',
+    challengeId?: string,
+    expiresAt?: string | null
+  ): void {
+    const target: AuthorizedTargetRule = { host: host.trim().toLowerCase(), port, protocol };
+    if (challengeId) {
+      const parsedExpiry = expiresAt ? Date.parse(expiresAt) : NaN;
+      const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : null;
+      if (expiresAtMs !== null && expiresAtMs <= Date.now()) {
+        this.perChallengeAllowedTargets.delete(challengeId);
+        return;
+      }
+
+      const existing = this.perChallengeAllowedTargets.get(challengeId)?.rules ?? [];
+      const dup = existing.some(
+        (t) =>
+          t.host.toLowerCase() === target.host && t.port === target.port && t.protocol === target.protocol
+      );
+      const nextRules = dup ? existing : [...existing, target];
+      this.perChallengeAllowedTargets.set(challengeId, { rules: nextRules, expiresAtMs });
+      return;
+    }
+
     const exists = this.networkPolicy.allowedTargets.some(
-      (t) => t.host.toLowerCase() === host.toLowerCase() && t.port === port && t.protocol === protocol
+      (t) => t.host.toLowerCase() === target.host && t.port === target.port && t.protocol === target.protocol
     );
     if (!exists) {
-      this.networkPolicy.allowedTargets.push({ host, port, protocol });
+      this.networkPolicy.allowedTargets.push(target);
     }
+  }
+
+  public revokeChallengeTarget(challengeId: string): void {
+    this.perChallengeAllowedTargets.delete(challengeId);
   }
 
   public async createSession(
@@ -289,11 +432,13 @@ export class SandboxTerminalService implements TerminalService {
       await this.activeDriver.syncWorkspace(bundle);
     }
 
+    await this.enforceChallengeTargetLifecycle(challengeId);
+    const effectivePolicy = this.getEffectiveNetworkPolicyForChallenge(challengeId);
     const session = await this.activeDriver.openSession({
       challengeId,
       ownerId,
       workspaceSource: { kind: 'local-directory', hostPath: workspacePath },
-      networkPolicy: this.networkPolicy,
+      networkPolicy: effectivePolicy,
       limits: this.policy.resourceLimits,
     });
     this.sessions.set(session.sessionId, session);
@@ -353,7 +498,8 @@ export class SandboxTerminalService implements TerminalService {
     sessionId: string,
     command: string,
     ownerId?: string,
-    expectedChallengeId?: string
+    expectedChallengeId?: string,
+    onOutput?: (stream: 'stdout' | 'stderr', data: string) => void
   ): Promise<CommandExecutionResult & { clearScreen?: boolean }> {
     const session = this.assertAuthorizedSession(sessionId, ownerId, expectedChallengeId);
     const cwdBefore = session.virtualCwd;
@@ -365,6 +511,10 @@ export class SandboxTerminalService implements TerminalService {
       this.policy.resourceLimits.maxCommandTimeoutMs + 1000
     );
 
+    await this.enforceChallengeTargetLifecycle(session.challengeId);
+    const effectivePolicy = this.getEffectiveNetworkPolicyForChallenge(session.challengeId);
+    session.networkMode = effectivePolicy.mode;
+
     try {
       const outcome = await this.activeDriver.runCommand(
         session,
@@ -374,7 +524,8 @@ export class SandboxTerminalService implements TerminalService {
           command,
           virtualCwd: session.virtualCwd,
           limits: this.policy.resourceLimits,
-          networkPolicy: this.networkPolicy,
+          networkPolicy: effectivePolicy,
+          ...(onOutput ? { onOutput } : {}),
         },
         controller.signal
       );
@@ -477,6 +628,7 @@ export class SandboxTerminalService implements TerminalService {
   }
 
   public async cleanupChallengeResources(challengeId: string, ownerId?: string): Promise<void> {
+    this.perChallengeAllowedTargets.delete(challengeId);
     const toClose: SandboxSession[] = [];
     for (const session of this.sessions.values()) {
       if (session.challengeId === challengeId && (!ownerId || session.ownerId === ownerId)) {
