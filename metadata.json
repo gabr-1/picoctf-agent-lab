@@ -1,5 +1,8 @@
 {
   "name": "picoctf-agent-lab",
   "description": "PicoCTF Agent Lab — AI-assisted educational CTF challenge workspace and isolated Linux analysis platform.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
