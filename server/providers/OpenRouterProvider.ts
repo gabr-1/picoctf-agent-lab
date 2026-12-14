@@ -102,10 +102,15 @@ const VALID_CAPABILITY_SET = new Set<ModelCapability>([
 export function redactProviderSecrets(input: string, extraSecrets: Array<string | undefined> = []): string {
   let sanitized = input;
 
+  const dynamicProviderSecrets = Object.entries(process.env)
+    .filter(([k]) => k.startsWith('PROVIDER_API_KEY_'))
+    .map(([, v]) => v);
+
   const candidates = [
     process.env.OPENROUTER_API_KEY,
     process.env.GEMINI_API_KEY,
     process.env.TERMINAL_ACCESS_TOKEN,
+    ...dynamicProviderSecrets,
     ...extraSecrets,
   ];
 

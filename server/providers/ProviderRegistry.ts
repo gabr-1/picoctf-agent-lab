@@ -73,6 +73,15 @@ export class ProviderRegistry {
     this.replaceProviderModels(provider.id, provider.listModels());
   }
 
+  public unregisterProvider(providerId: string): void {
+    this.providers.delete(providerId);
+    for (const [key, existing] of this.dynamicModels.entries()) {
+      if (existing.providerId === providerId) {
+        this.dynamicModels.delete(key);
+      }
+    }
+  }
+
   public getProvider(providerId: string): ModelProvider | undefined {
     return this.providers.get(providerId);
   }
@@ -81,12 +90,16 @@ export class ProviderRegistry {
     this.dynamicModels.set(makeModelKey(descriptor.providerId, descriptor.id), descriptor);
   }
 
-  private replaceProviderModels(providerId: string, models: ModelDescriptor[]): void {
+  public clearProviderModels(providerId: string): void {
     for (const [key, existing] of this.dynamicModels.entries()) {
       if (existing.providerId === providerId) {
         this.dynamicModels.delete(key);
       }
     }
+  }
+
+  private replaceProviderModels(providerId: string, models: ModelDescriptor[]): void {
+    this.clearProviderModels(providerId);
     for (const model of models) {
       this.dynamicModels.set(makeModelKey(model.providerId, model.id), model);
     }
@@ -100,11 +113,39 @@ export class ProviderRegistry {
 
     try {
       const parsed = JSON.parse(rawConfig) as unknown;
-      if (!Array.isArray(parsed)) {
-        return;
+      const modelItems: unknown[] = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { models?: unknown }).models)
+          ? (parsed as { models: unknown[] }).models
+          : [];
+
+      // Also support structured providers[] containing inline models[]
+      const structuredProviders =
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        Array.isArray((parsed as { providers?: unknown }).providers)
+          ? (parsed as { providers: Array<{ id?: unknown; enabled?: unknown; models?: unknown[] }> })
+              .providers
+          : [];
+
+      const disabledProviderIds = new Set<string>();
+      for (const prov of structuredProviders) {
+        if (typeof prov.id === 'string' && prov.enabled === false) {
+          disabledProviderIds.add(prov.id.trim());
+        }
+        if (typeof prov.id === 'string' && prov.enabled !== false && Array.isArray(prov.models)) {
+          for (const m of prov.models) {
+            if (m && typeof m === 'object' && !Array.isArray(m)) {
+              modelItems.push({ ...(m as Record<string, unknown>), providerId: prov.id.trim() });
+            }
+          }
+        }
       }
 
-      for (const entry of parsed) {
+      for (const entry of modelItems) {
         const item = entry as Partial<EnvConfiguredModel>;
         if (typeof item.id !== 'string' || typeof item.providerId !== 'string') {
           continue;
@@ -130,13 +171,14 @@ export class ProviderRegistry {
             )
           : ['triage'];
 
+        const providerEnabled = !disabledProviderIds.has(providerId);
         this.registerModel({
           id,
           providerId,
           displayName: item.displayName?.trim() || id,
           tier,
           capabilities,
-          enabled: item.enabled !== false,
+          enabled: providerEnabled && item.enabled !== false,
           notes: item.notes?.trim() || 'Configured via MODEL_PROVIDER_CONFIG',
           isFree: tier === 'free',
           providerConfigured: true,

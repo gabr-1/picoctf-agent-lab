@@ -25,6 +25,23 @@ export interface ChallengeFile {
   uploadedAt: string;
 }
 
+export type ChallengeInstanceProtocol = 'nc' | 'tcp' | 'udp' | 'http';
+export type ChallengeInstanceStatus = 'stopped' | 'running' | 'expired' | 'unreachable' | 'unknown';
+
+export interface ChallengeInstanceConfig {
+  host: string;
+  port: number;
+  protocol: ChallengeInstanceProtocol;
+  connectionCommand?: string;
+  active: boolean;
+  status: ChallengeInstanceStatus;
+  expiresAt?: string | null;
+  lastProbedAt?: string | null;
+  probeLatencyMs?: number | null;
+  probeMessage?: string | null;
+  allowedInNetworkPolicy?: boolean;
+}
+
 export interface Challenge {
   id: string;
   ownerId?: string;
@@ -39,6 +56,7 @@ export interface Challenge {
   flagFormat: string;
   submittedFlag: string;
   files: ChallengeFile[];
+  instance?: ChallengeInstanceConfig;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,6 +73,7 @@ export interface ChallengeCreateInput {
   notes?: string;
   flagFormat?: string;
   submittedFlag?: string;
+  instance?: Partial<ChallengeInstanceConfig>;
 }
 
 export interface ChallengeUpdateInput {
@@ -68,6 +87,7 @@ export interface ChallengeUpdateInput {
   notes?: string;
   flagFormat?: string;
   submittedFlag?: string;
+  instance?: Partial<ChallengeInstanceConfig> | null;
 }
 
 export type ModelTier = 'free' | 'local' | 'paid';
@@ -139,9 +159,200 @@ export interface ModelsRefreshResponse extends ModelsCatalogueResponse {
   warnings: string[];
 }
 
-export type TerminalDriverKind = 'preview-sandbox' | 'container-docker' | 'remote-sandbox';
+export type TerminalDriverKind =
+  | 'preview-sandbox'
+  | 'wsl2-ubuntu'
+  | 'container-docker'
+  | 'remote-sandbox'
+  | 'cloud-shell-process'
+  | 'linux-process';
+
+export type HostEnvironmentKind =
+  | 'cloud-shell'
+  | 'generic-linux'
+  | 'windows'
+  | 'windows-wsl2'
+  | 'native-ubuntu'
+  | 'container';
+
+export interface HostEnvironmentReport {
+  environment: HostEnvironmentKind;
+  displayName: string;
+  platform: string;
+  arch: string;
+  osRelease: string;
+  isCloudShell: boolean;
+  isContainer: boolean;
+  isWsl: boolean;
+  isUbuntu: boolean;
+  isWindows: boolean;
+  workspaceRoot: string;
+  bashAvailable: boolean;
+  pythonAvailable: boolean;
+  recommendedDriver: TerminalDriverKind;
+  details: string;
+  checkedAt: string;
+}
 
 export type NetworkPolicyMode = 'offline' | 'restricted-competition';
+
+export type EnvVarConfigStatus =
+  | 'automatically_configured'
+  | 'detected'
+  | 'requires_user_input'
+  | 'optional_disabled'
+  | 'missing_dependency'
+  | 'invalid_configuration';
+
+export interface WslDistroInfo {
+  name: string;
+  state: string;
+  version: number;
+  isDefault: boolean;
+  isUbuntu: boolean;
+}
+
+export interface WslEnvironmentReport {
+  platform: string;
+  windowsDetected: boolean;
+  runningInsideWsl: boolean;
+  wsl2Detected: boolean;
+  ubuntuDetected: boolean;
+  selectedDistro: string | null;
+  distros: WslDistroInfo[];
+  workspacePathHost: string;
+  workspacePathWsl: string | null;
+  utilities: Record<string, boolean>;
+  missingUtilities: string[];
+  backendValidated: boolean;
+  validationReason: string;
+  checkedAt: string;
+}
+
+export interface EnvConfigVariableReport {
+  key: string;
+  category: 'core' | 'ai_models' | 'terminal_wsl2' | 'security' | 'opencode' | 'legacy';
+  status: EnvVarConfigStatus;
+  required: boolean;
+  isSecret: boolean;
+  hasValue: boolean;
+  displayValue: string | null;
+  source:
+    | 'auto_configured'
+    | 'detected'
+    | 'generated_local'
+    | 'existing_env'
+    | 'user_input_required'
+    | 'optional_disabled'
+    | 'deprecated_disabled';
+  description: string;
+  diagnostic?: string;
+}
+
+export interface SystemConfigDiagnostic {
+  severity: 'info' | 'warning' | 'error';
+  code: string;
+  message: string;
+  keys: string[];
+}
+
+export interface TerminalAllowedTargetEntry {
+  protocol: 'tcp' | 'udp';
+  host: string;
+  port: number;
+  raw: string;
+}
+
+export interface TerminalSecuritySettingsSummary {
+  tokenConfigured: boolean;
+  tokenSource: EnvConfigVariableReport['source'];
+  authRequired: boolean;
+  networkMode: NetworkPolicyMode;
+  competitionModeEnabled: boolean;
+  allowedTargets: TerminalAllowedTargetEntry[];
+  workspaceBoundaryRoot: string;
+  aiCommandExecutionEnabled: false;
+  targetFormatNote: string;
+}
+
+export type ProviderKind = 'openrouter' | 'openai-compatible' | 'ollama-local' | 'custom-catalog';
+
+export type ProviderConnectionStatus =
+  | 'connected'
+  | 'configured'
+  | 'detected'
+  | 'unavailable'
+  | 'invalid'
+  | 'disabled';
+
+export interface ManagedModelConfig {
+  id: string;
+  providerId: string;
+  displayName: string;
+  tier: ModelTier;
+  capabilities: ModelCapability[];
+  enabled: boolean;
+  notes: string;
+  contextLength?: number;
+}
+
+export interface ManagedProviderSummary {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl?: string;
+  enabled: boolean;
+  builtIn: boolean;
+  hasCredential: boolean;
+  credentialEnvKey?: string;
+  tierDefault: ModelTier;
+  status: ProviderConnectionStatus;
+  statusDetail: string;
+  lastTestedAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestLatencyMs?: number;
+  models: ManagedModelConfig[];
+  updatedAt: string;
+}
+
+export interface ProviderTestResult {
+  providerId: string;
+  ok: boolean;
+  status: ProviderConnectionStatus;
+  message: string;
+  latencyMs: number;
+  discoveredModelsCount?: number;
+  testedAt: string;
+}
+
+export interface ModelProvidersSettingsResponse {
+  providers: ManagedProviderSummary[];
+  allowPaidExecution: boolean;
+  routingPreserved: true;
+  legacyArrayFormatDetected: boolean;
+}
+
+export interface SystemConfigurationReport {
+  initializedAt: string;
+  envFilePath: string | null;
+  envFilePresent: boolean;
+  valid: boolean;
+  activeTerminalBackend: TerminalDriverKind;
+  hostEnvironment?: HostEnvironmentReport;
+  wsl: WslEnvironmentReport;
+  terminalSecurity?: TerminalSecuritySettingsSummary;
+  variables: EnvConfigVariableReport[];
+  diagnostics: SystemConfigDiagnostic[];
+  securityInvariants: {
+    secretsExposedToFrontend: false;
+    envGitIgnored: boolean;
+    dockerDisabled: boolean;
+    externalNetworkDisabledByDefault: boolean;
+    paidModelsDisabledByDefault: boolean;
+    aiCommandExecutionDisabled: boolean;
+    explicitUserApprovalRequired: boolean;
+  };
+}
 
 export interface TerminalToolStatus {
   name: string;
@@ -188,6 +399,8 @@ export interface TerminalStatusResponse {
   networkMode: NetworkPolicyMode;
   resourceLimits: TerminalResourceLimits;
   tools: TerminalToolStatus[];
+  hostEnvironment?: HostEnvironmentReport;
+  wsl?: WslEnvironmentReport;
 }
 
 export interface SandboxPolicySummary {
@@ -218,6 +431,7 @@ export interface ArchitectureOverviewResponse {
   }>;
   sandboxPolicy: SandboxPolicySummary;
   openCode?: OpenCodeHealthStatus;
+  configuration?: SystemConfigurationReport;
 }
 
 export interface AgentAnalyzeRequest {
@@ -923,6 +1137,9 @@ export interface VerificationAndReportsResponse {
 
 // ===== STAGE 6: OPENCODE LOCAL CODING & ANALYSIS ASSISTANT CONTRACTS =====
 
+export type OpenCodeConnectionMode = 'local' | 'remote' | 'unconfigured';
+export type OpenCodeRuntimeEnvironment = 'ai-studio-preview' | 'cloud-run' | 'cloud-shell' | 'local';
+
 export interface OpenCodeHealthStatus {
   enabled: boolean;
   available: boolean;
@@ -934,6 +1151,9 @@ export interface OpenCodeHealthStatus {
   aiCommandExecutionEnabled: false;
   autoApplyDisabled: true;
   checkedAt: string;
+  connectionMode?: OpenCodeConnectionMode;
+  runtimeEnvironment?: OpenCodeRuntimeEnvironment;
+  authConfigured?: boolean;
 }
 
 export interface OpenCodePatchChange {

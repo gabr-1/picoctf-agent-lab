@@ -70,7 +70,7 @@ function sanitizeOwnerId(raw: string | string[] | undefined): string | null {
 }
 
 export class TerminalAccessController {
-  private readonly configuredToken: string | null;
+  private configuredToken: string | null;
   private readonly authRequired: boolean;
   private readonly isProduction: boolean;
   private readonly allowedOrigins: Set<string>;
@@ -85,9 +85,12 @@ export class TerminalAccessController {
     const rawToken = (config.authToken ?? process.env.TERMINAL_ACCESS_TOKEN ?? '').trim();
     this.configuredToken = rawToken.length > 0 ? rawToken : null;
 
-    const envAuthRequired = process.env.TERMINAL_AUTH_REQUIRED?.trim() === 'true';
+    const envAuthRaw = process.env.TERMINAL_AUTH_REQUIRED?.trim().toLowerCase();
+    const envAuthRequired = envAuthRaw === 'true';
+    const envAuthExplicitlyDisabled = envAuthRaw === 'false';
     this.authRequired =
-      config.authRequired ?? (this.isProduction || envAuthRequired || this.configuredToken !== null);
+      config.authRequired ??
+      (this.isProduction || envAuthRequired || (!envAuthExplicitlyDisabled && this.configuredToken !== null));
 
     const rawOrigins =
       config.allowedOrigins ??
@@ -111,6 +114,58 @@ export class TerminalAccessController {
 
   public isAuthRequired(): boolean {
     return this.authRequired;
+  }
+
+  public hasConfiguredToken(): boolean {
+    return this.configuredToken !== null;
+  }
+
+  public getConfiguredToken(): string | null {
+    return this.configuredToken;
+  }
+
+  public setConfiguredToken(newToken: string): void {
+    const clean = newToken.trim();
+    if (clean.length < 24) {
+      throw new Error('TERMINAL_ACCESS_TOKEN must be at least 24 characters.');
+    }
+    this.configuredToken = clean;
+    this.activeWsTickets.clear();
+  }
+
+  public validateHttpOrigin(req: IncomingMessage): { ok: boolean; reason?: string } {
+    const rawOrigin = req.headers.origin;
+    if (!rawOrigin) {
+      // Non-browser curl / same-process local requests omit Origin; enforce when Origin IS sent
+      return { ok: true };
+    }
+
+    const normalized = normalizeOrigin(rawOrigin);
+    if (!normalized) {
+      return { ok: false, reason: 'Malformed Origin header.' };
+    }
+
+    if (this.allowedOrigins.size > 0 && this.allowedOrigins.has(normalized)) {
+      return { ok: true };
+    }
+
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost =
+      (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) ?? req.headers.host;
+    if (!rawHost) {
+      return { ok: false, reason: 'Missing Host header.' };
+    }
+
+    const originHost = new URL(normalized).host.toLowerCase();
+    const requestHost = rawHost.split(',')[0].trim().toLowerCase();
+    if (originHost === requestHost) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      reason: `Cross-origin request rejected (${originHost} !== ${requestHost}).`,
+    };
   }
 
   public isMisconfiguredProduction(): boolean {

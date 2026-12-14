@@ -3,9 +3,10 @@ import {
   ArrowUpRight,
   FileText,
   Menu,
-  Plus,
   Search,
+  Settings,
   ShieldCheck,
+  TerminalSquare,
   X,
 } from 'lucide-react';
 import {
@@ -26,9 +27,11 @@ import {
   fetchArchitectureOverview,
   fetchChallenges,
   fetchModelsCatalogue,
+  fetchSystemConfig,
   generateChallengeProfile,
   generateInvestigationPlan,
   refreshModelsCatalogue,
+  revalidateSystemConfig,
   setApiAuthToken,
   startAgentRun,
   subscribeAuthState,
@@ -47,14 +50,23 @@ import {
   type ExecutionMode,
 } from './components/HeroComposer';
 import { OrchestrationDashboard } from './components/OrchestrationDashboard';
+import { SettingsView } from './components/SettingsView';
+import { WorkspaceTerminalPanel } from './components/WorkspaceTerminalPanel';
 import type {
   AgentAnalyzeResponse,
   ModelCapability,
   ModelsCatalogueResponse,
   PublicModelDescriptor,
+  SystemConfigurationReport,
 } from '@shared/types';
 
-type NavSection = 'composer' | 'workspaces' | 'orchestration' | 'architecture';
+type NavSection =
+  | 'composer'
+  | 'workspaces'
+  | 'orchestration'
+  | 'architecture'
+  | 'terminal'
+  | 'settings';
 
 const STATUS_LABEL: Record<ChallengeStatus, string> = {
   unsolved: 'Unsolved',
@@ -85,12 +97,14 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedChallengeId, setSelectedChallengeId] = useState<string | null>(null);
+  const [terminalChallengeId, setTerminalChallengeId] = useState<string | null>(null);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('guided');
   const [selectedModelId, setSelectedModelId] = useState<string>('auto');
   const [selectedModelDescriptor, setSelectedModelDescriptor] =
     useState<PublicModelDescriptor | null>(null);
 
   const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const [composerProgress, setComposerProgress] = useState<string | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -105,6 +119,11 @@ export function App() {
   const [architecture, setArchitecture] = useState<ArchitectureOverviewResponse | null>(null);
   const [loadingArch, setLoadingArch] = useState(true);
   const [archError, setArchError] = useState<string | null>(null);
+
+  const [systemConfig, setSystemConfig] = useState<SystemConfigurationReport | null>(null);
+  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [validatingConfig, setValidatingConfig] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
 
   const [modelsCatalogue, setModelsCatalogue] = useState<ModelsCatalogueResponse | null>(null);
   const [loadingModels, setLoadingModels] = useState(true);
@@ -157,6 +176,32 @@ export function App() {
       setArchError(err instanceof Error ? err.message : 'Failed to load architecture overview.');
     } finally {
       setLoadingArch(false);
+    }
+  }, []);
+
+  const loadSystemConfig = useCallback(async () => {
+    setLoadingConfig(true);
+    setConfigError(null);
+    try {
+      const report = await fetchSystemConfig();
+      setSystemConfig(report);
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Failed to load configuration status.');
+    } finally {
+      setLoadingConfig(false);
+    }
+  }, []);
+
+  const handleRevalidateConfig = useCallback(async () => {
+    setValidatingConfig(true);
+    setConfigError(null);
+    try {
+      const report = await revalidateSystemConfig();
+      setSystemConfig(report);
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Failed to validate environment configuration.');
+    } finally {
+      setValidatingConfig(false);
     }
   }, []);
 
@@ -242,6 +287,26 @@ export function App() {
         }
       });
 
+    fetchSystemConfig()
+      .then((report) => {
+        if (active) {
+          setSystemConfig(report);
+          setConfigError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setConfigError(
+            err instanceof Error ? err.message : 'Failed to load configuration status.'
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingConfig(false);
+        }
+      });
+
     return () => {
       active = false;
     };
@@ -291,6 +356,14 @@ export function App() {
     [challenges, selectedChallengeId]
   );
 
+  const activeTerminalChallenge = useMemo(
+    () =>
+      challenges.find((c) => c.id === (terminalChallengeId ?? selectedChallengeId)) ??
+      challenges[0] ??
+      null,
+    [challenges, terminalChallengeId, selectedChallengeId]
+  );
+
   const filteredChallenges = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return challenges.filter((challenge) => {
@@ -324,12 +397,6 @@ export function App() {
     };
   }, [challenges]);
 
-  const openCreateModal = () => {
-    setEditingChallenge(null);
-    setModalError(null);
-    setModalOpen(true);
-  };
-
   const openEditModal = (challenge: Challenge) => {
     setEditingChallenge(challenge);
     setModalError(null);
@@ -339,18 +406,33 @@ export function App() {
   const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
     setComposerSubmitting(true);
     setComposerError(null);
+    setComposerProgress(
+      payload.targetChallengeId === 'new'
+        ? 'Creating isolated challenge workspace...'
+        : 'Updating challenge workspace...'
+    );
 
     try {
       setExecutionMode(payload.executionMode);
       setSelectedModelId(payload.modelChoice);
       setSelectedModelDescriptor(payload.selectedModel ?? null);
 
+      const cleanObjective = payload.objective.trim();
+      const cleanRawDesc = payload.description.trim();
+      const combinedPrompt = [
+        cleanObjective ? `Objective: ${cleanObjective}` : '',
+        cleanRawDesc,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
       let targetId: string;
       let targetChallenge: Challenge;
 
       if (payload.targetChallengeId === 'new') {
         const cleanDesc =
-          payload.description.trim() ||
+          cleanRawDesc ||
+          cleanObjective ||
           `Workspace created for ${payload.category} file inspection.`;
         const cleanTitle =
           payload.title.trim() || deriveChallengeTitle(cleanDesc, payload.category);
@@ -363,9 +445,11 @@ export function App() {
           status: 'in_progress',
           source: 'Authorized Workspace',
           description: cleanDesc,
+          notes: cleanObjective ? `Objective: ${cleanObjective}` : '',
         });
         targetId = targetChallenge.id;
         setChallenges((prev) => [targetChallenge, ...prev]);
+        setTerminalChallengeId(targetId);
       } else {
         const existing = challenges.find((c) => c.id === payload.targetChallengeId);
         if (!existing) {
@@ -373,11 +457,12 @@ export function App() {
         }
         targetId = existing.id;
         targetChallenge = existing;
+        setTerminalChallengeId(targetId);
 
-        if (payload.description.trim()) {
+        if (combinedPrompt) {
           const appendedNotes = existing.notes
-            ? `${existing.notes}\n\n${payload.description.trim()}`
-            : payload.description.trim();
+            ? `${existing.notes}\n\n${combinedPrompt}`
+            : combinedPrompt;
           targetChallenge = await updateChallenge(existing.id, {
             notes: appendedNotes,
             status: existing.status === 'unsolved' ? 'in_progress' : existing.status,
@@ -390,7 +475,11 @@ export function App() {
 
       if (payload.files.length > 0) {
         const uploadedFiles: ChallengeFile[] = [];
-        for (const file of payload.files) {
+        for (let i = 0; i < payload.files.length; i += 1) {
+          const file = payload.files[i];
+          setComposerProgress(
+            `Staging artifact ${i + 1} of ${payload.files.length} (${file.name})...`
+          );
           const uploaded = await uploadChallengeFile(targetId, file);
           uploadedFiles.push(uploaded);
         }
@@ -408,10 +497,11 @@ export function App() {
       }
 
       if (payload.executionMode === 'agent') {
+        setComposerProgress('Launching multi-agent specialist orchestration...');
         const startedRun = await startAgentRun({
           challengeId: targetId,
           modelChoice: payload.modelChoice || 'auto',
-          userPrompt: payload.description.trim() || undefined,
+          userPrompt: combinedPrompt || undefined,
           includeFiles: true,
         });
         setDetailInitialTab('specialists');
@@ -421,29 +511,28 @@ export function App() {
         setSelectedChallengeId(targetId);
         setActiveNav('workspaces');
       } else {
+        setComposerProgress('Generating Challenge Intelligence profile & investigation plan...');
+        try {
+          await generateChallengeProfile(targetId, {
+            modelChoice: payload.modelChoice || 'auto',
+          });
+          await generateInvestigationPlan(targetId, false);
+          setIntelligenceRefreshNonce((n) => n + 1);
+        } catch {
+          // ChallengeIntelligencePanel displays retry/manual controls if auto-generation fails
+        }
         setDetailInitialTab('intelligence');
         setDetailInitialAiView('orchestration');
         setDetailInitialRunId(null);
         setDetailLaunchNonce((n) => n + 1);
         setSelectedChallengeId(targetId);
         setActiveNav('workspaces');
-
-        void (async () => {
-          try {
-            await generateChallengeProfile(targetId, {
-              modelChoice: payload.modelChoice || 'auto',
-            });
-            await generateInvestigationPlan(targetId, false);
-            setIntelligenceRefreshNonce((n) => n + 1);
-          } catch {
-            // ChallengeIntelligencePanel displays empty/manual generation state if auto-generation fails
-          }
-        })();
       }
     } catch (err) {
-      setComposerError(err instanceof Error ? err.message : 'Unable to start workspace analysis.');
+      setComposerError(err instanceof Error ? err.message : 'Unable to start investigation.');
     } finally {
       setComposerSubmitting(false);
+      setComposerProgress(null);
     }
   };
 
@@ -713,22 +802,45 @@ export function App() {
             >
               Architecture
             </button>
-          </nav>
-
-          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={openCreateModal}
-              className="hidden h-8 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-3 text-xs font-medium text-slate-300 transition-colors duration-150 hover:border-cyan-400/35 hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 sm:inline-flex whitespace-nowrap shrink-0"
+              onClick={() => {
+                setTerminalChallengeId((prev) => selectedChallengeId ?? prev ?? challenges[0]?.id ?? null);
+                setSelectedChallengeId(null);
+                setActiveNav('terminal');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
+                activeNav === 'terminal' && !selectedChallenge
+                  ? 'text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
             >
-              <Plus className="h-3.5 w-3.5 text-cyan-300/90" />
-              New Challenge
+              <TerminalSquare className="h-3.5 w-3.5" />
+              <span>Terminal</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedChallengeId(null);
+                setActiveNav('settings');
+                void loadSystemConfig();
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
+                activeNav === 'settings' && !selectedChallenge
+                  ? 'text-cyan-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span>Settings</span>
+            </button>
+          </nav>
 
+          <div className="flex items-center gap-3 shrink-0 md:hidden">
             <button
               type="button"
               onClick={() => setMobileMenuOpen((prev) => !prev)}
-              className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 md:hidden"
+              className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
               aria-label="Toggle navigation menu"
             >
               {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
@@ -787,13 +899,28 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
-                  openCreateModal();
+                  setTerminalChallengeId((prev) => selectedChallengeId ?? prev ?? challenges[0]?.id ?? null);
+                  setSelectedChallengeId(null);
+                  setActiveNav('terminal');
                   setMobileMenuOpen(false);
                 }}
-                className="mt-1 inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-cyan-200"
+                className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
               >
-                <Plus className="h-4 w-4" />
-                New Challenge
+                <TerminalSquare className="h-4 w-4 text-cyan-300" />
+                <span>Terminal</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedChallengeId(null);
+                  setActiveNav('settings');
+                  setMobileMenuOpen(false);
+                  void loadSystemConfig();
+                }}
+                className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
+              >
+                <Settings className="h-4 w-4 text-cyan-300" />
+                <span>Settings</span>
               </button>
             </div>
           </div>
@@ -859,6 +986,83 @@ export function App() {
             onModelSearchChange={setModelSearch}
             onRefreshModels={() => void handleRefreshModels()}
           />
+        ) : activeNav === 'settings' && !selectedChallenge ? (
+          <SettingsView
+            config={systemConfig}
+            loading={loadingConfig}
+            validating={validatingConfig}
+            error={configError}
+            onRetry={() => void loadSystemConfig()}
+            onRevalidate={handleRevalidateConfig}
+            onConfigUpdated={setSystemConfig}
+            onKeyConfigured={() => void handleRefreshModels()}
+          />
+        ) : activeNav === 'terminal' && !selectedChallenge ? (
+          <div className="space-y-4">
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0b1120]/85 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                  <TerminalSquare className="h-4 w-4 text-cyan-300" />
+                  <span>Workspace Terminal</span>
+                </div>
+                {challenges.length > 0 ? (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+                    <span>Workspace:</span>
+                    <select
+                      value={activeTerminalChallenge?.id ?? ''}
+                      onChange={(e) => setTerminalChallengeId(e.target.value)}
+                      aria-label="Select terminal challenge workspace"
+                      className="rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-cyan-400/50 focus:outline-none"
+                    >
+                      {challenges.map((chal) => (
+                        <option key={chal.id} value={chal.id} className="bg-slate-900">
+                          {chal.title} ({chal.category})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+              </div>
+
+              {activeTerminalChallenge ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDetailInitialTab('intelligence');
+                    setSelectedChallengeId(activeTerminalChallenge.id);
+                    setActiveNav('workspaces');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-cyan-200 transition-colors hover:border-cyan-400/40 hover:bg-white/10"
+                >
+                  <span>Open Full Workspace</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </section>
+
+            {activeTerminalChallenge ? (
+              <WorkspaceTerminalPanel
+                key={activeTerminalChallenge.id}
+                challengeId={activeTerminalChallenge.id}
+              />
+            ) : (
+              <section className="rounded-2xl border border-white/10 bg-[#0b1120]/85 px-6 py-12 text-center">
+                <p className="text-sm font-medium text-slate-200">
+                  No challenge workspace selected yet
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  Describe or paste a CTF challenge in the Solve composer first to launch an isolated `/workspace` terminal.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('composer')}
+                  className="mt-4 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-400 to-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110"
+                >
+                  Open Solve Composer
+                </button>
+              </section>
+            )}
+          </div>
         ) : activeNav === 'orchestration' && !selectedChallenge ? (
           <OrchestrationDashboard
             challenges={challenges}
@@ -998,6 +1202,7 @@ export function App() {
               onCapabilityFilterChange={setModelCapabilityFilter}
               onRefreshModels={() => void handleRefreshModels()}
               submitting={composerSubmitting}
+              progressMessage={composerProgress}
               error={composerError}
               onSubmit={handleComposerSubmit}
             />

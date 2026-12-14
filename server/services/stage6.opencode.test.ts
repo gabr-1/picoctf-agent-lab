@@ -120,9 +120,9 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
     const capturedAuthHeaders: string[] = [];
 
     const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
-    const prevOpenCodeKey = process.env.OPENCODE_API_KEY;
+    const prevOpenCodePassword = process.env.OPENCODE_PASSWORD;
     process.env.OPENROUTER_API_KEY = 'sk-or-v1-supersecret-openrouter-value';
-    process.env.OPENCODE_API_KEY = 'oc-secret-key-for-server';
+    process.env.OPENCODE_PASSWORD = 'oc-secret-key-for-server';
 
     // Mock local OpenCode HTTP daemon
     const mockOpenCodeServer = http.createServer((req, res) => {
@@ -218,7 +218,7 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
       stage5Store,
       enabled: true,
       serverUrl: mockOpenCodeUrl,
-      apiKey: 'oc-secret-key-for-server',
+      password: 'oc-secret-key-for-server',
     });
 
     const registry = new ProviderRegistry();
@@ -318,7 +318,10 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
       assert.equal(capturedPrompts.length, 1);
       assert.doesNotMatch(capturedPrompts[0], /sk-or-v1-supersecret-openrouter-value/);
       assert.match(capturedPrompts[0], /\[REDACTED(?:_SECRET)?\]/);
-      assert.equal(capturedAuthHeaders[0], 'Bearer oc-secret-key-for-server');
+      assert.equal(
+        capturedAuthHeaders[0],
+        'Basic ' + Buffer.from('opencode:oc-secret-key-for-server').toString('base64')
+      );
 
       // Verify unsafe paths were blocked and valid files were NOT auto-written yet
       const wsAfterMsg = await fetch(`${base}/api/opencode/${challenge.id}`, {
@@ -467,8 +470,8 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
     } finally {
       if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
       else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
-      if (prevOpenCodeKey === undefined) delete process.env.OPENCODE_API_KEY;
-      else process.env.OPENCODE_API_KEY = prevOpenCodeKey;
+      if (prevOpenCodePassword === undefined) delete process.env.OPENCODE_PASSWORD;
+      else process.env.OPENCODE_PASSWORD = prevOpenCodePassword;
 
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await new Promise<void>((resolve) => mockOpenCodeServer.close(() => resolve()));
@@ -539,7 +542,7 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
       for (const env of capturedEnvs) {
         assert.equal(env.OPENROUTER_API_KEY, undefined);
         assert.equal(env.TERMINAL_ACCESS_TOKEN, undefined);
-        assert.equal(env.OPENCODE_API_KEY, undefined);
+        assert.equal(env.OPENCODE_PASSWORD, undefined);
         assert.match(env.OPENCODE_PERMISSION || '', /"bash":"deny"/);
       }
 

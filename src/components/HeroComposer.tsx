@@ -6,10 +6,12 @@ import {
   ChevronDown,
   Cpu,
   FolderGit2,
+  Loader2,
   Paperclip,
   RefreshCw,
   Search,
   ShieldCheck,
+  Target,
   X,
 } from 'lucide-react';
 import type {
@@ -25,6 +27,7 @@ export type ExecutionMode = 'guided' | 'agent';
 export interface ComposerSubmitPayload {
   targetChallengeId: string | 'new';
   title: string;
+  objective: string;
   description: string;
   category: ChallengeCategory;
   modelChoice: string;
@@ -47,6 +50,7 @@ interface HeroComposerProps {
   onCapabilityFilterChange: (value: ModelCapability | '') => void;
   onRefreshModels: () => void;
   submitting: boolean;
+  progressMessage?: string | null;
   error: string | null;
   onSubmit: (payload: ComposerSubmitPayload) => Promise<void>;
 }
@@ -97,10 +101,12 @@ export function HeroComposer({
   onCapabilityFilterChange,
   onRefreshModels,
   submitting,
+  progressMessage = null,
   error,
   onSubmit,
 }: HeroComposerProps) {
   const [title, setTitle] = useState('');
+  const [objective, setObjective] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<ChallengeCategory>('Cryptography');
   const [targetChallengeId, setTargetChallengeId] = useState<string>('new');
@@ -109,6 +115,7 @@ export function HeroComposer({
   const [catalogueOpen, setCatalogueOpen] = useState(false);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('guided');
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const availableModels = modelsCatalogue?.models ?? [];
@@ -123,6 +130,7 @@ export function HeroComposer({
     const picked = Array.from(e.target.files ?? []);
     if (picked.length > 0) {
       setPendingFiles((prev) => [...prev, ...picked]);
+      setValidationError(null);
     }
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -135,6 +143,7 @@ export function HeroComposer({
 
   const handleChipClick = (chipCategory: ChallengeCategory) => {
     setCategory(chipCategory);
+    setValidationError(null);
     if (!description.trim()) {
       setDescription(
         `Analyze an authorized ${chipCategory} challenge and inspect uploaded workspace artifacts.`
@@ -159,9 +168,39 @@ export function HeroComposer({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setValidationError(null);
+
+    if (
+      targetChallengeId === 'new' &&
+      description.trim().length === 0 &&
+      objective.trim().length === 0 &&
+      pendingFiles.length === 0
+    ) {
+      setValidationError(
+        'Please describe your CTF challenge, enter an objective, or attach a challenge file to start.'
+      );
+      return;
+    }
+
+    if (title.trim().length > 140) {
+      setValidationError('Challenge title must be 140 characters or fewer.');
+      return;
+    }
+
+    if (objective.trim().length > 300) {
+      setValidationError('Challenge objective must be 300 characters or fewer.');
+      return;
+    }
+
+    if (description.trim().length > 5000) {
+      setValidationError('Challenge description must be 5000 characters or fewer.');
+      return;
+    }
+
     await onSubmit({
       targetChallengeId,
       title,
+      objective,
       description,
       category,
       modelChoice,
@@ -171,8 +210,7 @@ export function HeroComposer({
     });
   };
 
-  const canSubmit =
-    targetChallengeId !== 'new' || description.trim().length > 0 || pendingFiles.length > 0;
+  const activeError = validationError ?? error;
 
   return (
     <section className="relative mx-auto flex w-full max-w-4xl flex-col items-center pt-8 pb-6 text-center sm:pt-16 sm:pb-10">
@@ -203,39 +241,93 @@ export function HeroComposer({
       <div className="mt-9 w-full rounded-[22px] bg-gradient-to-b from-cyan-400/35 via-white/10 to-teal-400/15 p-px shadow-[0_24px_80px_-24px_rgba(34,211,238,0.24)] transition-all duration-200 focus-within:from-cyan-400/60 focus-within:via-teal-400/25 focus-within:to-blue-500/25">
         <form
           onSubmit={handleFormSubmit}
+          noValidate
           className="w-full rounded-[21px] bg-[#080e1c]/95 p-3.5 text-left backdrop-blur-2xl sm:p-5"
         >
-          {error ? (
-            <div className="mb-3.5 rounded-xl border border-red-500/30 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
-              {error}
+          {activeError ? (
+            <div
+              role="alert"
+              className="mb-3.5 rounded-xl border border-red-500/35 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200"
+            >
+              {activeError}
+            </div>
+          ) : null}
+
+          {submitting && progressMessage ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mb-3.5 flex items-center gap-2 rounded-xl border border-cyan-400/30 bg-cyan-950/35 px-3.5 py-2.5 text-xs text-cyan-100"
+            >
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />
+              <span>{progressMessage}</span>
             </div>
           ) : null}
 
           {targetChallengeId === 'new' ? (
-            <div className="border-b border-white/[0.06] px-1.5 pb-2.5">
+            <div className="grid grid-cols-1 gap-2 border-b border-white/[0.06] px-1.5 pb-2.5 sm:grid-cols-2 sm:gap-3">
               <input
                 type="text"
                 maxLength={140}
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  setValidationError(null);
+                }}
                 placeholder="Challenge title (optional — auto-named if blank)"
                 aria-label="Challenge title"
                 className="w-full bg-transparent text-sm font-medium text-slate-100 placeholder:text-slate-500 focus:outline-none"
               />
+              <label className="flex items-center gap-1.5 border-t border-white/[0.05] pt-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-3">
+                <Target className="h-3.5 w-3.5 shrink-0 text-teal-300/80" />
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={objective}
+                  onChange={(e) => {
+                    setObjective(e.target.value);
+                    setValidationError(null);
+                  }}
+                  placeholder="Investigation objective (optional)"
+                  aria-label="Challenge objective"
+                  className="w-full bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+              </label>
             </div>
-          ) : null}
+          ) : (
+            <div className="border-b border-white/[0.06] px-1.5 pb-2.5">
+              <label className="flex items-center gap-1.5">
+                <Target className="h-3.5 w-3.5 shrink-0 text-teal-300/80" />
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={objective}
+                  onChange={(e) => {
+                    setObjective(e.target.value);
+                    setValidationError(null);
+                  }}
+                  placeholder="Investigation objective for this workspace run (optional)"
+                  aria-label="Challenge objective"
+                  className="w-full bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+              </label>
+            </div>
+          )}
 
           <div className="px-1.5 pt-3 pb-2">
             <textarea
               rows={4}
               maxLength={5000}
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                setDescription(e.target.value);
+                setValidationError(null);
+              }}
               aria-label="Challenge description"
               placeholder={
                 targetChallengeId === 'new'
-                  ? 'Describe your authorized CTF challenge, paste ciphertext, clues, or attach challenge artifacts...'
-                  : 'Add investigation notes or attach new files to open in the selected workspace...'
+                  ? 'Describe your CTF challenge or paste its challenge description...'
+                  : 'Add investigation notes, paste clues, or attach new files for this workspace...'
               }
               className="min-h-[104px] w-full resize-y bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-[15px]"
             />
@@ -298,7 +390,10 @@ export function HeroComposer({
                 <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-teal-300" />
                 <select
                   value={targetChallengeId}
-                  onChange={(e) => setTargetChallengeId(e.target.value)}
+                  onChange={(e) => {
+                    setTargetChallengeId(e.target.value);
+                    setValidationError(null);
+                  }}
                   aria-label="Select challenge workspace"
                   className="max-w-[165px] cursor-pointer bg-transparent text-xs font-medium text-slate-200 focus:outline-none"
                 >
@@ -360,11 +455,15 @@ export function HeroComposer({
             {/* Primary Action Button */}
             <button
               type="submit"
-              disabled={submitting || !canSubmit}
-              className="inline-flex h-9 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-400 to-sky-400 px-5 text-xs font-semibold text-slate-950 shadow-[0_0_24px_-4px_rgba(34,211,238,0.5)] transition-all duration-150 hover:brightness-110 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0 sm:text-sm"
+              disabled={submitting}
+              className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-400 to-sky-400 px-5 text-xs font-semibold text-slate-950 shadow-[0_0_24px_-4px_rgba(34,211,238,0.5)] transition-all duration-150 hover:brightness-110 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0 sm:w-auto sm:text-sm"
             >
-              <span>{submitting ? 'Preparing Workspace...' : 'Start Analysis'}</span>
-              <ArrowRight className="h-4 w-4" />
+              <span>{submitting ? 'Starting Investigation...' : 'Start Investigation'}</span>
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ArrowRight className="h-4 w-4" />
+              )}
             </button>
           </div>
 

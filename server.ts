@@ -2,7 +2,9 @@ import http from 'node:http';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { initializeEnvironmentConfig } from './server/config/environmentConfig.js';
 import { OpenRouterProvider } from './server/providers/OpenRouterProvider.js';
+import { ProviderManagerService } from './server/providers/ProviderManagerService.js';
 import { ProviderRegistry } from './server/providers/ProviderRegistry.js';
 import { createAgentsRouter } from './server/routes/agentsRouter.js';
 import { createChallengesRouter } from './server/routes/challengesRouter.js';
@@ -35,15 +37,26 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 
 async function startServer(): Promise<void> {
+  const envReport = await initializeEnvironmentConfig({
+    rootDir: __dirname,
+    writeEnvFile: process.env.NODE_ENV !== 'test',
+  });
+  const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || './data');
+
   const store = new JsonFileChallengeStore(DATA_DIR);
   await store.init();
 
   const providerRegistry = new ProviderRegistry();
   providerRegistry.registerProvider(new OpenRouterProvider());
   providerRegistry.loadFromEnvironment();
+
+  const providerManager = new ProviderManagerService({
+    rootDir: __dirname,
+    registry: providerRegistry,
+  });
+  providerManager.syncRegistryFromConfig();
 
   const accessController = new TerminalAccessController();
   const analysisService = new AgentAnalysisService(store, providerRegistry);
@@ -146,7 +159,13 @@ async function startServer(): Promise<void> {
   app.use('/api/terminal', createTerminalRouter(store, terminalService, accessController));
   app.use(
     '/api/system',
-    createSystemRouter(store, providerRegistry, sandboxPolicy, openCodeService)
+    createSystemRouter(store, providerRegistry, sandboxPolicy, {
+      openCodeService,
+      terminalService,
+      accessController,
+      providerManager,
+      rootDir: __dirname,
+    })
   );
 
   app.use('/api', (_req, res) => {
@@ -179,7 +198,9 @@ async function startServer(): Promise<void> {
   process.once('SIGINT', handleShutdown);
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`PicoCTF Agent Lab server running on http://${HOST}:${PORT}`);
+    console.log(
+      `PicoCTF Agent Lab server running on http://${HOST}:${PORT} (terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
+    );
   });
 }
 

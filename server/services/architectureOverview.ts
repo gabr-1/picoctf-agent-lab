@@ -1,6 +1,7 @@
 import type {
   ArchitectureOverviewResponse,
   OpenCodeHealthStatus,
+  SystemConfigurationReport,
   TerminalDriverKind,
 } from '../../shared/types.js';
 import type { SandboxPolicy } from '../interfaces/terminal.js';
@@ -29,7 +30,7 @@ export function buildDefaultSandboxPolicy(
       'OPENROUTER_API_KEY',
       'MODEL_PROVIDER_CONFIG',
       'TERMINAL_ACCESS_TOKEN',
-      'OPENCODE_API_KEY',
+      'OPENCODE_PASSWORD',
     ],
     resourceLimits: DEFAULT_TERMINAL_RESOURCE_LIMITS,
   };
@@ -39,7 +40,8 @@ export function getArchitectureOverview(
   store: ChallengeStore,
   registry: ProviderRegistry,
   sandboxPolicy: SandboxPolicy,
-  openCodeStatus?: OpenCodeHealthStatus
+  openCodeStatus?: OpenCodeHealthStatus,
+  configuration?: SystemConfigurationReport
 ): ArchitectureOverviewResponse {
   return {
     stage: 'Stage 6 — Complete AI-Assisted CTF Analysis, Verification & Optional OpenCode Integration',
@@ -94,5 +96,6 @@ export function getArchitectureOverview(
       manualTerminalEnabled: sandboxPolicy.manualTerminalEnabled,
     },
     ...(openCodeStatus ? { openCode: openCodeStatus } : {}),
+    ...(configuration ? { configuration } : {}),
   };
 }

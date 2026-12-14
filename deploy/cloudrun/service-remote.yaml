@@ -1,0 +1,63 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: picoctf-agent-lab
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/description: "PicoCTF Agent Lab connected to Remote OpenCode Service"
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+    spec:
+      containers:
+        - name: app
+          image: gcr.io/PROJECT_ID/picoctf-agent-lab:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "8080"
+            - name: DATA_DIR
+              value: "/data"
+            # Stage 6 Remote OpenCode Configuration (Separate private Cloud Run service)
+            - name: OPENCODE_ENABLED
+              value: "true"
+            - name: OPENCODE_SERVER_URL
+              value: "https://opencode-service-PROJECT_HASH-REGION.a.run.app"
+            - name: OPENCODE_MODEL
+              value: ""
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-password
+                  key: latest
+            # Terminal & Security Policy
+            - name: TERMINAL_NETWORK_MODE
+              value: "offline"
+            - name: TERMINAL_AUTH_REQUIRED
+              value: "true"
+            - name: TERMINAL_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: terminal-access-token
+                  key: latest
+            - name: ALLOWED_WS_ORIGINS
+              value: "https://picoctf-agent-lab-PROJECT_HASH-REGION.a.run.app"
+          resources:
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: workspace-storage
+              mountPath: /data
+      volumes:
+        - name: workspace-storage
+          emptyDir:
+            medium: Memory
+            sizeLimit: "2Gi"

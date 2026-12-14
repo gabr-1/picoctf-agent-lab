@@ -24,9 +24,13 @@ import type {
   InvestigationStepStatus,
   LearningConversationMessage,
   ListAgentRunsResponse,
+  ManagedModelConfig,
+  ManagedProviderSummary,
   ModelCapability,
+  ModelProvidersSettingsResponse,
   ModelsCatalogueResponse,
   ModelsRefreshResponse,
+  ModelTier,
   NotebookEvidenceClassification,
   OpenCodeHealthStatus,
   OpenCodeMessage,
@@ -35,13 +39,18 @@ import type {
   OpenCodeWorkspaceResponse,
   PlanAdaptationEvent,
   ProgressiveHintLevel,
+  ProviderKind,
+  ProviderTestResult,
   PublicAgentRun,
   RevealedHintRecord,
   SolutionExplanationReport,
+  SystemConfigurationReport,
+  TerminalAllowedTargetEntry,
   TerminalHistoryEntry,
   TerminalStatusResponse,
   VerificationAndReportsResponse,
   VerificationAssessment,
+  WslEnvironmentReport,
 } from '@shared/types';
 
 export interface ModelsCatalogueQuery {
@@ -246,6 +255,164 @@ export async function downloadChallengeFile(
 export async function fetchArchitectureOverview(): Promise<ArchitectureOverviewResponse> {
   const res = await authorizedFetch('/api/system/architecture');
   return parseJsonResponse<ArchitectureOverviewResponse>(res);
+}
+
+export async function fetchSystemConfig(): Promise<SystemConfigurationReport> {
+  const res = await authorizedFetch('/api/system/config');
+  return parseJsonResponse<SystemConfigurationReport>(res);
+}
+
+export async function revalidateSystemConfig(): Promise<SystemConfigurationReport> {
+  const res = await authorizedFetch('/api/system/config/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse<SystemConfigurationReport>(res);
+}
+
+export async function regenerateTerminalToken(): Promise<{
+  ok: boolean;
+  token: string;
+  report: SystemConfigurationReport;
+}> {
+  const res = await authorizedFetch('/api/system/config/terminal-token/regenerate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    token: string;
+    report: SystemConfigurationReport;
+  }>(res);
+}
+
+export async function copyTerminalToken(): Promise<{ ok: boolean; token: string }> {
+  const res = await authorizedFetch('/api/system/config/terminal-token/copy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse<{ ok: boolean; token: string }>(res);
+}
+
+export async function saveTerminalAllowedTargets(
+  allowedTargets: Array<{ protocol: 'tcp' | 'udp'; host: string; port: number }> | string
+): Promise<{
+  ok: boolean;
+  allowedTargets: TerminalAllowedTargetEntry[];
+  report: SystemConfigurationReport;
+}> {
+  const res = await authorizedFetch('/api/system/config/terminal-security', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allowedTargets }),
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    allowedTargets: TerminalAllowedTargetEntry[];
+    report: SystemConfigurationReport;
+  }>(res);
+}
+
+export async function detectWslSettings(): Promise<{ wsl: WslEnvironmentReport }> {
+  const res = await authorizedFetch('/api/system/config/wsl/detect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return parseJsonResponse<{ wsl: WslEnvironmentReport }>(res);
+}
+
+export async function saveWslSettings(payload: {
+  distroName?: string;
+  workspaceRoot?: string;
+  clearManualOverrides?: boolean;
+}): Promise<{ ok: boolean; report: SystemConfigurationReport }> {
+  const res = await authorizedFetch('/api/system/config/wsl', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ ok: boolean; report: SystemConfigurationReport }>(res);
+}
+
+export interface SaveProviderRequestPayload {
+  id?: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl?: string;
+  enabled?: boolean;
+  tierDefault?: ModelTier;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  models?: Array<Partial<ManagedModelConfig> & { id: string }>;
+  confirmOverwrite?: boolean;
+}
+
+export async function fetchManagedProviders(): Promise<ModelProvidersSettingsResponse> {
+  const res = await authorizedFetch('/api/system/config/providers');
+  return parseJsonResponse<ModelProvidersSettingsResponse>(res);
+}
+
+export async function createManagedProvider(
+  payload: SaveProviderRequestPayload
+): Promise<{ provider: ManagedProviderSummary; state: ModelProvidersSettingsResponse }> {
+  const res = await authorizedFetch('/api/system/config/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{
+    provider: ManagedProviderSummary;
+    state: ModelProvidersSettingsResponse;
+  }>(res);
+}
+
+export async function updateManagedProvider(
+  providerId: string,
+  payload: SaveProviderRequestPayload
+): Promise<{ provider: ManagedProviderSummary; state: ModelProvidersSettingsResponse }> {
+  const res = await authorizedFetch(
+    `/api/system/config/providers/${encodeURIComponent(providerId)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJsonResponse<{
+    provider: ManagedProviderSummary;
+    state: ModelProvidersSettingsResponse;
+  }>(res);
+}
+
+export async function deleteManagedProvider(
+  providerId: string
+): Promise<{ deleted: boolean; state: ModelProvidersSettingsResponse }> {
+  const res = await authorizedFetch(
+    `/api/system/config/providers/${encodeURIComponent(providerId)}`,
+    { method: 'DELETE' }
+  );
+  return parseJsonResponse<{ deleted: boolean; state: ModelProvidersSettingsResponse }>(res);
+}
+
+export async function testManagedProvider(
+  providerId: string
+): Promise<{ result: ProviderTestResult; state: ModelProvidersSettingsResponse }> {
+  const res = await authorizedFetch(
+    `/api/system/config/providers/${encodeURIComponent(providerId)}/test`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }
+  );
+  return parseJsonResponse<{
+    result: ProviderTestResult;
+    state: ModelProvidersSettingsResponse;
+  }>(res);
 }
 
 export async function fetchModelsCatalogue(
@@ -706,6 +873,22 @@ export async function configureOpenRouterApiKey(apiKey: string): Promise<{
     modelsCount: number;
     warnings: string[];
   }>(res);
+}
+
+export async function saveOpenCodeSettings(payload: {
+  enabled?: boolean;
+  serverUrl?: string;
+  password?: string;
+  clearPassword?: boolean;
+  cliPath?: string;
+  model?: string;
+}): Promise<{ ok: boolean; report: SystemConfigurationReport }> {
+  const res = await authorizedFetch('/api/system/config/opencode', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ ok: boolean; report: SystemConfigurationReport }>(res);
 }
 
 // ===== STAGE 6: OPENCODE CLIENT APIS =====

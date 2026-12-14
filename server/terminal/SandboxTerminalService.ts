@@ -1,8 +1,12 @@
 import type {
+  HostEnvironmentReport,
   TerminalHistoryEntry,
   TerminalResourceLimits,
   TerminalStatusResponse,
+  WslEnvironmentReport,
 } from '../../shared/types.js';
+import { detectHostEnvironment } from '../config/hostEnvironmentDetector.js';
+import type { WslDetectorOptions } from '../config/wslDetector.js';
 import type {
   ExecutionRunner,
   NetworkPolicySpec,
@@ -20,7 +24,9 @@ import type {
 } from '../interfaces/terminal.js';
 import { CommandApprovalStore } from './CommandApprovalStore.js';
 import { ContainerSandboxDriver } from './drivers/ContainerSandboxDriver.js';
+import { LinuxProcessSandboxDriver } from './drivers/LinuxProcessSandboxDriver.js';
 import { PreviewSandboxDriver } from './drivers/PreviewSandboxDriver.js';
+import { Wsl2SandboxDriver } from './drivers/Wsl2SandboxDriver.js';
 import { buildNetworkPolicyFromEnv, createOfflineNetworkPolicy } from './networkPolicy.js';
 import { TerminalHistoryStore } from './TerminalHistoryStore.js';
 import { probeHostToolAvailability } from './toolAvailability.js';
@@ -45,6 +51,7 @@ export interface SandboxTerminalServiceOptions {
   runner?: ExecutionRunner;
   approvalStore?: CommandApprovalStore;
   resourceLimits?: Partial<TerminalResourceLimits>;
+  wslDetectorOptions?: WslDetectorOptions;
 }
 
 export class SandboxTerminalService implements TerminalService {
@@ -52,9 +59,13 @@ export class SandboxTerminalService implements TerminalService {
   private readonly historyStore: TerminalHistoryStore;
   private readonly approvalStore: CommandApprovalStore;
   private readonly previewDriver: PreviewSandboxDriver;
+  private readonly wslDriver: Wsl2SandboxDriver;
   private readonly containerDriver: ContainerSandboxDriver;
+  private readonly linuxDriver: LinuxProcessSandboxDriver;
   private activeDriver: ExecutionRunner;
   private containerAvailable = false;
+  private wslReport: WslEnvironmentReport | null = null;
+  private hostEnvironment: HostEnvironmentReport | null = null;
   private authRequired: boolean;
   private networkPolicy: NetworkPolicySpec;
   private hostTools: Record<string, boolean> = {};
@@ -78,7 +89,14 @@ export class SandboxTerminalService implements TerminalService {
     };
 
     this.previewDriver = new PreviewSandboxDriver(limits);
+    this.wslDriver = new Wsl2SandboxDriver(limits, {
+      detectorOptions: options.wslDetectorOptions,
+    });
     this.containerDriver = new ContainerSandboxDriver(limits);
+    this.linuxDriver = new LinuxProcessSandboxDriver(limits, {
+      kind: process.env.CLOUD_SHELL === 'true' || Boolean(process.env.DEVSHELL_PROJECT_ID) ? 'cloud-shell-process' : 'linux-process',
+      displayName: process.env.CLOUD_SHELL === 'true' || Boolean(process.env.DEVSHELL_PROJECT_ID) ? 'Google Cloud Shell Linux Process' : 'Linux Process Sandbox',
+    });
     this.activeDriver = options.runner ?? this.previewDriver;
     this.authRequired = Boolean(options.authRequired);
     this.networkPolicy = options.networkPolicy ?? createOfflineNetworkPolicy();
@@ -99,6 +117,7 @@ export class SandboxTerminalService implements TerminalService {
       blockedEnvKeys: [
         'GEMINI_API_KEY',
         'OPENROUTER_API_KEY',
+        'OPENCODE_PASSWORD',
         'MODEL_PROVIDER_CONFIG',
         'TERMINAL_ACCESS_TOKEN',
       ],
@@ -109,14 +128,36 @@ export class SandboxTerminalService implements TerminalService {
   public async init(): Promise<void> {
     await this.historyStore.init();
     this.hostTools = await probeHostToolAvailability();
-    this.containerAvailable = await this.containerDriver.isAvailable();
+    this.hostEnvironment = await detectHostEnvironment({
+      dataDir: this.policy.allowedWorkspaceRoot,
+    });
+    this.wslReport = await this.wslDriver.detect(true);
+
+    const wslAvailable = Boolean(
+      this.wslReport.wsl2Detected &&
+        this.wslReport.ubuntuDetected &&
+        this.wslReport.backendValidated &&
+        this.wslReport.selectedDistro
+    );
+
+    const preferred = process.env.TERMINAL_DRIVER?.trim();
+    const dockerOptedIn =
+      preferred === 'container' && process.env.ENABLE_DOCKER_SANDBOX?.trim() === 'true';
+    this.containerAvailable = dockerOptedIn ? await this.containerDriver.isAvailable() : false;
 
     if (!this.optionsHadCustomRunner()) {
-      const preferred = process.env.TERMINAL_DRIVER?.trim();
-      if (preferred === 'container' && this.containerAvailable) {
+      if ((preferred === 'wsl2-ubuntu' || (!preferred && this.hostEnvironment.isWsl)) && wslAvailable) {
+        this.activeDriver = this.wslDriver;
+      } else if (dockerOptedIn && this.containerAvailable) {
         this.activeDriver = this.containerDriver;
-      } else if (!preferred && this.containerAvailable && process.env.ENABLE_DOCKER_SANDBOX === 'true') {
-        this.activeDriver = this.containerDriver;
+      } else if (
+        preferred === 'cloud-shell-process' ||
+        preferred === 'linux-process' ||
+        ((!preferred || preferred === 'auto' || preferred === 'preview-sandbox') &&
+          process.platform === 'linux' &&
+          !wslAvailable)
+      ) {
+        this.activeDriver = this.linuxDriver;
       } else {
         this.activeDriver = this.previewDriver;
       }
@@ -149,8 +190,13 @@ export class SandboxTerminalService implements TerminalService {
   private optionsHadCustomRunner(): boolean {
     return (
       this.activeDriver !== this.previewDriver &&
+      this.activeDriver !== this.wslDriver &&
       this.activeDriver !== this.containerDriver
     );
+  }
+
+  public getWslReport(): WslEnvironmentReport | null {
+    return this.wslReport;
   }
 
   public setAuthRequired(required: boolean): void {
@@ -184,7 +230,31 @@ export class SandboxTerminalService implements TerminalService {
       networkMode: this.networkPolicy.mode,
       resourceLimits: this.policy.resourceLimits,
       tools: this.activeDriver.getToolStatuses(this.hostTools, this.runnerTools),
+      hostEnvironment: this.hostEnvironment ?? undefined,
+      ...(this.wslReport ? { wsl: this.wslReport } : {}),
     };
+  }
+
+  public getHostEnvironment(): HostEnvironmentReport | null {
+    return this.hostEnvironment;
+  }
+
+  public cancelSessionCommand(sessionId: string, ownerId?: string): boolean {
+    const session = this.getSession(sessionId, ownerId);
+    if (!session) return false;
+    if (this.activeDriver instanceof LinuxProcessSandboxDriver) {
+      return this.activeDriver.cancelSessionCommand(sessionId);
+    }
+    return false;
+  }
+
+  public allowChallengeTarget(host: string, port: number, protocol: 'tcp' | 'udp' = 'tcp'): void {
+    const exists = this.networkPolicy.allowedTargets.some(
+      (t) => t.host.toLowerCase() === host.toLowerCase() && t.port === port && t.protocol === protocol
+    );
+    if (!exists) {
+      this.networkPolicy.allowedTargets.push({ host, port, protocol });
+    }
   }
 
   public async createSession(

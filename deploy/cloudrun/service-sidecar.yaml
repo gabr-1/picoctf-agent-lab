@@ -1,0 +1,95 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: picoctf-agent-lab
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: BETA
+    run.googleapis.com/description: "PicoCTF Agent Lab with OpenCode v2.5.1 Sidecar"
+spec:
+  template:
+    metadata:
+      annotations:
+        # Multi-container support on Cloud Run (Sidecar pattern)
+        run.googleapis.com/container-dependencies: '{"app":["opencode-sidecar"]}'
+        run.googleapis.com/execution-environment: gen2
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+    spec:
+      containers:
+        # Primary Application Container
+        - name: app
+          image: gcr.io/PROJECT_ID/picoctf-agent-lab:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "8080"
+            - name: DATA_DIR
+              value: "/data"
+            # Stage 6 OpenCode Sidecar Connection (Localhost loopback shared between containers)
+            - name: OPENCODE_ENABLED
+              value: "true"
+            - name: OPENCODE_SERVER_URL
+              value: "http://127.0.0.1:4096"
+            - name: OPENCODE_MODEL
+              value: ""
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-password
+                  key: latest
+            # Terminal & Security Policy
+            - name: TERMINAL_NETWORK_MODE
+              value: "offline"
+            - name: TERMINAL_AUTH_REQUIRED
+              value: "true"
+            - name: TERMINAL_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: terminal-access-token
+                  key: latest
+            - name: ALLOWED_WS_ORIGINS
+              value: "https://picoctf-agent-lab-PROJECT_HASH-REGION.a.run.app"
+          resources:
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: workspace-storage
+              mountPath: /data
+
+        # OpenCode v2.5.1 Local Sidecar Container
+        - name: opencode-sidecar
+          image: gcr.io/PROJECT_ID/opencode:v2.5.1
+          command:
+            - opencode
+            - serve
+            - --port
+            - "4096"
+            - --hostname
+            - "127.0.0.1"
+          env:
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-password
+                  key: latest
+            # Hardened sandbox permissions: Deny bash shell & webfetch, require human review for edits
+            - name: OPENCODE_PERMISSION
+              value: '{"bash":"deny","webfetch":"deny","edit":"ask"}'
+          resources:
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          volumeMounts:
+            - name: workspace-storage
+              mountPath: /data
+
+      volumes:
+        - name: workspace-storage
+          emptyDir:
+            medium: Memory
+            sizeLimit: "2Gi"

@@ -5,10 +5,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   Challenge,
+  OpenCodeConnectionMode,
   OpenCodeHealthStatus,
   OpenCodeMessage,
   OpenCodePatchChange,
   OpenCodeProposal,
+  OpenCodeRuntimeEnvironment,
   OpenCodeSession,
   OpenCodeWorkspaceResponse,
 } from '../../shared/types.js';
@@ -66,7 +68,7 @@ export interface OpenCodeServiceOptions {
   stage5Store?: Stage5WorkspaceStore;
   enabled?: boolean;
   serverUrl?: string;
-  apiKey?: string;
+  password?: string;
   cliPath?: string;
   defaultModel?: string;
   fetchFn?: typeof fetch;
@@ -83,13 +85,48 @@ function sanitizeServerUrlForStatus(rawUrl: string): string | undefined {
   }
 }
 
+export function classifyOpenCodeConnectionMode(serverUrl?: string): OpenCodeConnectionMode {
+  if (!serverUrl || !serverUrl.trim()) {
+    return 'unconfigured';
+  }
+  try {
+    const parsed = new URL(serverUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.localhost')
+    ) {
+      return 'local';
+    }
+    return 'remote';
+  } catch {
+    return 'unconfigured';
+  }
+}
+
+export function detectRuntimeEnvironment(): OpenCodeRuntimeEnvironment {
+  if (process.env.K_SERVICE?.startsWith('ais-') || process.env.AIS_ENV) {
+    return 'ai-studio-preview';
+  }
+  if (process.env.K_SERVICE) {
+    return 'cloud-run';
+  }
+  if (process.env.CLOUD_SHELL === 'true' || process.env.DEVSHELL_PROJECT_ID) {
+    return 'cloud-shell';
+  }
+  return 'local';
+}
+
 function redactAllSecrets(input: string): string {
   let out = redactProviderSecrets(input);
   const secrets = [
     process.env.OPENROUTER_API_KEY,
     process.env.GEMINI_API_KEY,
     process.env.TERMINAL_ACCESS_TOKEN,
-    process.env.OPENCODE_API_KEY,
+    process.env.OPENCODE_PASSWORD,
     process.env.MODEL_PROVIDER_CONFIG,
   ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 
@@ -316,7 +353,7 @@ export class OpenCodeService {
   private readonly stage5Store?: Stage5WorkspaceStore;
   private readonly enabledOverride?: boolean;
   private readonly serverUrlOverride?: string;
-  private readonly apiKeyOverride?: string;
+  private readonly passwordOverride?: string;
   private readonly cliPathOverride?: string;
   private readonly defaultModelOverride?: string;
   private readonly fetchFn: typeof fetch;
@@ -330,7 +367,7 @@ export class OpenCodeService {
     this.stage5Store = options.stage5Store;
     this.enabledOverride = options.enabled;
     this.serverUrlOverride = options.serverUrl;
-    this.apiKeyOverride = options.apiKey;
+    this.passwordOverride = options.password;
     this.cliPathOverride = options.cliPath;
     this.defaultModelOverride = options.defaultModel;
     this.fetchFn = options.fetchFn ?? fetch;
@@ -341,13 +378,18 @@ export class OpenCodeService {
     const rawEnabled =
       this.enabledOverride !== undefined
         ? String(this.enabledOverride)
-        : (process.env.OPENCODE_ENABLED ?? 'true');
-    const enabled = rawEnabled.trim().toLowerCase() !== 'false';
+        : (process.env.OPENCODE_ENABLED ?? 'false');
+    const enabled = rawEnabled.trim().toLowerCase() === 'true';
     const serverUrl = (this.serverUrlOverride ?? process.env.OPENCODE_SERVER_URL ?? '').trim().replace(/\/+$/, '');
-    const apiKey = (this.apiKeyOverride ?? process.env.OPENCODE_API_KEY ?? '').trim();
-    const cliPath = (this.cliPathOverride ?? process.env.OPENCODE_CLI_PATH ?? 'opencode').trim();
+    const password = (this.passwordOverride ?? process.env.OPENCODE_PASSWORD ?? '').trim();
+    const cliPath = (this.cliPathOverride ?? process.env.OPENCODE_CLI_PATH ?? '').trim();
     const defaultModel = (this.defaultModelOverride ?? process.env.OPENCODE_MODEL ?? '').trim() || undefined;
-    return { enabled, serverUrl, apiKey, cliPath, defaultModel };
+    return { enabled, serverUrl, password, cliPath, defaultModel };
+  }
+
+  public resetCache(): void {
+    this.cachedHealth = null;
+    this.cachedAtMs = 0;
   }
 
   public getCachedHealthStatus(): OpenCodeHealthStatus {
@@ -355,6 +397,8 @@ export class OpenCodeService {
       return this.cachedHealth;
     }
     const cfg = this.getConfig();
+    const connectionMode = classifyOpenCodeConnectionMode(cfg.serverUrl);
+    const runtimeEnvironment = detectRuntimeEnvironment();
     return {
       enabled: cfg.enabled,
       available: false,
@@ -367,6 +411,9 @@ export class OpenCodeService {
       aiCommandExecutionEnabled: false,
       autoApplyDisabled: true,
       checkedAt: new Date().toISOString(),
+      connectionMode,
+      runtimeEnvironment,
+      authConfigured: Boolean(cfg.password),
     };
   }
 
@@ -377,6 +424,9 @@ export class OpenCodeService {
 
     const cfg = this.getConfig();
     const checkedAt = new Date().toISOString();
+    const connectionMode = classifyOpenCodeConnectionMode(cfg.serverUrl);
+    const runtimeEnvironment = detectRuntimeEnvironment();
+    const authConfigured = Boolean(cfg.password);
 
     if (!cfg.enabled) {
       this.cachedHealth = {
@@ -387,6 +437,9 @@ export class OpenCodeService {
         aiCommandExecutionEnabled: false,
         autoApplyDisabled: true,
         checkedAt,
+        connectionMode,
+        runtimeEnvironment,
+        authConfigured,
       };
       this.cachedAtMs = Date.now();
       return this.cachedHealth;
@@ -396,8 +449,9 @@ export class OpenCodeService {
     if (cfg.serverUrl) {
       const safeUrl = sanitizeServerUrlForStatus(cfg.serverUrl);
       const headers: Record<string, string> = {};
-      if (cfg.apiKey) {
-        headers.Authorization = `Bearer ${cfg.apiKey}`;
+      if (cfg.password) {
+        const basicAuth = Buffer.from(`opencode:${cfg.password}`).toString('base64');
+        headers.Authorization = `Basic ${basicAuth}`;
       }
 
       for (const healthPath of ['/global/health', '/health']) {
@@ -417,6 +471,10 @@ export class OpenCodeService {
             } catch {
               // Ignore non-JSON health body when status is 200
             }
+            const modeDesc =
+              connectionMode === 'remote'
+                ? `Connected to remote OpenCode HTTP server (${safeUrl ?? 'configured'}).`
+                : `Connected to local OpenCode HTTP server (${safeUrl ?? 'configured'} / same runtime).`;
             this.cachedHealth = {
               enabled: true,
               available: true,
@@ -424,10 +482,13 @@ export class OpenCodeService {
               ...(safeUrl ? { serverUrl: safeUrl } : {}),
               ...(version ? { version } : {}),
               ...(cfg.defaultModel ? { model: cfg.defaultModel } : {}),
-              reason: `Connected to local OpenCode HTTP server (${safeUrl ?? 'configured'}). Human approval required for all file changes.`,
+              reason: `${modeDesc} Human approval required for all file changes.`,
               aiCommandExecutionEnabled: false,
               autoApplyDisabled: true,
               checkedAt,
+              connectionMode,
+              runtimeEnvironment,
+              authConfigured,
             };
             this.cachedAtMs = Date.now();
             return this.cachedHealth;
@@ -459,10 +520,35 @@ export class OpenCodeService {
           aiCommandExecutionEnabled: false,
           autoApplyDisabled: true,
           checkedAt,
+          connectionMode,
+          runtimeEnvironment,
+          authConfigured,
         };
         this.cachedAtMs = Date.now();
         return this.cachedHealth;
       }
+    }
+
+    let unavailableReason: string;
+    if (cfg.serverUrl) {
+      const safeUrl = sanitizeServerUrlForStatus(cfg.serverUrl) ?? cfg.serverUrl;
+      if (
+        connectionMode === 'local' &&
+        (runtimeEnvironment === 'ai-studio-preview' || runtimeEnvironment === 'cloud-run')
+      ) {
+        unavailableReason = `Local OpenCode server at ${safeUrl} is unreachable. Note: In AI Studio preview and Cloud Run, 'localhost' refers to this application container, not Google Cloud Shell. Cloud Shell localhost is not directly accessible here. Use an authenticated remote server URL or a local container sidecar.`;
+      } else if (connectionMode === 'remote') {
+        if (!cfg.password) {
+          unavailableReason = `Remote OpenCode server (${safeUrl}) is unreachable or missing credentials. Remote servers require OPENCODE_PASSWORD for HTTP Basic Authentication.`;
+        } else {
+          unavailableReason = `Remote OpenCode server (${safeUrl}) is unreachable. Check network reachability, server status, and credentials.`;
+        }
+      } else {
+        unavailableReason = `Configured OpenCode HTTP server (${safeUrl}) is unreachable and local opencode CLI was not found. Stages 1-5 remain unaffected.`;
+      }
+    } else {
+      unavailableReason =
+        'OpenCode server/CLI not detected locally. Configure OPENCODE_SERVER_URL (with OPENCODE_PASSWORD for remote) in Settings to enable live assistance.';
     }
 
     this.cachedHealth = {
@@ -471,12 +557,13 @@ export class OpenCodeService {
       mode: 'unavailable',
       ...(cfg.serverUrl ? { serverUrl: sanitizeServerUrlForStatus(cfg.serverUrl) } : {}),
       ...(cfg.defaultModel ? { model: cfg.defaultModel } : {}),
-      reason: cfg.serverUrl
-        ? 'Configured OpenCode HTTP server is unreachable and local opencode CLI was not found. Stages 1-5 remain unaffected.'
-        : 'OpenCode server/CLI not detected locally. Start `opencode serve` and set OPENCODE_SERVER_URL or install opencode CLI to enable live assistance.',
+      reason: unavailableReason,
       aiCommandExecutionEnabled: false,
       autoApplyDisabled: true,
       checkedAt,
+      connectionMode,
+      runtimeEnvironment,
+      authConfigured,
     };
     this.cachedAtMs = Date.now();
     return this.cachedHealth;
@@ -550,8 +637,9 @@ export class OpenCodeService {
         'Content-Type': 'application/json',
         'x-opencode-directory': workspaceDir,
       };
-      if (cfg.apiKey) {
-        headers.Authorization = `Bearer ${cfg.apiKey}`;
+      if (cfg.password) {
+        const basicAuth = Buffer.from(`opencode:${cfg.password}`).toString('base64');
+        headers.Authorization = `Basic ${basicAuth}`;
       }
       try {
         const res = await this.fetchFn(
@@ -807,8 +895,9 @@ export class OpenCodeService {
         'Content-Type': 'application/json',
         'x-opencode-directory': workspaceDir,
       };
-      if (cfg.apiKey) {
-        headers.Authorization = `Bearer ${cfg.apiKey}`;
+      if (cfg.password) {
+        const basicAuth = Buffer.from(`opencode:${cfg.password}`).toString('base64');
+        headers.Authorization = `Basic ${basicAuth}`;
       }
 
       try {
