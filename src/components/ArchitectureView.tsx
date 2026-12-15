@@ -110,7 +110,7 @@ export function ArchitectureView({
         </h1>
         <p className="mt-1 text-sm text-slate-400">{overview.stage}</p>
 
-        <div className="mt-5 grid grid-cols-1 gap-4 border-t border-white/10 pt-5 sm:grid-cols-3">
+        <div className="mt-5 grid grid-cols-1 gap-4 border-t border-white/10 pt-5 sm:grid-cols-4">
           <div>
             <div className="text-xs text-slate-400">Storage Driver</div>
             <div className="mt-1 font-mono text-sm font-medium text-slate-100">
@@ -118,11 +118,19 @@ export function ArchitectureView({
             </div>
           </div>
           <div>
-            <div className="text-xs text-slate-400">Terminal Sandbox</div>
+            <div className="text-xs text-slate-400">Application Host Terminal</div>
             <div className="mt-1 text-sm font-medium text-slate-100">
               {overview.sandboxPolicy.manualTerminalEnabled
                 ? `Manual Active (${overview.sandboxPolicy.activeDriver}) · AI Disabled`
                 : 'Interface Ready'}
+            </div>
+          </div>
+          <div>
+            <div className="text-xs text-slate-400">Linux Execution Host</div>
+            <div className="mt-1 font-mono text-sm font-medium text-cyan-300">
+              {overview.executionHost
+                ? `${overview.executionHost.state} (${overview.executionHost.driver})`
+                : 'PREVIEW_FALLBACK (Unconfigured)'}
             </div>
           </div>
           <div>

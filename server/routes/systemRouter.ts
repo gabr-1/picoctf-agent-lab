@@ -65,6 +65,7 @@ export function createSystemRouter(
         terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver,
       hostReportOverride: hostDetectorOptions ? undefined : (termStatus?.hostEnvironment ?? undefined),
       toolsSummaryOverride: termStatus?.toolSummary,
+      executionHostOverride: termStatus?.executionHost,
     });
   };
 
@@ -83,7 +84,17 @@ export function createSystemRouter(
     const openCodeStatus = openCodeService
       ? await openCodeService.getHealthStatus(false).catch(() => undefined)
       : undefined;
-    res.json(getArchitectureOverview(store, registry, sandboxPolicy, openCodeStatus));
+    const termStatus = terminalService?.getStatus();
+    res.json(
+      getArchitectureOverview(
+        store,
+        registry,
+        sandboxPolicy,
+        openCodeStatus,
+        undefined,
+        termStatus?.executionHost
+      )
+    );
   });
 
   const requireAuthIfConfigured: express.RequestHandler = (req, res, next) => {
@@ -134,6 +145,7 @@ export function createSystemRouter(
           terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver,
         hostReportOverride: hostDetectorOptions ? undefined : (termStatus?.hostEnvironment ?? undefined),
         toolsSummaryOverride: termStatus?.toolSummary,
+        executionHostOverride: termStatus?.executionHost,
       });
       res.json(report);
     } catch (err) {
@@ -237,6 +249,105 @@ export function createSystemRouter(
       });
     }
   });
+
+  // ===== A2. Linux Execution Service Configuration & Testing =====
+
+  router.post(
+    '/config/execution-service/test',
+    requireAuthIfConfigured,
+    async (req, res) => {
+      try {
+        const client = terminalService?.getExecutionClient();
+        if (req.body?.serviceUrl && client) {
+          client.setConfig(req.body.serviceUrl, req.body.token);
+        }
+        const executionHost = terminalService
+          ? await terminalService.recheckExecutionService()
+          : client
+            ? await client.checkConnection()
+            : null;
+        const report = await buildReport();
+        res.json({
+          ok: executionHost?.state === 'CONNECTED',
+          executionHost,
+          report,
+        });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to test execution service connection.',
+        });
+      }
+    }
+  );
+
+  router.put(
+    '/config/execution-service',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      try {
+        const serviceUrl =
+          typeof req.body?.serviceUrl === 'string' ? req.body.serviceUrl.trim() : '';
+        const token =
+          typeof req.body?.token === 'string' ? req.body.token.trim() : undefined;
+
+        if (serviceUrl) {
+          try {
+            const parsed = new URL(serviceUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              res.status(400).json({ error: 'EXECUTION_SERVICE_URL must start with http:// or https://.' });
+              return;
+            }
+          } catch {
+            res.status(400).json({ error: 'Invalid EXECUTION_SERVICE_URL format.' });
+            return;
+          }
+        }
+
+        const updates: Array<{ key: string; value: string }> = [
+          { key: 'EXECUTION_SERVICE_URL', value: serviceUrl },
+        ];
+        if (token !== undefined) {
+          updates.push({ key: 'EXECUTION_SERVICE_TOKEN', value: token });
+        }
+
+        await persistEnvUpdates(resolvedRootDir, updates, {
+          allowExplicitSecretOverwrite: true,
+        });
+        if (serviceUrl) {
+          targetEnv.EXECUTION_SERVICE_URL = serviceUrl;
+        } else {
+          delete targetEnv.EXECUTION_SERVICE_URL;
+        }
+        if (token !== undefined) {
+          if (token) targetEnv.EXECUTION_SERVICE_TOKEN = token;
+          else delete targetEnv.EXECUTION_SERVICE_TOKEN;
+        }
+
+        const client = terminalService?.getExecutionClient();
+        if (client) {
+          client.setConfig(serviceUrl, token);
+          if (terminalService) {
+            await terminalService.recheckExecutionService();
+          }
+        }
+
+        const report = await buildReport();
+        res.json({ ok: true, report });
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to update execution service configuration.',
+        });
+      }
+    }
+  );
 
   // ===== B. Visual Model Provider Manager =====
 

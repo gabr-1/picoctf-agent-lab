@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
   EnvConfigVariableReport,
+  EnvVarConfigStatus,
   HostEnvironmentReport,
   SystemConfigDiagnostic,
   SystemConfigurationReport,
@@ -34,6 +35,7 @@ const SECRET_KEYS = new Set([
   'OPENCODE_PASSWORD',
   'MODEL_PROVIDER_CONFIG',
   'GEMINI_API_KEY',
+  'EXECUTION_SERVICE_TOKEN',
 ]);
 
 export function isSecretEnvKey(key: string): boolean {
@@ -53,6 +55,7 @@ export interface EnvConfigInitOptions {
   hostReportOverride?: HostEnvironmentReport;
   activeTerminalBackendOverride?: TerminalDriverKind;
   toolsSummaryOverride?: TerminalToolsSummary;
+  executionHostOverride?: import('../../shared/types.js').ExecutionHostReport;
 }
 
 export function parseDotEnv(content: string): Record<string, string> {
@@ -508,6 +511,7 @@ export async function initializeEnvironmentConfig(
     generatedKeys,
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
     toolsSummaryOverride: options.toolsSummaryOverride,
+    executionHostOverride: options.executionHostOverride,
   });
 }
 
@@ -557,6 +561,7 @@ export async function validateEnvironmentConfig(
     generatedKeys: tracked?.generatedKeys ?? new Set(),
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
     toolsSummaryOverride: options.toolsSummaryOverride,
+    executionHostOverride: options.executionHostOverride,
   });
 }
 
@@ -572,6 +577,7 @@ async function buildConfigurationReport(params: {
   generatedKeys: Set<string>;
   activeTerminalBackendOverride?: TerminalDriverKind;
   toolsSummaryOverride?: TerminalToolsSummary;
+  executionHostOverride?: import('../../shared/types.js').ExecutionHostReport;
 }): Promise<SystemConfigurationReport> {
   const { env, hostEnvironment, autoConfiguredKeys, generatedKeys } = params;
   const envGitIgnored = await checkEnvGitIgnored(params.rootDir);
@@ -1027,6 +1033,65 @@ async function buildConfigurationReport(params: {
     });
   }
 
+  // 13b. Separately Deployable Linux Execution Service Variables
+  const execUrl = env.EXECUTION_SERVICE_URL?.trim() ?? '';
+  let execUrlStatus: EnvVarConfigStatus = 'optional_disabled';
+  let execUrlDiag: string | undefined;
+
+  if (execUrl) {
+    if (isValidHttpUrl(execUrl)) {
+      execUrlStatus = 'detected';
+    } else {
+      execUrlStatus = 'invalid_configuration';
+      execUrlDiag = 'EXECUTION_SERVICE_URL must be a valid http:// or https:// URL.';
+      diagnostics.push({
+        severity: 'error',
+        code: 'EXECUTION_SERVICE_URL_INVALID',
+        message: 'EXECUTION_SERVICE_URL must be a valid http:// or https:// URL.',
+        keys: ['EXECUTION_SERVICE_URL'],
+      });
+    }
+  }
+
+  variables.push({
+    key: 'EXECUTION_SERVICE_URL',
+    category: 'terminal_env',
+    status: execUrlStatus,
+    required: false,
+    isSecret: false,
+    hasValue: Boolean(execUrl),
+    displayValue: execUrl || null,
+    source: execUrl ? 'existing_env' : 'optional_disabled',
+    description: 'URL of the separately deployed Linux execution service (e.g. Cloud Run or Cloud Shell microservice).',
+    ...(execUrlDiag ? { diagnostic: execUrlDiag } : {}),
+  });
+
+  const execToken = env.EXECUTION_SERVICE_TOKEN?.trim() ?? '';
+  variables.push({
+    key: 'EXECUTION_SERVICE_TOKEN',
+    category: 'security',
+    status: execToken ? 'detected' : execUrl ? 'requires_user_input' : 'optional_disabled',
+    required: false,
+    isSecret: true,
+    hasValue: Boolean(execToken),
+    displayValue: execToken ? SECRET_MASK : null,
+    source: execToken ? 'existing_env' : 'optional_disabled',
+    description: 'Shared secret Bearer token used to authenticate calls to the Linux execution service.',
+  });
+
+  const execIamAuth = env.EXECUTION_SERVICE_IAM_AUTH?.trim() ?? '';
+  variables.push({
+    key: 'EXECUTION_SERVICE_IAM_AUTH',
+    category: 'security',
+    status: execIamAuth ? 'detected' : 'optional_disabled',
+    required: false,
+    isSecret: false,
+    hasValue: Boolean(execIamAuth),
+    displayValue: execIamAuth || null,
+    source: execIamAuth ? 'existing_env' : 'optional_disabled',
+    description: 'Enables automatic Google Cloud IAM service-to-service authentication (OIDC tokens) on Cloud Run.',
+  });
+
   // 14. Stage 6 OpenCode Optional Variables
   const opencodeEnabledRaw = env.OPENCODE_ENABLED?.trim() ?? 'false';
   const opencodeEnabled = opencodeEnabledRaw.toLowerCase() === 'true';
@@ -1277,6 +1342,7 @@ async function buildConfigurationReport(params: {
     isolation,
     toolsSummary,
     terminalSecurity,
+    executionHost: params.executionHostOverride ?? undefined,
     variables,
     diagnostics,
     securityInvariants: {

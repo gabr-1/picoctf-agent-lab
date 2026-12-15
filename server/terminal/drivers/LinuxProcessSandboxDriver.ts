@@ -1137,9 +1137,17 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
             finalizeIfDone();
           });
 
-          child.on('close', (code) => {
+          child.on('close', (code, sig) => {
             if (isLast) {
-              finalExitCode = code ?? (timedOut ? 124 : 0);
+              if (code !== null) {
+                finalExitCode = code;
+              } else if (timedOut) {
+                finalExitCode = 124;
+              } else if (sig === 'SIGINT') {
+                finalExitCode = 130;
+              } else {
+                finalExitCode = 137;
+              }
             }
             finishCount += 1;
             finalizeIfDone();
@@ -1202,6 +1210,21 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
       };
     }
 
+    if (/[\r\n\0]/.test(rawCommand)) {
+      const msg = 'Multi-line scripts and NUL bytes are disabled for security.\n';
+      request.onOutput?.('stderr', msg);
+      return {
+        exitCode: 126,
+        stdout: '',
+        stderr: msg,
+        timedOut: false,
+        truncated: false,
+        durationMs: Date.now() - startMs,
+        virtualCwd: session.virtualCwd,
+        streamed: Boolean(request.onOutput),
+      };
+    }
+
     if (rawCommand.length > MAX_COMMAND_LENGTH) {
       return {
         exitCode: 1,
@@ -1219,10 +1242,39 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
 
     let clauses: ParsedClause[];
     try {
-      clauses = parseCommandClauses(trimmed);
+      if (Array.isArray(request.args)) {
+        if (/\s|[;&|`$<>]/.test(trimmed)) {
+          throw new Error(
+            'When args array is supplied, command must be a single binary name without shell operators.'
+          );
+        }
+        for (const arg of request.args) {
+          if (typeof arg !== 'string' || /[\r\n\0]/.test(arg)) {
+            throw new Error('Invalid argument in args array: NUL bytes and newlines are disabled for security.');
+          }
+        }
+        const cmdName = path.basename(trimmed).toLowerCase();
+        clauses = [
+          {
+            operator: 'start',
+            stages: [
+              {
+                cmd: cmdName,
+                args: request.args,
+                rawTokens: [
+                  { value: trimmed, quoted: false },
+                  ...request.args.map((a) => ({ value: a, quoted: true })),
+                ],
+              },
+            ],
+          },
+        ];
+      } else {
+        clauses = parseCommandClauses(trimmed);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid command syntax.';
-      const isSecurityRejection = /disabled for security|disabled|not supported|security/i.test(msg);
+      const isSecurityRejection = /disabled for security|disabled|not supported|security|binary name/i.test(msg);
       const formatted = isSecurityRejection
         ? `${msg} Shell metacharacters are blocked.\n`
         : `${msg}\n`;

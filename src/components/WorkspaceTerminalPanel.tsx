@@ -604,7 +604,17 @@ export function WorkspaceTerminalPanel({
           </div>
           <p className="truncate font-mono text-xs text-slate-400">
             Workspace: {challengeId} · CWD: {virtualCwd} · Driver: {driverLabel}
-            {executesHost ? '' : ' (No host shell)'}
+            {terminalStatus?.executionHost?.state === 'CONNECTED'
+              ? ' (Remote Linux Execution Connected)'
+              : terminalStatus?.executionHost?.state === 'DISCONNECTED'
+                ? ' (Remote Disconnected · Preview Fallback)'
+                : terminalStatus?.executionHost?.state === 'AUTHENTICATION_FAILED'
+                  ? ' (Remote Auth Failed · Preview Fallback)'
+                  : terminalStatus?.executionHost?.state === 'EXECUTION_UNAVAILABLE'
+                    ? ' (Remote Execution Unavailable · Preview Fallback)'
+                    : executesHost
+                      ? ''
+                      : ' (Preview Sandbox - No Real Host Shell)'}
           </p>
           <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
             <span className="text-slate-500">Terminal Allowed Targets:</span>

@@ -59,10 +59,25 @@ gcloud run services replace deploy/cloudrun/service-remote.yaml --region=us-cent
 
 ---
 
-## 3. Security Invariants Enforced in Cloud Run
+## 3. Two Independent Deployment Targets (Main App vs. Linux Execution Service)
+
+To execute real Linux CTF inspection tools when the main application runs inside a restricted preview container or serverless web host, deploy the **Main PicoCTF Agent Lab Application** and the **Linux Execution Service** as two separate services:
+
+1. **Target 1 — Main PicoCTF Agent Lab Application (`deploy/cloudrun/Dockerfile` -> `server.ts`)**
+   - Hosts the React UI, challenge workspace store, multi-agent orchestrator, evidence notebook, and OpenCode integration.
+   - Continues working with zero external dependencies in `PREVIEW_FALLBACK` mode when `EXECUTION_SERVICE_URL` is unset.
+   - Authenticates to Target 2 server-side via Google Cloud IAM OIDC (`EXECUTION_SERVICE_IAM_AUTH=true`) or `EXECUTION_SERVICE_TOKEN`.
+2. **Target 2 — Linux Execution Service (`deploy/execution-service/Dockerfile` -> `server/execution-service/index.ts`)**
+   - Deployed independently on Cloud Run (`deploy/execution-service/service.yaml`, `--no-allow-unauthenticated`) or run temporarily in Cloud Shell without copying the frontend or full application.
+   - Enforces authentication, explicit command approval, validated argument arrays (`shell: false`), workspace confinement, timeouts, and output caps.
+   - See `deploy/execution-service/README.md` for step-by-step Cloud Run IAM and optional Cloud Shell instructions.
+
+---
+
+## 4. Security Invariants Enforced in Cloud Run
 
 1. **Non-Root Execution**: Runs under unprivileged user `node` (UID 1000).
-2. **Bash Execution Denied**: OpenCode container runs with `OPENCODE_PERMISSION='{"bash":"deny","webfetch":"deny","edit":"ask"}'`.
+2. **Bash Execution Denied**: Both the Execution Service and OpenCode block unrestricted shell execution (`bash`, `sh`, `OPENCODE_PERMISSION='{"bash":"deny","webfetch":"deny","edit":"ask"}'`).
 3. **Workspace Confinement**: Operations strictly confined to `/data/workspaces/<challengeId>`. Symlinks pointing outside are blocked.
-4. **Secret Redaction**: Environment secrets (`OPENCODE_PASSWORD`, `TERMINAL_ACCESS_TOKEN`, `OPENROUTER_API_KEY`) are stripped before CLI child processes or remote prompts.
-5. **Human Approval Required**: Every suggested patch is staged as a reviewable unified diff and requires explicit operator confirmation before writing.
+4. **Secret Redaction**: Environment secrets (`EXECUTION_SERVICE_TOKEN`, `OPENCODE_PASSWORD`, `TERMINAL_ACCESS_TOKEN`, `OPENROUTER_API_KEY`) remain strictly server-side and are stripped before child processes or remote prompts.
+5. **Human Approval Required**: Execution requests require explicit approval (`approval.approved === true`), and OpenCode patches require explicit operator confirmation.

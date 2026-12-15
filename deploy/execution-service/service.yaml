@@ -1,0 +1,35 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: picoctf-linux-execution-service
+  annotations:
+    run.googleapis.com/ingress: all
+    # Require Cloud Run IAM authentication (never allow unauthenticated invocations in production)
+    run.googleapis.com/invoker-iam-disabled: "false"
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      serviceAccountName: picoctf-execution-sa@PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/picoctf/linux-execution-service:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: DATA_DIR
+              value: /data/exec-workspaces
+            - name: EXECUTION_SERVICE_AUDIENCE
+              value: https://picoctf-linux-execution-service-HASH-REGION.a.run.app
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: 8080

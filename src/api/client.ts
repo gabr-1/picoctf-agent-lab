@@ -20,6 +20,7 @@ import type {
   EvidenceRelationshipType,
   EvidenceSourceType,
   EvidenceWorkspaceResponse,
+  ExecutionHostReport,
   HypothesisRecord,
   HypothesisStatus,
   InvestigationPlan,
@@ -315,6 +316,38 @@ export async function saveTerminalAllowedTargets(
     allowedTargets: TerminalAllowedTargetEntry[];
     report: SystemConfigurationReport;
   }>(res);
+}
+
+export async function testExecutionService(
+  serviceUrl?: string,
+  token?: string
+): Promise<{
+  ok: boolean;
+  executionHost: ExecutionHostReport;
+  report?: SystemConfigurationReport;
+}> {
+  const res = await authorizedFetch('/api/system/config/execution-service/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ serviceUrl, token }),
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    executionHost: ExecutionHostReport;
+    report?: SystemConfigurationReport;
+  }>(res);
+}
+
+export async function saveExecutionServiceConfig(
+  serviceUrl: string,
+  token?: string
+): Promise<{ ok: boolean; report: SystemConfigurationReport }> {
+  const res = await authorizedFetch('/api/system/config/execution-service', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ serviceUrl, token }),
+  });
+  return parseJsonResponse<{ ok: boolean; report: SystemConfigurationReport }>(res);
 }
 
 export async function probeChallengeInstance(challengeId: string): Promise<{

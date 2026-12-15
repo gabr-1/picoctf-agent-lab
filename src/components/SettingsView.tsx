@@ -10,6 +10,7 @@ import {
   Lock,
   Plus,
   Power,
+  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -24,6 +25,8 @@ import {
 } from 'lucide-react';
 import type {
   EnvVarConfigStatus,
+  ExecutionConnectionState,
+  ExecutionHostReport,
   ManagedModelConfig,
   ManagedProviderSummary,
   ModelCapability,
@@ -42,8 +45,10 @@ import {
   deleteManagedProvider,
   fetchManagedProviders,
   regenerateTerminalToken,
+  saveExecutionServiceConfig,
   saveOpenCodeSettings,
   saveTerminalAllowedTargets,
+  testExecutionService,
   testManagedProvider,
   updateManagedProvider,
 } from '@/api/client';
@@ -337,6 +342,75 @@ export function SettingsView({
       });
     } finally {
       setSavingOpenCode(false);
+    }
+  };
+
+  // Linux Execution Service state
+  const findExecUrl =
+    config?.variables.find((v) => v.key === 'EXECUTION_SERVICE_URL')?.displayValue ??
+    config?.executionHost?.serviceUrl ??
+    '';
+  const [execUrlDraft, setExecUrlDraft] = useState(findExecUrl);
+  const [execTokenDraft, setExecTokenDraft] = useState('');
+  const [testingExecHost, setTestingExecHost] = useState(false);
+  const [savingExecHost, setSavingExecHost] = useState(false);
+  const [execHostMessage, setExecHostMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [execToolFilterTab, setExecToolFilterTab] = useState<'installed' | 'missing' | 'disabled'>('installed');
+
+  const [execSyncedSig, setExecSyncedSig] = useState(findExecUrl);
+  if (config && findExecUrl !== execSyncedSig) {
+    setExecSyncedSig(findExecUrl);
+    setExecUrlDraft(findExecUrl);
+  }
+
+  const handleTestExecutionHost = async () => {
+    setTestingExecHost(true);
+    setExecHostMessage(null);
+    try {
+      const res = await testExecutionService(execUrlDraft || undefined, execTokenDraft || undefined);
+      if (res.report) {
+        await applyConfigReport(res.report);
+      } else {
+        await onRevalidate();
+      }
+      setExecHostMessage({
+        kind: res.ok ? 'ok' : 'err',
+        text: res.ok
+          ? `Verified! Connected to ${res.executionHost.driverDisplayName} on ${res.executionHost.runtimeOs} (${res.executionHost.latencyMs ?? 0}ms). Real Linux process execution confirmed.`
+          : `Connection test reported: ${res.executionHost.state} — ${res.executionHost.statusDetail}`,
+      });
+    } catch (err) {
+      setExecHostMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Execution host connection test failed.',
+      });
+    } finally {
+      setTestingExecHost(false);
+    }
+  };
+
+  const handleSaveExecutionHost = async () => {
+    setSavingExecHost(true);
+    setExecHostMessage(null);
+    try {
+      const res = await saveExecutionServiceConfig(execUrlDraft, execTokenDraft || undefined);
+      await applyConfigReport(res.report);
+      setExecHostMessage({
+        kind: 'ok',
+        text: execUrlDraft
+          ? 'Saved execution service configuration. Running connection test...'
+          : 'Cleared EXECUTION_SERVICE_URL. Falling back to local preview sandbox.',
+      });
+      if (execUrlDraft) {
+        await handleTestExecutionHost();
+      }
+    } catch (err) {
+      setExecHostMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save execution service configuration.',
+      });
+    } finally {
+      setSavingExecHost(false);
     }
   };
 
@@ -686,12 +760,43 @@ export function SettingsView({
   const isolation = config.isolation;
   const toolsSummary = config.toolsSummary;
   const terminalSecurity = config.terminalSecurity;
+  const executionHost: ExecutionHostReport | undefined = config.executionHost;
+  const execState: ExecutionConnectionState = executionHost?.state ?? 'PREVIEW_FALLBACK';
+  const execStateBadge: Record<ExecutionConnectionState, { label: string; classes: string }> = {
+    CONNECTED: {
+      label: 'CONNECTED · Real Linux Verified',
+      classes: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300',
+    },
+    DISCONNECTED: {
+      label: 'DISCONNECTED',
+      classes: 'border-red-400/40 bg-red-500/15 text-red-300',
+    },
+    AUTHENTICATION_FAILED: {
+      label: 'AUTHENTICATION_FAILED',
+      classes: 'border-red-400/40 bg-red-500/15 text-red-300',
+    },
+    EXECUTION_UNAVAILABLE: {
+      label: 'EXECUTION_UNAVAILABLE',
+      classes: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+    },
+    PREVIEW_FALLBACK: {
+      label: 'PREVIEW_FALLBACK (Local Only)',
+      classes: 'border-slate-500/40 bg-slate-500/15 text-slate-300',
+    },
+  };
   const visibleTools =
     toolFilterTab === 'installed'
       ? (toolsSummary?.installed ?? [])
       : toolFilterTab === 'missing'
         ? (toolsSummary?.missing ?? [])
         : (toolsSummary?.disabled ?? []);
+  const execToolsSummary = executionHost?.toolsSummary;
+  const visibleExecTools =
+    execToolFilterTab === 'installed'
+      ? (execToolsSummary?.installed ?? [])
+      : execToolFilterTab === 'missing'
+        ? (execToolsSummary?.missing ?? [])
+        : (execToolsSummary?.disabled ?? []);
 
   return (
     <div className="space-y-6">
@@ -740,9 +845,12 @@ export function SettingsView({
           </div>
 
           <div>
-            <div className="text-xs text-slate-400">Active Terminal Backend</div>
+            <div className="text-xs text-slate-400">Active Execution Driver</div>
             <div className="mt-1 font-mono text-sm font-medium text-cyan-300">
               {config.activeTerminalBackend}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+              Exec Host: {execState}
             </div>
           </div>
 
@@ -1055,17 +1163,19 @@ export function SettingsView({
             </div>
           </div>
 
-          <p className="mt-3 text-xs text-slate-300">{hostEnv.details}</p>
+          <p className="mt-3 text-xs text-slate-300">
+            <span className="font-semibold text-cyan-200">Application Host:</span> {hostEnv.details}
+          </p>
 
           <dl className="mt-3 grid grid-cols-2 gap-2.5 text-xs">
             <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
-              <dt className="text-slate-400">Host Platform</dt>
+              <dt className="text-slate-400">App Host Platform</dt>
               <dd className="mt-0.5 font-mono text-slate-100">
                 {hostEnv.platform} ({hostEnv.arch})
               </dd>
             </div>
             <div className="rounded-lg border border-white/5 bg-slate-950/60 p-2.5">
-              <dt className="text-slate-400">Operating System</dt>
+              <dt className="text-slate-400">App Host OS</dt>
               <dd className="mt-0.5 truncate font-mono text-slate-100" title={hostEnv.osRelease}>
                 {hostEnv.osRelease}
               </dd>
@@ -1221,6 +1331,193 @@ export function SettingsView({
           </div>
         </section>
       </div>
+
+      {/* B2. Separately Deployable Linux Execution Service (Execution Host) */}
+      <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-cyan-300" />
+            <h2 className="font-display text-base font-semibold text-white">
+              Linux Execution Service (Execution Host)
+            </h2>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 font-mono text-[11px] font-medium ${execStateBadge[execState].classes}`}
+          >
+            <Radio className="h-3 w-3" />
+            <span>{execStateBadge[execState].label}</span>
+          </span>
+        </div>
+
+        <p className="mt-3 text-xs text-slate-300">
+          Separates the main web/orchestration Application Host from a dedicated Linux Execution Host over an authenticated HTTPS API (Cloud Run IAM OIDC or server-side Bearer token). Credentials remain strictly server-side and are never sent to the browser.
+        </p>
+
+        <dl className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-lg border border-white/5 bg-slate-950/60 p-3">
+            <dt className="text-slate-400">Connection State</dt>
+            <dd className="mt-1 font-mono font-semibold text-slate-100">{execState}</dd>
+          </div>
+          <div className="rounded-lg border border-white/5 bg-slate-950/60 p-3">
+            <dt className="text-slate-400">Execution Host OS</dt>
+            <dd className="mt-1 truncate font-mono text-slate-100" title={executionHost?.runtimeOs ?? 'Unavailable'}>
+              {executionHost?.runtimeOs ?? 'Preview Fallback (No Remote Host)'}
+            </dd>
+          </div>
+          <div className="rounded-lg border border-white/5 bg-slate-950/60 p-3">
+            <dt className="text-slate-400">Execution Host Driver</dt>
+            <dd className="mt-1 font-mono text-cyan-300">
+              {executionHost?.driver ?? 'preview-sandbox'}
+            </dd>
+          </div>
+          <div className="rounded-lg border border-white/5 bg-slate-950/60 p-3">
+            <dt className="text-slate-400">Real Linux Process Exec</dt>
+            <dd className="mt-1 flex items-center gap-1.5 font-mono">
+              {executionHost?.executesRealLinuxProcesses ? (
+                <>
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Verified Active</span>
+                </>
+              ) : (
+                <>
+                  <ShieldAlert className="h-3.5 w-3.5 text-amber-300" />
+                  <span className="text-amber-200">Disabled (Fallback Only)</span>
+                </>
+              )}
+            </dd>
+          </div>
+        </dl>
+
+        {executionHost?.statusDetail ? (
+          <div className="mt-3 rounded-lg border border-white/10 bg-slate-950/55 px-3 py-2 text-xs text-slate-300">
+            <span className="font-medium text-slate-200">Status Detail: </span>
+            <span>{executionHost.statusDetail}</span>
+            {executionHost.latencyMs !== undefined && executionHost.configured ? (
+              <span className="ml-2 font-mono text-[11px] text-slate-400">
+                ({executionHost.latencyMs}ms · Net: {executionHost.networkMode})
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-lg border border-white/10 bg-slate-950/55 p-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block font-mono text-[11px] font-medium text-slate-300">
+              EXECUTION_SERVICE_URL
+            </label>
+            <input
+              type="url"
+              value={execUrlDraft}
+              onChange={(e) => setExecUrlDraft(e.target.value)}
+              placeholder="https://picoctf-exec-service-xyz.a.run.app"
+              aria-label="Execution Service URL"
+              className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400/50 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block font-mono text-[11px] font-medium text-slate-300">
+              EXECUTION_SERVICE_TOKEN (Write-Only, Server-Side)
+            </label>
+            <input
+              type="password"
+              value={execTokenDraft}
+              onChange={(e) => setExecTokenDraft(e.target.value)}
+              placeholder="Leave blank to keep existing or use Cloud Run IAM"
+              aria-label="Execution Service Token"
+              className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400/50 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
+            <span className="text-[11px] text-slate-400">
+              Temporary Cloud Shell dev sessions are non-persistent and require both an authenticated health check and an approved execution test to report <code className="font-mono text-slate-300">CONNECTED</code>.
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleTestExecutionHost()}
+                disabled={testingExecHost || savingExecHost}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-100 hover:border-cyan-400/50 hover:bg-white/10 disabled:opacity-50"
+              >
+                <Wifi className="h-3.5 w-3.5 text-cyan-300" />
+                <span>{testingExecHost ? 'Testing...' : 'Test Connection'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveExecutionHost()}
+                disabled={savingExecHost || testingExecHost}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{savingExecHost ? 'Saving...' : 'Save & Verify'}</span>
+              </button>
+            </div>
+          </div>
+
+          {execHostMessage ? (
+            <p
+              className={`text-xs sm:col-span-2 ${
+                execHostMessage.kind === 'ok' ? 'text-emerald-300' : 'text-red-300'
+              }`}
+            >
+              {execHostMessage.text}
+            </p>
+          ) : null}
+        </div>
+
+        {execToolsSummary ? (
+          <div className="mt-4 border-t border-white/10 pt-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="font-medium text-slate-200">
+                Execution Host Approved Tool Availability
+              </span>
+              <span className="font-mono text-[11px]">
+                {execToolsSummary.installedCount} installed · {execToolsSummary.missingCount} missing ·{' '}
+                {execToolsSummary.disabledCount} disabled
+              </span>
+            </div>
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'installed', label: `Installed (${execToolsSummary.installedCount})` },
+                  { key: 'missing', label: `Missing (${execToolsSummary.missingCount})` },
+                  { key: 'disabled', label: `Disabled (${execToolsSummary.disabledCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setExecToolFilterTab(tab.key)}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    execToolFilterTab === tab.key
+                      ? 'border-cyan-400/45 bg-cyan-500/15 text-cyan-200'
+                      : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {visibleExecTools.map((tool) => (
+                <span
+                  key={tool.name}
+                  title={`${tool.category}: ${tool.availabilityNote}`}
+                  className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                    execToolFilterTab === 'installed'
+                      ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                      : execToolFilterTab === 'missing'
+                        ? 'border-amber-400/25 bg-amber-500/10 text-amber-200'
+                        : 'border-white/10 bg-slate-950/70 text-slate-500'
+                  }`}
+                >
+                  {tool.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       {/* C. Visual Model Provider Configuration (MODEL_PROVIDER_CONFIG) */}
       <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">

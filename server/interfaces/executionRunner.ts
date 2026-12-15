@@ -54,10 +54,17 @@ export interface ExecutionRequest {
   sessionId: string;
   challengeId: string;
   command: string;
+  args?: string[];
   virtualCwd: string;
   limits: TerminalResourceLimits;
   networkPolicy: NetworkPolicySpec;
   approvalId?: string;
+  approval?: {
+    approvalId?: string;
+    approved: boolean;
+    commandHash?: string;
+    proposedByRole?: string;
+  };
   onOutput?: (stream: 'stdout' | 'stderr', data: string) => void;
 }
 

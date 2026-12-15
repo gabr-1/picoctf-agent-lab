@@ -41,7 +41,8 @@ export function getArchitectureOverview(
   registry: ProviderRegistry,
   sandboxPolicy: SandboxPolicy,
   openCodeStatus?: OpenCodeHealthStatus,
-  configuration?: SystemConfigurationReport
+  configuration?: SystemConfigurationReport,
+  executionHost?: import('../../shared/types.js').ExecutionHostReport
 ): ArchitectureOverviewResponse {
   return {
     stage: 'Stage 6 — Complete AI-Assisted CTF Analysis, Verification & Optional OpenCode Integration',
@@ -96,6 +97,7 @@ export function getArchitectureOverview(
       manualTerminalEnabled: sandboxPolicy.manualTerminalEnabled,
     },
     ...(openCodeStatus ? { openCode: openCodeStatus } : {}),
+    ...(executionHost ? { executionHost } : {}),
     ...(configuration ? { configuration } : {}),
   };
 }

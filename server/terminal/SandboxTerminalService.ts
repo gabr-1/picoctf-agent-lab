@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   ExecutionIsolationStatus,
   HostEnvironmentReport,
@@ -30,6 +31,8 @@ import { CommandApprovalStore } from './CommandApprovalStore.js';
 import { ContainerSandboxDriver } from './drivers/ContainerSandboxDriver.js';
 import { LinuxProcessSandboxDriver } from './drivers/LinuxProcessSandboxDriver.js';
 import { PreviewSandboxDriver } from './drivers/PreviewSandboxDriver.js';
+import { RemoteExecutionClient } from '../execution/RemoteExecutionClient.js';
+import { RemoteExecutionRunner } from '../execution/RemoteExecutionRunner.js';
 import {
   buildNetworkPolicyFromEnv,
   createOfflineNetworkPolicy,
@@ -56,6 +59,9 @@ export interface SandboxTerminalServiceOptions {
   authRequired?: boolean;
   networkPolicy?: NetworkPolicySpec;
   runner?: ExecutionRunner;
+  executionClient?: RemoteExecutionClient;
+  executionServiceUrl?: string;
+  executionServiceToken?: string;
   approvalStore?: CommandApprovalStore;
   resourceLimits?: Partial<TerminalResourceLimits>;
   hostDetectorOptions?: HostDetectorOptions;
@@ -68,6 +74,8 @@ export class SandboxTerminalService implements TerminalService {
   private readonly previewDriver: PreviewSandboxDriver;
   private readonly containerDriver: ContainerSandboxDriver;
   private readonly linuxDriver: LinuxProcessSandboxDriver;
+  private readonly remoteDriver: RemoteExecutionRunner;
+  private readonly executionClient: RemoteExecutionClient;
   private readonly hostDetectorOptions?: HostDetectorOptions;
   private activeDriver: ExecutionRunner;
   private containerAvailable = false;
@@ -110,6 +118,13 @@ export class SandboxTerminalService implements TerminalService {
       kind: isCloudShell ? 'cloud-shell-process' : 'linux-process',
       displayName: isCloudShell ? 'Google Cloud Shell Linux Process' : 'Linux Process Sandbox',
     });
+    this.executionClient =
+      options.executionClient ??
+      new RemoteExecutionClient({
+        serviceUrl: options.executionServiceUrl,
+        token: options.executionServiceToken,
+      });
+    this.remoteDriver = new RemoteExecutionRunner({ client: this.executionClient });
     this.activeDriver = options.runner ?? this.previewDriver;
     this.authRequired = Boolean(options.authRequired);
     this.networkPolicy = options.networkPolicy ?? createOfflineNetworkPolicy();
@@ -133,6 +148,7 @@ export class SandboxTerminalService implements TerminalService {
         'OPENCODE_PASSWORD',
         'MODEL_PROVIDER_CONFIG',
         'TERMINAL_ACCESS_TOKEN',
+        'EXECUTION_SERVICE_TOKEN',
       ],
       resourceLimits: limits,
     };
@@ -152,18 +168,17 @@ export class SandboxTerminalService implements TerminalService {
     this.containerAvailable = dockerOptedIn ? await this.containerDriver.isAvailable() : false;
 
     if (!this.optionsHadCustomRunner()) {
-      if (dockerOptedIn && this.containerAvailable) {
-        this.activeDriver = this.containerDriver;
-      } else if (preferred === 'preview-sandbox' || preferred === 'preview') {
-        this.activeDriver = this.previewDriver;
-      } else if (
-        preferred === 'cloud-shell-process' ||
-        preferred === 'linux-process' ||
-        ((!preferred || preferred === 'auto') && process.platform === 'linux')
-      ) {
-        this.activeDriver = this.linuxDriver;
+      if (this.executionClient.isConfigured()) {
+        const report = await this.executionClient.checkConnection();
+        if (report.state === 'CONNECTED') {
+          this.activeDriver = this.remoteDriver;
+        } else {
+          this.activeDriver = this.selectLocalFallbackDriver(preferred, dockerOptedIn);
+        }
+      } else if (preferred === 'remote-sandbox') {
+        this.activeDriver = this.remoteDriver;
       } else {
-        this.activeDriver = this.previewDriver;
+        this.activeDriver = this.selectLocalFallbackDriver(preferred, dockerOptedIn);
       }
     }
 
@@ -197,11 +212,29 @@ export class SandboxTerminalService implements TerminalService {
     }
   }
 
+  private selectLocalFallbackDriver(preferred?: string, dockerOptedIn?: boolean): ExecutionRunner {
+    if (dockerOptedIn && this.containerAvailable) {
+      return this.containerDriver;
+    }
+    if (preferred === 'preview-sandbox' || preferred === 'preview') {
+      return this.previewDriver;
+    }
+    if (
+      preferred === 'cloud-shell-process' ||
+      preferred === 'linux-process' ||
+      ((!preferred || preferred === 'auto') && process.platform === 'linux')
+    ) {
+      return this.linuxDriver;
+    }
+    return this.previewDriver;
+  }
+
   private optionsHadCustomRunner(): boolean {
     return (
       this.activeDriver !== this.previewDriver &&
       this.activeDriver !== this.containerDriver &&
-      this.activeDriver !== this.linuxDriver
+      this.activeDriver !== this.linuxDriver &&
+      this.activeDriver !== this.remoteDriver
     );
   }
 
@@ -346,7 +379,32 @@ export class SandboxTerminalService implements TerminalService {
       toolSummary,
       isolation,
       hostEnvironment: this.hostEnvironment ?? undefined,
+      executionConnectionState: this.executionClient.getState(),
+      executionHost: this.executionClient.getLastReport() ?? undefined,
     };
+  }
+
+  public getExecutionClient(): RemoteExecutionClient {
+    return this.executionClient;
+  }
+
+  public async recheckExecutionService(): Promise<import('../../shared/types.js').ExecutionHostReport> {
+    const report = await this.executionClient.checkConnection();
+    const preferred = process.env.TERMINAL_DRIVER?.trim();
+    const dockerOptedIn =
+      preferred === 'container' && process.env.ENABLE_DOCKER_SANDBOX?.trim() === 'true';
+
+    if (!this.optionsHadCustomRunner()) {
+      if (report.state === 'CONNECTED') {
+        this.activeDriver = this.remoteDriver;
+      } else {
+        this.activeDriver = this.selectLocalFallbackDriver(preferred, dockerOptedIn);
+      }
+      this.policy.activeDriver = this.activeDriver.kind;
+      this.runnerTools = await this.activeDriver.probeTools();
+      this.policy.isolationSummary = this.getIsolationStatus().summary;
+    }
+    return report;
   }
 
   public getHostEnvironment(): HostEnvironmentReport | null {
@@ -357,6 +415,9 @@ export class SandboxTerminalService implements TerminalService {
     const session = this.getSession(sessionId, ownerId);
     if (!session) return false;
     if (this.activeDriver instanceof LinuxProcessSandboxDriver) {
+      return this.activeDriver.cancelSessionCommand(sessionId);
+    }
+    if (this.activeDriver instanceof RemoteExecutionRunner) {
       return this.activeDriver.cancelSessionCommand(sessionId);
     }
     return false;
@@ -516,6 +577,7 @@ export class SandboxTerminalService implements TerminalService {
     session.networkMode = effectivePolicy.mode;
 
     try {
+      const commandHash = crypto.createHash('sha256').update(command.trim()).digest('hex');
       const outcome = await this.activeDriver.runCommand(
         session,
         {
@@ -525,6 +587,12 @@ export class SandboxTerminalService implements TerminalService {
           virtualCwd: session.virtualCwd,
           limits: this.policy.resourceLimits,
           networkPolicy: effectivePolicy,
+          approval: {
+            approvalId: `manual_${crypto.randomUUID().slice(0, 8)}`,
+            approved: true,
+            commandHash,
+            proposedByRole: 'operator',
+          },
           ...(onOutput ? { onOutput } : {}),
         },
         controller.signal

@@ -387,6 +387,7 @@ export interface SystemConfigurationReport {
   isolation: ExecutionIsolationStatus;
   toolsSummary?: TerminalToolsSummary;
   terminalSecurity?: TerminalSecuritySettingsSummary;
+  executionHost?: ExecutionHostReport;
   variables: EnvConfigVariableReport[];
   diagnostics: SystemConfigDiagnostic[];
   securityInvariants: {
@@ -426,6 +427,143 @@ export interface TerminalResourceLimits {
   pidsLimit: number;
 }
 
+export type ExecutionConnectionState =
+  | 'CONNECTED'
+  | 'DISCONNECTED'
+  | 'AUTHENTICATION_FAILED'
+  | 'EXECUTION_UNAVAILABLE'
+  | 'PREVIEW_FALLBACK';
+
+export interface ExecutionHostReport {
+  state: ExecutionConnectionState;
+  configured: boolean;
+  serviceUrl?: string;
+  driver: TerminalDriverKind;
+  driverDisplayName: string;
+  executesRealLinuxProcesses: boolean;
+  runtimeOs: string;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  isCloudShell: boolean;
+  isContainer: boolean;
+  networkMode: NetworkPolicyMode;
+  tools: TerminalToolStatus[];
+  toolsSummary?: TerminalToolsSummary;
+  isolation: ExecutionIsolationStatus;
+  statusDetail: string;
+  lastCheckedAt: string;
+  latencyMs?: number;
+  testExecutionOk?: boolean;
+}
+
+export interface ExecutionServiceHealthResponse {
+  status: 'ok';
+  service: 'picoctf-execution-service';
+  version: string;
+  driver: TerminalDriverKind;
+  driverDisplayName: string;
+  executesRealLinuxProcesses: boolean;
+  runtimeOs: string;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  isCloudShell: boolean;
+  isContainer: boolean;
+  networkMode: NetworkPolicyMode;
+  checkedAt: string;
+}
+
+export interface ExecutionServiceTestResponse {
+  ok: boolean;
+  driver: TerminalDriverKind;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  durationMs: number;
+  verifiedRealLinux: boolean;
+}
+
+export interface ExecutionServiceSyncFile {
+  relativePath: string;
+  contentBase64?: string;
+  sizeBytes: number;
+  sha256?: string;
+}
+
+export interface ExecutionServiceSyncRequest {
+  challengeId: string;
+  files: ExecutionServiceSyncFile[];
+  cleanObsolete?: boolean;
+}
+
+export interface ExecutionServiceSyncResponse {
+  synced: boolean;
+  challengeId: string;
+  syncedFilesCount: number;
+  totalBytes: number;
+  workspacePath: string;
+}
+
+export interface ExecutionServiceExecuteRequest {
+  challengeId: string;
+  sessionId: string;
+  command: string;
+  args?: string[];
+  virtualCwd?: string;
+  limits?: Partial<TerminalResourceLimits>;
+  networkPolicy?: import('../server/interfaces/executionRunner.js').NetworkPolicySpec;
+  approval?: {
+    approvalId?: string;
+    approved: boolean;
+    commandHash?: string;
+    proposedByRole?: string;
+  };
+  stream?: boolean;
+}
+
+export type ExecutionRecordStatus = 'running' | 'completed' | 'cancelled' | 'timed_out' | 'failed';
+
+export interface ExecutionServiceExecutionRecord {
+  executionId: string;
+  sessionId: string;
+  challengeId: string;
+  status: ExecutionRecordStatus;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  truncated: boolean;
+  durationMs: number;
+  virtualCwd: string;
+  startedAt: string;
+  completedAt?: string;
+}
+
+export interface ExecutionServiceFileReadResponse {
+  challengeId: string;
+  relativePath: string;
+  contentBase64: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface ExecutionServiceExecuteResponse {
+  executionId: string;
+  sessionId: string;
+  challengeId: string;
+  status?: ExecutionRecordStatus;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  truncated: boolean;
+  durationMs: number;
+  virtualCwd: string;
+  clearScreen?: boolean;
+  streamed?: boolean;
+}
+
 export interface TerminalStatusResponse {
   activeDriver: TerminalDriverKind;
   driverName: string;
@@ -439,6 +577,8 @@ export interface TerminalStatusResponse {
   toolSummary?: TerminalToolsSummary;
   isolation?: ExecutionIsolationStatus;
   hostEnvironment?: HostEnvironmentReport;
+  executionConnectionState?: ExecutionConnectionState;
+  executionHost?: ExecutionHostReport;
 }
 
 export interface SandboxPolicySummary {
@@ -470,6 +610,7 @@ export interface ArchitectureOverviewResponse {
   }>;
   sandboxPolicy: SandboxPolicySummary;
   openCode?: OpenCodeHealthStatus;
+  executionHost?: ExecutionHostReport;
   configuration?: SystemConfigurationReport;
 }
 
