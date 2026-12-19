@@ -184,7 +184,11 @@ export function ChallengeDetailPanel({
   );
 
   const handlePlanUpdated = useCallback((completed: number, total: number) => {
-    setPlanProgress({ completed, total });
+    setPlanProgress((prev) =>
+      prev && prev.completed === completed && prev.total === total
+        ? prev
+        : { completed, total }
+    );
   }, []);
 
   const handleStatusChange = async (status: ChallengeStatus) => {

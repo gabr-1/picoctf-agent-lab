@@ -14,6 +14,7 @@ import type {
 } from '../interfaces/models.js';
 import { ProviderExecutionError, redactProviderSecrets } from '../providers/OpenRouterProvider.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
+import { hasDocumentedZeroPricing } from './ModelUsageLedger.js';
 
 export const MAX_ROUTING_ATTEMPTS = 3;
 export const DEFAULT_MAX_TOTAL_ROUTING_DURATION_MS = 45_000;
@@ -90,6 +91,7 @@ export interface PlanRouteInput {
   requiredCapabilities?: ModelCapability[];
   requireTools?: boolean;
   allowPaidTiers?: boolean;
+  requireVerifiedZeroPricing?: boolean;
 }
 
 export interface IntelligentRouterOptions {
@@ -99,10 +101,16 @@ export interface IntelligentRouterOptions {
 }
 
 export function getModelPricingClass(model: PublicModelDescriptor): ModelTier {
-  if (model.isFree === true || model.tier === 'free') {
+  if (hasDocumentedZeroPricing(model)) {
     return 'free';
   }
-  if (model.tier === 'local') {
+  const hasAnyPricing =
+    model.pricing?.promptPerMillionUsd !== undefined ||
+    model.pricing?.completionPerMillionUsd !== undefined;
+  if (!hasAnyPricing && model.isFree === true && model.id.endsWith(':free')) {
+    return 'free';
+  }
+  if (!hasAnyPricing && model.tier === 'local') {
     return 'local';
   }
   return 'paid';
@@ -274,6 +282,7 @@ export class IntelligentModelRouter {
     model: PublicModelDescriptor,
     params: {
       allowPaid: boolean;
+      requireVerifiedZeroPricing: boolean;
       requiredCapabilities: ModelCapability[];
       requireTools: boolean;
       contextEstimate: ContextEstimateSummary;
@@ -302,6 +311,14 @@ export class IntelligentModelRouter {
         ok: false,
         statusCode: 403,
         reason: `Paid model "${model.id}" is blocked by the server free-first pricing policy. Select a free model or use "auto".`,
+      };
+    }
+
+    if (params.requireVerifiedZeroPricing && !hasDocumentedZeroPricing(model)) {
+      return {
+        ok: false,
+        statusCode: 403,
+        reason: `Model "${model.id}" does not have documented $0.00 input and output pricing and is blocked under the $0.00 spending ceiling.`,
       };
     }
 
@@ -395,6 +412,10 @@ export class IntelligentModelRouter {
       const tierDiff = TIER_PRIORITY[a.pricingClass] - TIER_PRIORITY[b.pricingClass];
       if (tierDiff !== 0) return tierDiff;
 
+      const zeroDiff =
+        (hasDocumentedZeroPricing(b.model) ? 1 : 0) - (hasDocumentedZeroPricing(a.model) ? 1 : 0);
+      if (zeroDiff !== 0) return zeroDiff;
+
       const prefDiff = preferenceScore(b) - preferenceScore(a);
       if (prefDiff !== 0) return prefDiff;
 
@@ -453,6 +474,7 @@ export class IntelligentModelRouter {
 
     const eligibilityParams = {
       allowPaid,
+      requireVerifiedZeroPricing: input.requireVerifiedZeroPricing === true,
       requiredCapabilities,
       requireTools,
       contextEstimate,
@@ -493,6 +515,17 @@ export class IntelligentModelRouter {
           throw new RoutingError(
             `No eligible free model supports the required documented capabilities (${requiredCapabilities.join(', ')}).`,
             400,
+            { contextEstimate, taskCategory }
+          );
+        }
+
+        const zeroPricingFailures = rejectionReasons.filter((r) =>
+          r.reason.includes('$0.00 spending ceiling')
+        );
+        if (zeroPricingFailures.length > 0 && eligibilityParams.requireVerifiedZeroPricing) {
+          throw new RoutingError(
+            'No configured free model with documented $0.00 input and output pricing is currently available under the $0.00 spending ceiling. Models with missing pricing are blocked.',
+            403,
             { contextEstimate, taskCategory }
           );
         }

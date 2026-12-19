@@ -801,4 +801,150 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
     assert.match(detailHtml, /OpenCode Assistant/);
     assert.match(detailHtml, /Probing optional OpenCode workspace assistant|OpenCode Local Workspace Assistant/);
   });
+
+  it('recovers automatically across sidecar restarts, recreates stale remote sessions on 404, and reports 401 Basic Auth errors safely', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-stage6-reconnect-'));
+    const store = new JsonFileChallengeStore(tmpDir);
+    await store.init();
+    const openCodeStore = new OpenCodeWorkspaceStore(tmpDir);
+    await openCodeStore.init();
+
+    const prevKService = process.env.K_SERVICE;
+    process.env.K_SERVICE = 'picoctf-agent-lab';
+
+    try {
+      const challenge = await store.create({
+        ownerId: 'alice',
+        title: 'Sidecar Recovery Check',
+        category: 'Reverse Engineering',
+        difficulty: 'medium',
+        points: 200,
+        description: 'Test sidecar restart and Basic Auth diagnostics.',
+      });
+      const auth = { authenticated: true, ownerId: 'alice', via: 'bearer-token' as const };
+
+      // 1. 401 Basic Auth rejection on sidecar reports clear diagnostic without leaking password
+      const secretPass = 'super-secret-sidecar-pass-999';
+      const authRejectService = new OpenCodeService({
+        store,
+        openCodeStore,
+        enabled: true,
+        serverUrl: 'http://127.0.0.1:4096',
+        password: secretPass,
+        retryDelayMs: 0,
+        fetchFn: async () => new Response('Unauthorized', { status: 401 }),
+      });
+
+      const authErrHealth = await authRejectService.getHealthStatus(true);
+      assert.equal(authErrHealth.available, false);
+      assert.equal(authErrHealth.runtimeEnvironment, 'cloud-run');
+      assert.match(authErrHealth.reason, /OPENCODE_PASSWORD/i);
+      assert.match(authErrHealth.reason, /HTTP Basic Authentication/i);
+      assert.doesNotMatch(authErrHealth.reason, new RegExp(secretPass));
+
+      // 2. Startup delay / negative cache recovery + 503 transient restart + 404 stale session recreation
+      let sidecarHealthy = false;
+      let createSessionCount = 0;
+      let messageAttempts = 0;
+      let capturedBasicHeader = '';
+
+      const recoveringService = new OpenCodeService({
+        store,
+        openCodeStore,
+        enabled: true,
+        serverUrl: 'http://127.0.0.1:4096',
+        password: secretPass,
+        retryDelayMs: 0,
+        fetchFn: async (input, init) => {
+          const url = String(input);
+          const headers = new Headers(init?.headers);
+          capturedBasicHeader = headers.get('Authorization') || capturedBasicHeader;
+
+          if (url.endsWith('/global/health') || url.endsWith('/health')) {
+            if (!sidecarHealthy) {
+              throw new Error('connect ECONNREFUSED 127.0.0.1:4096');
+            }
+            return new Response(JSON.stringify({ healthy: true, version: '2.5.1' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+
+          if (url.includes('/session?') && init?.method === 'POST') {
+            createSessionCount += 1;
+            return new Response(JSON.stringify({ id: `oc_remote_${createSessionCount}` }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+
+          if (url.includes('/message') && init?.method === 'POST') {
+            messageAttempts += 1;
+            // First message call hits transient 503 during sidecar restart, then succeeds
+            if (messageAttempts === 1) {
+              return new Response('Service Unavailable', { status: 503 });
+            }
+            // Third message call hits 404 because sidecar restarted and dropped remoteSessionId oc_remote_1
+            if (url.includes('/oc_remote_1/message') && messageAttempts === 3) {
+              return new Response('Session not found', { status: 404 });
+            }
+            return new Response(
+              JSON.stringify({
+                model: 'opencode-sidecar',
+                parts: [{ type: 'text', text: `Recovered reply #${messageAttempts}` }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      // Initially unreachable (caches available: false)
+      const initialHealth = await recoveringService.getHealthStatus(true);
+      assert.equal(initialHealth.available, false);
+
+      // Sidecar finishes starting: createSession immediately recovers without waiting 15s cache TTL
+      sidecarHealthy = true;
+      const session = await recoveringService.createSession({
+        challengeId: challenge.id,
+        auth,
+      });
+      assert.equal(session.status, 'active');
+      assert.equal(session.remoteSessionId, 'oc_remote_1');
+
+      const healthAfterRecovery = await recoveringService.getHealthStatus(false);
+      assert.equal(healthAfterRecovery.available, true);
+      assert.match(healthAfterRecovery.reason, /Cloud Run OpenCode sidecar/i);
+      assert.equal(
+        capturedBasicHeader,
+        `Basic ${Buffer.from(`opencode:${secretPass}`).toString('base64')}`
+      );
+
+      // Message 1: experiences transient 503 and retries automatically
+      const msg1 = await recoveringService.sendMessage({
+        challengeId: challenge.id,
+        sessionId: session.sessionId,
+        auth,
+        prompt: 'Inspect workspace',
+      });
+      assert.match(msg1.assistantMessage.content, /Recovered reply #2/);
+
+      // Message 2: stale oc_remote_1 returns 404 after sidecar restart -> recreates oc_remote_2 & succeeds
+      const msg2 = await recoveringService.sendMessage({
+        challengeId: challenge.id,
+        sessionId: session.sessionId,
+        auth,
+        prompt: 'Continue after restart',
+      });
+      assert.match(msg2.assistantMessage.content, /Recovered reply #4/);
+      assert.equal(msg2.session.remoteSessionId, 'oc_remote_2');
+      assert.equal(createSessionCount, 2);
+    } finally {
+      if (prevKService === undefined) delete process.env.K_SERVICE;
+      else process.env.K_SERVICE = prevKService;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

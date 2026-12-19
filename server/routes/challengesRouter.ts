@@ -26,6 +26,7 @@ import {
   type DnsLookupFn,
 } from '../terminal/networkPolicy.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
+import type { ChallengeSolveService } from '../services/ChallengeSolveService.js';
 
 export interface ChallengesRouterCleanupDeps {
   stage5Store?: Stage5WorkspaceStore;
@@ -34,6 +35,7 @@ export interface ChallengesRouterCleanupDeps {
   terminalService?: SandboxTerminalService;
   openCodeStore?: OpenCodeWorkspaceStore;
   detectionService?: ChallengeInstanceDetectionService;
+  solveService?: ChallengeSolveService;
   dnsLookup?: DnsLookupFn;
 }
 
@@ -581,6 +583,8 @@ export function createChallengesRouter(
     const deletedRunIds = cleanupDeps.runManager
       ? await cleanupDeps.runManager.deleteByChallenge(challengeId, auth.ownerId)
       : [];
+
+    cleanupDeps.solveService?.deleteByChallenge(challengeId, auth.ownerId);
 
     await Promise.all([
       cleanupDeps.stage5Store?.deleteRecord(auth.ownerId, challengeId),

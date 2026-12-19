@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { TerminalHistoryEntry } from '../../shared/types.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from '../storage/jsonFilePersistence.js';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_HISTORY_ENTRIES = 200;
@@ -35,6 +40,7 @@ export class TerminalHistoryStore {
 
   public async init(): Promise<void> {
     await fs.mkdir(this.historyDir, { recursive: true });
+    await cleanupOrphanedTempFiles(this.historyDir);
   }
 
   public async list(challengeId: string, ownerId?: string): Promise<TerminalHistoryEntry[]> {
@@ -62,9 +68,7 @@ export class TerminalHistoryStore {
       const current = await this.readRaw(entry.challengeId);
       const updated = [...current, record].slice(-MAX_HISTORY_ENTRIES);
       const filePath = this.resolveHistoryPath(entry.challengeId);
-      const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.writeFile(tmpPath, JSON.stringify(updated, null, 2), 'utf-8');
-      await fs.rename(tmpPath, filePath);
+      await writeJsonFileSafe(filePath, updated);
     });
     this.writeQueue = next.catch(() => {});
     await next;
@@ -89,13 +93,8 @@ export class TerminalHistoryStore {
       return [];
     }
     const filePath = this.resolveHistoryPath(challengeId);
-    try {
-      const raw = await fs.readFile(filePath, 'utf-8');
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? (parsed as StoredHistoryEntry[]) : [];
-    } catch {
-      return [];
-    }
+    const { items } = await readJsonArraySafe<StoredHistoryEntry>(filePath);
+    return items;
   }
 
   private resolveHistoryPath(challengeId: string): string {

@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -10,6 +9,11 @@ import type {
   ModelUsageRecord,
   ModelUsageStore,
 } from '../interfaces/orchestration.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from '../storage/jsonFilePersistence.js';
 
 const MAX_USAGE_RECORDS = 1_500;
 
@@ -28,6 +32,19 @@ export interface CostEstimationResult {
   pricingDocumented: boolean;
 }
 
+export function hasDocumentedZeroPricing(model: PublicModelDescriptor): boolean {
+  const promptRate = model.pricing?.promptPerMillionUsd;
+  const completionRate = model.pricing?.completionPerMillionUsd;
+  return (
+    typeof promptRate === 'number' &&
+    Number.isFinite(promptRate) &&
+    promptRate === 0 &&
+    typeof completionRate === 'number' &&
+    Number.isFinite(completionRate) &&
+    completionRate === 0
+  );
+}
+
 export function calculateUsageCosts(input: CostEstimationInput): CostEstimationResult {
   const providerReportedCostUsd =
     typeof input.providerReportedCostUsd === 'number' &&
@@ -36,7 +53,7 @@ export function calculateUsageCosts(input: CostEstimationInput): CostEstimationR
       ? Number(input.providerReportedCostUsd.toFixed(8))
       : null;
 
-  if (input.pricingClass === 'free' || input.model.isFree === true) {
+  if (hasDocumentedZeroPricing(input.model)) {
     return {
       providerReportedCostUsd,
       estimatedCostUsd: 0,
@@ -112,15 +129,14 @@ export class ModelUsageLedger implements ModelUsageStore {
 
   public async init(): Promise<void> {
     await fs.mkdir(this.usageDir, { recursive: true });
+    await cleanupOrphanedTempFiles(this.usageDir, 'usage.json.');
     await this.enqueueWrite(async () => {
-      const { records, corrupted } = await this.readAllSafe();
+      const { records, exists, corrupted } = await this.readAllSafe();
       if (corrupted) {
         await this.writeAll(records);
         return;
       }
-      try {
-        await fs.access(this.dbFilePath);
-      } catch {
+      if (!exists) {
         await this.writeAll([]);
       }
     });
@@ -261,6 +277,8 @@ export class ModelUsageLedger implements ModelUsageStore {
     runId: string;
     maxModelCallsPerRun: number;
     maxUsdBudgetPerRun: number | null;
+    isZeroCostCall?: boolean;
+    allowPaidTiers?: boolean;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
     const rows = await this.listRunRecords(params.runId);
     if (rows.length >= params.maxModelCallsPerRun) {
@@ -275,6 +293,34 @@ export class ModelUsageLedger implements ModelUsageStore {
         const val = r.providerReportedCostUsd ?? r.estimatedCostUsd ?? 0;
         return sum + val;
       }, 0);
+
+      if (params.maxUsdBudgetPerRun === 0) {
+        if (currentUsd > 0) {
+          return {
+            ok: false,
+            reason: `Configured run spending ceiling ($0.0000 USD) exceeded (recorded $${currentUsd.toFixed(4)} USD).`,
+          };
+        }
+        if (params.isZeroCostCall === true) {
+          return { ok: true };
+        }
+        if (params.isZeroCostCall === false) {
+          return {
+            ok: false,
+            reason:
+              'Configured run spending ceiling ($0.0000 USD) only permits verified free models with documented $0.00 input and output pricing.',
+          };
+        }
+        if (params.allowPaidTiers === true) {
+          return {
+            ok: false,
+            reason:
+              'Configured run spending ceiling ($0.0000 USD) blocks paid-tier model execution. Increase MAX_USD_BUDGET_PER_RUN or use Free-Only mode.',
+          };
+        }
+        return { ok: true };
+      }
+
       if (currentUsd >= params.maxUsdBudgetPerRun) {
         return {
           ok: false,
@@ -309,29 +355,21 @@ export class ModelUsageLedger implements ModelUsageStore {
     return removed;
   }
 
-  private async readAllSafe(): Promise<{ records: ModelUsageRecord[]; corrupted: boolean }> {
-    try {
-      const raw = await fs.readFile(this.dbFilePath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { records: [], corrupted: true };
-      }
-      const valid = parsed.filter(isValidUsageRecord);
-      return { records: valid, corrupted: valid.length !== parsed.length };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'ENOENT') {
-        return { records: [], corrupted: false };
-      }
-      return { records: [], corrupted: true };
-    }
+  private async readAllSafe(): Promise<{
+    records: ModelUsageRecord[];
+    exists: boolean;
+    corrupted: boolean;
+  }> {
+    const result = await readJsonArraySafe<ModelUsageRecord>(this.dbFilePath, isValidUsageRecord);
+    return {
+      records: result.items,
+      exists: result.exists,
+      corrupted: result.corrupted,
+    };
   }
 
   private async writeAll(records: ModelUsageRecord[]): Promise<void> {
-    await fs.mkdir(this.usageDir, { recursive: true });
-    const tmpPath = `${this.dbFilePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(records, null, 2), 'utf-8');
-    await fs.rename(tmpPath, this.dbFilePath);
+    await writeJsonFileSafe(this.dbFilePath, records);
   }
 
   private enqueueWrite(task: () => Promise<void>): Promise<void> {

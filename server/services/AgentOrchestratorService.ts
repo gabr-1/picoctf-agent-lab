@@ -421,6 +421,7 @@ export class AgentOrchestratorService {
           runId,
           maxModelCallsPerRun: initialRun.limits.maxModelCallsPerRun,
           maxUsdBudgetPerRun: initialRun.limits.maxUsdBudgetPerRun,
+          allowPaidTiers: initialRun.limits.allowPaidTiers,
         });
         if (!budgetCheck.ok) {
           const now = new Date().toISOString();
@@ -510,6 +511,7 @@ export class AgentOrchestratorService {
                 maxOutputTokens: execCtx.maxOutputTokens,
                 requiredCapabilities,
                 allowPaidTiers: execCtx.allowPaidTiers,
+                requireVerifiedZeroPricing: initialRun.limits.maxUsdBudgetPerRun === 0,
               });
 
               const execution = await this.router.executeWithFallback(

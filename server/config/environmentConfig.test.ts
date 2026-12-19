@@ -349,7 +349,7 @@ describe('Cloud Shell & Linux Host Environment Detection and Config Security', (
         assert.doesNotMatch(settingsHtml, new RegExp(secretOpenRouter));
 
         const appHtml = renderToStaticMarkup(React.createElement(App));
-        assert.match(appHtml, />Settings</);
+        assert.match(appHtml, />Technical Details</);
       } finally {
         await terminalSvc.shutdown();
         await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -358,4 +358,226 @@ describe('Cloud Shell & Linux Host Environment Detection and Config Security', (
       await fs.rm(tmpProject, { recursive: true, force: true });
     }
   });
+
+  it('applies agent-managed auto-assignment rules, preserves OpenCode v2.5.1 Basic Auth, leaves user secrets unfabricated, and never invents unreachable URLs', async () => {
+    const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-assign-rules-'));
+    try {
+      await fs.writeFile(path.join(tmpProject, '.gitignore'), '.env\n', 'utf-8');
+      await fs.writeFile(
+        path.join(tmpProject, '.env.example'),
+        'NODE_ENV=\nDATA_DIR=\nOPENROUTER_CACHE_TTL_MS=\nTERMINAL_DRIVER=\nEXECUTION_SERVICE_URL=\nEXECUTION_SERVICE_TOKEN=\nOPENCODE_ENABLED=\nOPENCODE_CLI_PATH=\nOPENCODE_SERVER_URL=\nOPENCODE_PASSWORD=\nOPENCODE_API_KEY=\nOPENROUTER_API_KEY=\n',
+        'utf-8'
+      );
+
+      // Case 1: Runtime with OpenCode v2.5.1 CLI + verified OpenCode daemon + verified Cloud Shell execution service
+      // Pre-existing OPENCODE_PASSWORD & OPENCODE_SERVER_URL must be preserved verbatim.
+      const existingPassword = 'existing-opencode-basic-auth-pw';
+      const existingServerUrl = 'https://opencode.example.internal:4096';
+      const execServiceUrl = 'https://cloudshell-exec.example.run.app';
+      const envCase1: NodeJS.ProcessEnv = {
+        OPENCODE_PASSWORD: existingPassword,
+        OPENCODE_SERVER_URL: existingServerUrl,
+      };
+
+      const report1 = await initializeEnvironmentConfig({
+        rootDir: tmpProject,
+        env: envCase1,
+        writeEnvFile: true,
+        hostDetectorOptions: {
+          platform: 'linux',
+          arch: 'x64',
+          env: envCase1,
+          readProcVersion: async () => 'Linux 6.1.0-cloud',
+          readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+          checkPathExists: async (p) => p === '/google/devshell',
+          probeBinary: async () => true,
+        },
+        probes: {
+          probeOpenCode: async ({ existingServerUrl: passedUrl, password }) => {
+            assert.equal(passedUrl, existingServerUrl);
+            assert.equal(password, existingPassword);
+            return {
+              cliPath: '/usr/local/bin/opencode',
+              cliVersion: '2.5.1',
+              cliExecutableValid: true,
+              serverUrl: existingServerUrl,
+              serverHealthy: true,
+              serverVersion: '2.5.1',
+            };
+          },
+          probeExecutionService: async () => ({
+            serviceUrl: execServiceUrl,
+            report: {
+              state: 'CONNECTED',
+              configured: true,
+              serviceUrl: execServiceUrl,
+              driver: 'cloud-shell-process',
+              driverDisplayName: 'Google Cloud Shell Linux Process',
+              executesRealLinuxProcesses: true,
+              runtimeOs: 'Debian GNU/Linux 12',
+              platform: 'linux',
+              arch: 'x64',
+              nodeVersion: process.version,
+              isCloudShell: true,
+              isContainer: false,
+              networkMode: 'offline',
+              tools: [],
+              isolation: {
+                level: 'workspace-confined-process',
+                osSandboxed: false,
+                ptySupported: false,
+                summary: 'Connected',
+                enforcedControls: [],
+                limitations: [],
+              },
+              statusDetail: 'Connected & verified',
+              lastCheckedAt: new Date().toISOString(),
+              latencyMs: 12,
+              testExecutionOk: true,
+            },
+          }),
+        },
+      });
+
+      assert.equal(report1.valid, true);
+      assert.equal(envCase1.NODE_ENV, 'development');
+      assert.equal(envCase1.DATA_DIR, './data');
+      assert.equal(envCase1.OPENROUTER_CACHE_TTL_MS, '300000');
+      assert.equal(envCase1.OPENCODE_CLI_PATH, '/usr/local/bin/opencode');
+      assert.equal(envCase1.OPENCODE_SERVER_URL, existingServerUrl);
+      assert.equal(envCase1.OPENCODE_ENABLED, 'true');
+      assert.equal(envCase1.OPENCODE_PASSWORD, existingPassword);
+      assert.equal(envCase1.EXECUTION_SERVICE_URL, execServiceUrl);
+      assert.equal(envCase1.TERMINAL_DRIVER, 'remote-sandbox');
+
+      // Secrets must never be fabricated
+      assert.equal(envCase1.OPENCODE_API_KEY, undefined);
+      assert.equal(envCase1.OPENROUTER_API_KEY, undefined);
+      assert.equal(envCase1.EXECUTION_SERVICE_TOKEN, undefined);
+
+      // Existing OPENCODE_PASSWORD must remain untouched in .env and never leaked in report JSON
+      const diskEnv = parseDotEnv(await fs.readFile(path.join(tmpProject, '.env'), 'utf-8'));
+      assert.equal(diskEnv.NODE_ENV, 'development');
+      assert.equal(diskEnv.OPENCODE_CLI_PATH, '/usr/local/bin/opencode');
+      assert.equal(diskEnv.OPENCODE_SERVER_URL, existingServerUrl);
+      assert.equal(diskEnv.OPENCODE_ENABLED, 'true');
+      assert.equal(diskEnv.EXECUTION_SERVICE_URL, execServiceUrl);
+      assert.equal(diskEnv.TERMINAL_DRIVER, 'remote-sandbox');
+      assert.equal(diskEnv.OPENCODE_PASSWORD ?? '', '');
+      assert.equal(diskEnv.OPENROUTER_API_KEY ?? '', '');
+      assert.equal(diskEnv.OPENCODE_API_KEY ?? '', '');
+      assert.equal(diskEnv.EXECUTION_SERVICE_TOKEN ?? '', '');
+
+      const serialized1 = JSON.stringify(report1);
+      assert.doesNotMatch(serialized1, new RegExp(existingPassword));
+
+      const nodeEnvVar = report1.variables.find((v) => v.key === 'NODE_ENV');
+      assert.equal(nodeEnvVar?.assignmentPolicy, 'agent_managed');
+      assert.equal(nodeEnvVar?.status, 'automatically_configured');
+      assert.equal(nodeEnvVar?.displayValue, 'development');
+
+      const pwVar = report1.variables.find((v) => v.key === 'OPENCODE_PASSWORD');
+      assert.equal(pwVar?.assignmentPolicy, 'user_managed');
+      assert.equal(pwVar?.status, 'detected');
+      assert.equal(pwVar?.displayValue, SECRET_MASK);
+
+      const apiKeyVar = report1.variables.find((v) => v.key === 'OPENCODE_API_KEY');
+      assert.equal(apiKeyVar?.assignmentPolicy, 'user_managed');
+      assert.equal(apiKeyVar?.displayValue, null);
+      assert.equal(apiKeyVar?.isSecret, true);
+
+      // Re-running initialization when OPENCODE_PASSWORD is already saved in .env preserves it
+      await fs.writeFile(
+        path.join(tmpProject, '.env'),
+        `NODE_ENV=development\nOPENCODE_PASSWORD=${existingPassword}\nOPENCODE_SERVER_URL=${existingServerUrl}\n`,
+        'utf-8'
+      );
+      const envRerun: NodeJS.ProcessEnv = {};
+      await initializeEnvironmentConfig({
+        rootDir: tmpProject,
+        env: envRerun,
+        writeEnvFile: true,
+        hostDetectorOptions: {
+          platform: 'linux',
+          env: envRerun,
+          readProcVersion: async () => 'Linux 6.1',
+          readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+          probeBinary: async () => true,
+        },
+        probes: {
+          probeOpenCode: async () => ({}),
+          probeExecutionService: async () => ({}),
+        },
+      });
+      const diskEnvAfter = parseDotEnv(await fs.readFile(path.join(tmpProject, '.env'), 'utf-8'));
+      assert.equal(diskEnvAfter.OPENCODE_PASSWORD, existingPassword);
+      assert.equal(diskEnvAfter.OPENCODE_SERVER_URL, existingServerUrl);
+
+      // Case 2: Runtime without OpenCode or Execution Service NEVER invents URLs or paths
+      const tmpUnavailable = await fs.mkdtemp(path.join(os.tmpdir(), 'picoctf-no-svc-'));
+      try {
+        await fs.writeFile(path.join(tmpUnavailable, '.gitignore'), '.env\n', 'utf-8');
+        const envUnavailable: NodeJS.ProcessEnv = {
+          K_SERVICE: 'ais-dev-preview-abc',
+        };
+        const reportUnavail = await initializeEnvironmentConfig({
+          rootDir: tmpUnavailable,
+          env: envUnavailable,
+          writeEnvFile: false,
+          hostDetectorOptions: {
+            platform: 'linux',
+            env: envUnavailable,
+            readProcVersion: async () => 'Linux 4.4.0-gvisor',
+            readOsRelease: async () => 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+            probeBinary: async () => false,
+          },
+          probes: {
+            probeOpenCode: async () => ({}),
+            probeExecutionService: async () => ({}),
+          },
+        });
+
+        assert.equal(envUnavailable.NODE_ENV, 'development');
+        assert.equal(envUnavailable.TERMINAL_DRIVER, 'linux-process');
+        assert.equal(envUnavailable.OPENCODE_ENABLED, 'false');
+        assert.equal(envUnavailable.OPENCODE_CLI_PATH, undefined);
+        assert.equal(envUnavailable.OPENCODE_SERVER_URL, undefined);
+        assert.equal(envUnavailable.EXECUTION_SERVICE_URL, undefined);
+
+        const execVar = reportUnavail.variables.find((v) => v.key === 'EXECUTION_SERVICE_URL');
+        assert.equal(execVar?.displayValue, null);
+        assert.match(execVar?.diagnostic ?? '', /Not auto-assigned/i);
+
+        const ocServerVar = reportUnavail.variables.find((v) => v.key === 'OPENCODE_SERVER_URL');
+        assert.equal(ocServerVar?.displayValue, null);
+        assert.match(ocServerVar?.diagnostic ?? '', /Not auto-assigned/i);
+
+        // Invalid NODE_ENV detection
+        const invalidNodeEnvReport = await validateEnvironmentConfig({
+          rootDir: tmpUnavailable,
+          env: {
+            NODE_ENV: 'staging-invalid',
+            DATA_DIR: './data',
+            OPENROUTER_CACHE_TTL_MS: '300000',
+            ALLOW_PAID_MODEL_EXECUTION: 'false',
+            MAX_USD_BUDGET_PER_RUN: '0',
+            ENABLE_DOCKER_SANDBOX: 'false',
+            TERMINAL_DRIVER: 'linux-process',
+            TERMINAL_AUTH_REQUIRED: 'false',
+            TERMINAL_NETWORK_MODE: 'offline',
+            TERMINAL_COMPETITION_MODE_ENABLED: 'false',
+            TERMINAL_REQUIRE_WS_ORIGIN: 'true',
+            ALLOWED_WS_ORIGINS: 'http://localhost:3000',
+          },
+        });
+        assert.equal(invalidNodeEnvReport.valid, false);
+        assert.ok(invalidNodeEnvReport.diagnostics.some((d) => d.code === 'INVALID_NODE_ENV'));
+      } finally {
+        await fs.rm(tmpUnavailable, { recursive: true, force: true });
+      }
+    } finally {
+      await fs.rm(tmpProject, { recursive: true, force: true });
+    }
+  });
 });
+

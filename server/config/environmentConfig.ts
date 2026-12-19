@@ -1,9 +1,14 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   EnvConfigVariableReport,
   EnvVarConfigStatus,
+  ExecutionHostReport,
   HostEnvironmentReport,
   SystemConfigDiagnostic,
   SystemConfigurationReport,
@@ -12,6 +17,7 @@ import type {
   TerminalSecuritySettingsSummary,
   TerminalToolsSummary,
 } from '../../shared/types.js';
+import { RemoteExecutionClient } from '../execution/RemoteExecutionClient.js';
 import {
   parseAuthorizedTargetsEnv,
   validateCompetitionTarget,
@@ -27,12 +33,15 @@ import {
   type HostDetectorOptions,
 } from './hostEnvironmentDetector.js';
 
+const execFileAsync = promisify(execFile);
+
 export const SECRET_MASK = '[CONFIGURED · HIDDEN]';
 
 const SECRET_KEYS = new Set([
   'OPENROUTER_API_KEY',
   'TERMINAL_ACCESS_TOKEN',
   'OPENCODE_PASSWORD',
+  'OPENCODE_API_KEY',
   'MODEL_PROVIDER_CONFIG',
   'GEMINI_API_KEY',
   'EXECUTION_SERVICE_TOKEN',
@@ -42,9 +51,41 @@ export function isSecretEnvKey(key: string): boolean {
   return SECRET_KEYS.has(key) || key.startsWith('PROVIDER_API_KEY_');
 }
 
+export interface OpenCodeRuntimeProbeResult {
+  cliPath?: string;
+  cliVersion?: string;
+  cliExecutableValid?: boolean;
+  serverUrl?: string;
+  serverHealthy?: boolean;
+  serverAuthRequired?: boolean;
+  serverVersion?: string;
+}
+
+export interface RuntimeProbesOptions {
+  probeOpenCode?: (params: {
+    env: NodeJS.ProcessEnv;
+    existingCliPath?: string;
+    existingServerUrl?: string;
+    password?: string;
+    probeLocalDaemon?: boolean;
+  }) => Promise<OpenCodeRuntimeProbeResult>;
+  probeExecutionService?: (params: {
+    env: NodeJS.ProcessEnv;
+    existingUrl?: string;
+    token?: string;
+    iamAuth?: boolean;
+    probeLocalSidecar?: boolean;
+  }) => Promise<{ serviceUrl?: string; report?: ExecutionHostReport }>;
+}
+
 const sourceTrackingByRoot = new Map<
   string,
-  { autoConfiguredKeys: Set<string>; generatedKeys: Set<string> }
+  {
+    autoConfiguredKeys: Set<string>;
+    generatedKeys: Set<string>;
+    openCodeProbe?: OpenCodeRuntimeProbeResult;
+    executionHost?: ExecutionHostReport;
+  }
 >();
 
 export interface EnvConfigInitOptions {
@@ -55,7 +96,8 @@ export interface EnvConfigInitOptions {
   hostReportOverride?: HostEnvironmentReport;
   activeTerminalBackendOverride?: TerminalDriverKind;
   toolsSummaryOverride?: TerminalToolsSummary;
-  executionHostOverride?: import('../../shared/types.js').ExecutionHostReport;
+  executionHostOverride?: ExecutionHostReport;
+  probes?: RuntimeProbesOptions;
 }
 
 export function parseDotEnv(content: string): Record<string, string> {
@@ -368,6 +410,189 @@ async function checkEnvGitIgnored(rootDir: string): Promise<boolean> {
   }
 }
 
+const VALID_NODE_ENVS = new Set(['development', 'production', 'test']);
+
+function determineRuntimeNodeEnv(env: NodeJS.ProcessEnv): 'development' | 'production' {
+  const kService = env.K_SERVICE?.trim() ?? '';
+  const aisEnv = env.AIS_ENV?.trim() ?? '';
+  if (kService && !kService.startsWith('ais-dev-') && !aisEnv) {
+    return 'production';
+  }
+  return 'development';
+}
+
+async function checkExecutableAndVersion(
+  binPath: string
+): Promise<{ valid: boolean; version?: string }> {
+  try {
+    await fs.access(binPath, fsSync.constants.X_OK);
+  } catch {
+    return { valid: false };
+  }
+  try {
+    const { stdout } = await execFileAsync(binPath, ['--version'], {
+      timeout: 2000,
+      shell: false,
+    });
+    const firstLine = String(stdout || '').trim().split('\n')[0]?.trim();
+    return { valid: true, ...(firstLine ? { version: firstLine.slice(0, 64) } : {}) };
+  } catch {
+    return { valid: true };
+  }
+}
+
+async function defaultProbeOpenCode(params: {
+  env: NodeJS.ProcessEnv;
+  existingCliPath?: string;
+  existingServerUrl?: string;
+  password?: string;
+  probeLocalDaemon?: boolean;
+}): Promise<OpenCodeRuntimeProbeResult> {
+  const result: OpenCodeRuntimeProbeResult = {};
+
+  // 1. CLI detection (respect existing path first; never fabricate if missing)
+  const existingCli = params.existingCliPath?.trim();
+  if (existingCli) {
+    result.cliPath = existingCli;
+    const checked = await checkExecutableAndVersion(existingCli);
+    result.cliExecutableValid = checked.valid;
+    if (checked.version) result.cliVersion = checked.version;
+  } else {
+    const candidates: string[] = [];
+    try {
+      const { stdout } = await execFileAsync('which', ['opencode'], {
+        timeout: 1500,
+        shell: false,
+      });
+      const whichPath = String(stdout || '').trim().split('\n')[0]?.trim();
+      if (whichPath) candidates.push(whichPath);
+    } catch {
+      // Not in PATH
+    }
+    const homeDir = params.env.HOME || os.homedir();
+    candidates.push(
+      '/usr/local/bin/opencode',
+      '/usr/bin/opencode',
+      path.join(homeDir, '.opencode', 'bin', 'opencode'),
+      path.join(homeDir, '.local', 'bin', 'opencode'),
+      path.join(homeDir, '.npm-global', 'bin', 'opencode')
+    );
+
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      const checked = await checkExecutableAndVersion(candidate);
+      if (checked.valid) {
+        result.cliPath = candidate;
+        result.cliExecutableValid = true;
+        if (checked.version) result.cliVersion = checked.version;
+        break;
+      }
+    }
+  }
+
+  // 2. HTTP Server detection (respect existing valid URL; only probe localhost daemon in live runtime, never invent URLs)
+  const existingUrl = params.existingServerUrl?.trim().replace(/\/+$/, '');
+  const urlToProbe =
+    existingUrl && isValidHttpUrl(existingUrl)
+      ? existingUrl
+      : !existingUrl && params.probeLocalDaemon
+        ? 'http://127.0.0.1:4096'
+        : '';
+
+  if (urlToProbe) {
+    if (existingUrl) {
+      result.serverUrl = existingUrl;
+    }
+    const headers: Record<string, string> = {};
+    if (params.password?.trim()) {
+      headers.Authorization = `Basic ${Buffer.from(`opencode:${params.password.trim()}`).toString('base64')}`;
+    }
+    for (const healthPath of ['/global/health', '/health']) {
+      try {
+        const res = await fetch(`${urlToProbe}${healthPath}`, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(900),
+        });
+        if (res.ok) {
+          result.serverUrl = urlToProbe;
+          result.serverHealthy = true;
+          try {
+            const json = (await res.json()) as { version?: unknown };
+            if (typeof json.version === 'string' && json.version.trim()) {
+              result.serverVersion = json.version.trim();
+            }
+          } catch {
+            // Non-JSON 200 OK still indicates reachable OpenCode server
+          }
+          break;
+        }
+        if (res.status === 401) {
+          const wwwAuth = res.headers.get('www-authenticate') ?? '';
+          if (existingUrl || /opencode|basic/i.test(wwwAuth)) {
+            result.serverUrl = urlToProbe;
+            result.serverHealthy = false;
+            result.serverAuthRequired = true;
+          }
+          break;
+        }
+      } catch {
+        // Unreachable
+      }
+    }
+  }
+
+  return result;
+}
+
+async function defaultProbeExecutionService(params: {
+  env: NodeJS.ProcessEnv;
+  existingUrl?: string;
+  token?: string;
+  iamAuth?: boolean;
+  probeLocalSidecar?: boolean;
+}): Promise<{ serviceUrl?: string; report?: ExecutionHostReport }> {
+  const existingUrl = params.existingUrl?.trim().replace(/\/+$/, '');
+  if (existingUrl) {
+    if (!isValidHttpUrl(existingUrl)) {
+      return { serviceUrl: existingUrl };
+    }
+    const client = new RemoteExecutionClient({
+      serviceUrl: existingUrl,
+      token: params.token,
+      iamAuth: params.iamAuth,
+      timeoutMs: 2500,
+    });
+    const report = await client.checkConnection();
+    return { serviceUrl: existingUrl, report };
+  }
+
+  if (!params.probeLocalSidecar) {
+    return {};
+  }
+
+  const sidecarPort = params.env.EXECUTION_SERVICE_PORT?.trim() || '5000';
+  const candidateUrl = `http://127.0.0.1:${sidecarPort}`;
+  try {
+    const client = new RemoteExecutionClient({
+      serviceUrl: candidateUrl,
+      token: params.token,
+      iamAuth: params.iamAuth,
+      timeoutMs: 1200,
+    });
+    const report = await client.checkConnection();
+    // Only auto-assign EXECUTION_SERVICE_URL when authenticated health + approved test execution genuinely confirm CONNECTED
+    if (report.state === 'CONNECTED') {
+      return { serviceUrl: candidateUrl, report };
+    }
+  } catch {
+    // Not running locally
+  }
+  return {};
+}
+
 export async function initializeEnvironmentConfig(
   options: EnvConfigInitOptions = {}
 ): Promise<SystemConfigurationReport> {
@@ -376,6 +601,7 @@ export async function initializeEnvironmentConfig(
   const writeEnvFile = options.writeEnvFile ?? true;
   const envFilePath = path.join(rootDir, '.env');
   const envExamplePath = path.join(rootDir, '.env.example');
+  const isLiveProcessEnv = options.env === undefined || options.env === process.env;
 
   // Step 1: Load existing .env if present (never overwriting pre-set process.env vars)
   let envFilePresent = false;
@@ -399,31 +625,6 @@ export async function initializeEnvironmentConfig(
     }
   }
 
-  // Step 2: Determine & validate core DATA_DIR + workspaces directory
-  if (!env.DATA_DIR || env.DATA_DIR.trim() === '') {
-    env.DATA_DIR = './data';
-  }
-  const resolvedDataDir = path.resolve(rootDir, env.DATA_DIR.trim());
-  const resolvedWorkspacesDir = path.join(resolvedDataDir, 'workspaces');
-  let dataDirWritable = true;
-  try {
-    await fs.mkdir(resolvedWorkspacesDir, { recursive: true });
-    await fs.access(resolvedWorkspacesDir);
-  } catch {
-    dataDirWritable = false;
-  }
-
-  // Step 3: Probe Google Cloud Shell / Linux host runtime environment
-  const hostEnvironment =
-    options.hostReportOverride ??
-    (await detectHostEnvironment({
-      ...options.hostDetectorOptions,
-      rootDir,
-      workspacesRoot: resolvedWorkspacesDir,
-      env,
-    }));
-
-  // Step 4: Auto-populate safe non-secret defaults & locally generated terminal token
   const generatedKeys = new Set<string>();
   const autoConfiguredKeys = new Set<string>();
 
@@ -439,15 +640,101 @@ export async function initializeEnvironmentConfig(
     }
   };
 
+  // Step 2: Determine & validate NODE_ENV and DATA_DIR + workspaces directory
+  setIfMissing('NODE_ENV', determineRuntimeNodeEnv(env));
+
+  if (!env.DATA_DIR || env.DATA_DIR.trim() === '') {
+    env.DATA_DIR = './data';
+  }
   if (!preExistingNonEmpty.has('DATA_DIR')) {
     autoConfiguredKeys.add('DATA_DIR');
   }
+  const resolvedDataDir = path.resolve(rootDir, env.DATA_DIR.trim());
+  const resolvedWorkspacesDir = path.join(resolvedDataDir, 'workspaces');
+  let dataDirWritable = true;
+  try {
+    await fs.mkdir(resolvedWorkspacesDir, { recursive: true });
+    await fs.access(resolvedWorkspacesDir, fsSync.constants.R_OK | fsSync.constants.W_OK);
+  } catch {
+    dataDirWritable = false;
+  }
+
+  // Step 3: Probe Google Cloud Shell / Linux host runtime environment
+  const hostEnvironment =
+    options.hostReportOverride ??
+    (await detectHostEnvironment({
+      ...options.hostDetectorOptions,
+      rootDir,
+      workspacesRoot: resolvedWorkspacesDir,
+      env,
+    }));
+
+  // Step 4: Probe OpenCode installation & daemon (preserving existing Basic Auth / connection settings)
+  const openCodeProbeFn = options.probes?.probeOpenCode ?? defaultProbeOpenCode;
+  const openCodeProbe = await openCodeProbeFn({
+    env,
+    existingCliPath: env.OPENCODE_CLI_PATH,
+    existingServerUrl: env.OPENCODE_SERVER_URL,
+    password: env.OPENCODE_PASSWORD,
+    probeLocalDaemon: isLiveProcessEnv,
+  });
+
+  if (!preExistingNonEmpty.has('OPENCODE_CLI_PATH') && openCodeProbe.cliPath) {
+    env.OPENCODE_CLI_PATH = openCodeProbe.cliPath;
+    autoConfiguredKeys.add('OPENCODE_CLI_PATH');
+  }
+  if (!preExistingNonEmpty.has('OPENCODE_SERVER_URL') && openCodeProbe.serverUrl) {
+    env.OPENCODE_SERVER_URL = openCodeProbe.serverUrl;
+    autoConfiguredKeys.add('OPENCODE_SERVER_URL');
+  }
+
+  const hasUsableOpenCode = Boolean(
+    (env.OPENCODE_CLI_PATH?.trim() && openCodeProbe.cliExecutableValid !== false) ||
+      (env.OPENCODE_SERVER_URL?.trim() &&
+        (openCodeProbe.serverHealthy || openCodeProbe.serverAuthRequired))
+  );
+  if (!preExistingNonEmpty.has('OPENCODE_ENABLED')) {
+    env.OPENCODE_ENABLED = hasUsableOpenCode ? 'true' : 'false';
+    autoConfiguredKeys.add('OPENCODE_ENABLED');
+  }
+
+  // Step 5: Probe separately deployed Cloud Shell / Linux Execution Service (never invent URLs)
+  let probedExecutionHost = options.executionHostOverride;
+  if (!probedExecutionHost) {
+    const hasCustomExecProbe = Boolean(options.probes?.probeExecutionService);
+    const shouldProbeExec =
+      hasCustomExecProbe ||
+      (isLiveProcessEnv && (Boolean(env.EXECUTION_SERVICE_URL?.trim()) || !options.hostReportOverride));
+
+    if (shouldProbeExec) {
+      const execProbeFn = options.probes?.probeExecutionService ?? defaultProbeExecutionService;
+      const execProbe = await execProbeFn({
+        env,
+        existingUrl: env.EXECUTION_SERVICE_URL,
+        token: env.EXECUTION_SERVICE_TOKEN?.trim() || undefined,
+        iamAuth: env.EXECUTION_SERVICE_IAM_AUTH?.trim() === 'true',
+        probeLocalSidecar: isLiveProcessEnv && !env.EXECUTION_SERVICE_URL?.trim(),
+      });
+      if (!preExistingNonEmpty.has('EXECUTION_SERVICE_URL') && execProbe.serviceUrl) {
+        env.EXECUTION_SERVICE_URL = execProbe.serviceUrl;
+        autoConfiguredKeys.add('EXECUTION_SERVICE_URL');
+      }
+      if (execProbe.report) {
+        probedExecutionHost = execProbe.report;
+      }
+    }
+  }
+
+  // Step 6: Auto-populate safe non-secret defaults & locally generated terminal token
   setIfMissing('OPENROUTER_CACHE_TTL_MS', '300000');
   setIfMissing('ALLOW_PAID_MODEL_EXECUTION', 'false');
   setIfMissing('MAX_USD_BUDGET_PER_RUN', '0');
   setIfMissing('ENABLE_DOCKER_SANDBOX', 'false');
 
-  const autoDriver: TerminalDriverKind = hostEnvironment.recommendedDriver;
+  const autoDriver: TerminalDriverKind =
+    probedExecutionHost?.state === 'CONNECTED'
+      ? 'remote-sandbox'
+      : hostEnvironment.recommendedDriver;
   if (
     !env.TERMINAL_DRIVER ||
     env.TERMINAL_DRIVER.trim() === '' ||
@@ -465,11 +752,12 @@ export async function initializeEnvironmentConfig(
   const isProd = env.NODE_ENV?.trim() === 'production';
   setIfMissing('TERMINAL_AUTH_REQUIRED', isProd ? 'true' : 'false');
   setIfMissing('TERMINAL_ACCESS_TOKEN', crypto.randomBytes(32).toString('hex'), true);
-  setIfMissing('OPENCODE_ENABLED', 'false');
 
-  // Step 5: Persist safe auto-configured values and generated token to .env (0600, gitignored)
+  // Step 7: Persist safe non-secret auto-configured values and local terminal token to .env (0600, gitignored)
+  // User-managed secrets (OPENCODE_PASSWORD, OPENCODE_API_KEY, OPENROUTER_API_KEY, EXECUTION_SERVICE_TOKEN) are NEVER fabricated.
   if (writeEnvFile) {
     const entriesToPersist: Array<{ key: string; value: string; overwriteIfAuto?: boolean }> = [
+      { key: 'NODE_ENV', value: env.NODE_ENV ?? 'development' },
       { key: 'DATA_DIR', value: env.DATA_DIR ?? './data' },
       { key: 'OPENROUTER_CACHE_TTL_MS', value: env.OPENROUTER_CACHE_TTL_MS ?? '300000' },
       { key: 'ALLOW_PAID_MODEL_EXECUTION', value: env.ALLOW_PAID_MODEL_EXECUTION ?? 'false' },
@@ -487,6 +775,15 @@ export async function initializeEnvironmentConfig(
       { key: 'TERMINAL_ALLOWED_TARGETS', value: env.TERMINAL_ALLOWED_TARGETS ?? '' },
       { key: 'ALLOWED_WS_ORIGINS', value: env.ALLOWED_WS_ORIGINS ?? computeDefaultAllowedOrigins(env) },
       { key: 'OPENCODE_ENABLED', value: env.OPENCODE_ENABLED ?? 'false' },
+      ...(env.OPENCODE_CLI_PATH?.trim()
+        ? [{ key: 'OPENCODE_CLI_PATH', value: env.OPENCODE_CLI_PATH.trim() }]
+        : []),
+      ...(env.OPENCODE_SERVER_URL?.trim()
+        ? [{ key: 'OPENCODE_SERVER_URL', value: env.OPENCODE_SERVER_URL.trim() }]
+        : []),
+      ...(env.EXECUTION_SERVICE_URL?.trim()
+        ? [{ key: 'EXECUTION_SERVICE_URL', value: env.EXECUTION_SERVICE_URL.trim() }]
+        : []),
     ];
 
     try {
@@ -497,7 +794,12 @@ export async function initializeEnvironmentConfig(
     }
   }
 
-  sourceTrackingByRoot.set(rootDir, { autoConfiguredKeys, generatedKeys });
+  sourceTrackingByRoot.set(rootDir, {
+    autoConfiguredKeys,
+    generatedKeys,
+    openCodeProbe,
+    executionHost: probedExecutionHost,
+  });
 
   return buildConfigurationReport({
     rootDir,
@@ -509,9 +811,10 @@ export async function initializeEnvironmentConfig(
     hostEnvironment,
     autoConfiguredKeys,
     generatedKeys,
+    openCodeProbe,
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
     toolsSummaryOverride: options.toolsSummaryOverride,
-    executionHostOverride: options.executionHostOverride,
+    executionHostOverride: probedExecutionHost,
   });
 }
 
@@ -533,7 +836,7 @@ export async function validateEnvironmentConfig(
   const resolvedWorkspacesDir = path.join(path.resolve(rootDir, dataDirRaw), 'workspaces');
   let dataDirWritable = true;
   try {
-    await fs.access(resolvedWorkspacesDir);
+    await fs.access(resolvedWorkspacesDir, fsSync.constants.R_OK | fsSync.constants.W_OK);
   } catch {
     dataDirWritable = false;
   }
@@ -559,9 +862,10 @@ export async function validateEnvironmentConfig(
     hostEnvironment,
     autoConfiguredKeys: tracked?.autoConfiguredKeys ?? new Set(),
     generatedKeys: tracked?.generatedKeys ?? new Set(),
+    openCodeProbe: tracked?.openCodeProbe,
     activeTerminalBackendOverride: options.activeTerminalBackendOverride,
     toolsSummaryOverride: options.toolsSummaryOverride,
-    executionHostOverride: options.executionHostOverride,
+    executionHostOverride: options.executionHostOverride ?? tracked?.executionHost,
   });
 }
 
@@ -575,9 +879,10 @@ async function buildConfigurationReport(params: {
   hostEnvironment: HostEnvironmentReport;
   autoConfiguredKeys: Set<string>;
   generatedKeys: Set<string>;
+  openCodeProbe?: OpenCodeRuntimeProbeResult;
   activeTerminalBackendOverride?: TerminalDriverKind;
   toolsSummaryOverride?: TerminalToolsSummary;
-  executionHostOverride?: import('../../shared/types.js').ExecutionHostReport;
+  executionHostOverride?: ExecutionHostReport;
 }): Promise<SystemConfigurationReport> {
   const { env, hostEnvironment, autoConfiguredKeys, generatedKeys } = params;
   const envGitIgnored = await checkEnvGitIgnored(params.rootDir);
@@ -590,19 +895,21 @@ async function buildConfigurationReport(params: {
 
   let activeTerminalBackend: TerminalDriverKind =
     params.activeTerminalBackendOverride ??
-    (rawDriver === 'cloud-shell-process' && isLinuxHost
-      ? 'cloud-shell-process'
-      : rawDriver === 'linux-process' && isLinuxHost
-        ? 'linux-process'
-        : rawDriver === 'container' && dockerEnabled
-          ? 'container-docker'
-          : rawDriver === 'preview-sandbox' || rawDriver === 'preview'
-            ? 'preview-sandbox'
-            : !rawDriver || rawDriver === 'auto'
-              ? hostEnvironment.recommendedDriver
-              : isLinuxHost
+    (rawDriver === 'remote-sandbox' && params.executionHostOverride?.state === 'CONNECTED'
+      ? 'remote-sandbox'
+      : rawDriver === 'cloud-shell-process' && isLinuxHost
+        ? 'cloud-shell-process'
+        : rawDriver === 'linux-process' && isLinuxHost
+          ? 'linux-process'
+          : rawDriver === 'container' && dockerEnabled
+            ? 'container-docker'
+            : rawDriver === 'preview-sandbox' || rawDriver === 'preview'
+              ? 'preview-sandbox'
+              : !rawDriver || rawDriver === 'auto'
                 ? hostEnvironment.recommendedDriver
-                : 'preview-sandbox');
+                : isLinuxHost
+                  ? hostEnvironment.recommendedDriver
+                  : 'preview-sandbox');
 
   if (params.activeTerminalBackendOverride) {
     activeTerminalBackend = params.activeTerminalBackendOverride;
@@ -621,7 +928,34 @@ async function buildConfigurationReport(params: {
     return 'existing_env';
   };
 
-  // 1. DATA_DIR
+  // 0. NODE_ENV (agent-managed)
+  const nodeEnvVal = env.NODE_ENV?.trim() ?? '';
+  const nodeEnvValid = VALID_NODE_ENVS.has(nodeEnvVal);
+  variables.push({
+    key: 'NODE_ENV',
+    category: 'core',
+    status: nodeEnvValid ? 'automatically_configured' : 'invalid_configuration',
+    required: true,
+    isSecret: false,
+    hasValue: Boolean(nodeEnvVal),
+    displayValue: nodeEnvVal || null,
+    assignmentPolicy: 'agent_managed',
+    source: sourceFor('NODE_ENV'),
+    description: 'Node.js runtime mode (development, production, or test), determined from deployment environment.',
+    ...(!nodeEnvValid
+      ? { diagnostic: `Invalid NODE_ENV "${nodeEnvVal}". Expected development, production, or test.` }
+      : {}),
+  });
+  if (!nodeEnvValid) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'INVALID_NODE_ENV',
+      message: `NODE_ENV "${nodeEnvVal}" is invalid. Expected development, production, or test.`,
+      keys: ['NODE_ENV'],
+    });
+  }
+
+  // 1. DATA_DIR (agent-managed)
   const dataDirVal = env.DATA_DIR?.trim() ?? '';
   variables.push({
     key: 'DATA_DIR',
@@ -631,6 +965,7 @@ async function buildConfigurationReport(params: {
     isSecret: false,
     hasValue: Boolean(dataDirVal),
     displayValue: dataDirVal || null,
+    assignmentPolicy: 'agent_managed',
     source: sourceFor('DATA_DIR'),
     description: 'Local filesystem directory for challenges, staged workspace artifacts, and terminal history.',
     ...(!params.dataDirWritable
@@ -646,7 +981,7 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 2. OPENROUTER_API_KEY
+  // 2. OPENROUTER_API_KEY (user-managed secret)
   const hasOpenRouterKey = Boolean(env.OPENROUTER_API_KEY?.trim());
   variables.push({
     key: 'OPENROUTER_API_KEY',
@@ -656,12 +991,13 @@ async function buildConfigurationReport(params: {
     isSecret: true,
     hasValue: hasOpenRouterKey,
     displayValue: hasOpenRouterKey ? SECRET_MASK : null,
+    assignmentPolicy: 'user_managed',
     source: hasOpenRouterKey ? 'existing_env' : 'user_input_required',
-    description: 'Optional OpenRouter API key for free/live AI model execution and catalogue discovery.',
+    description: 'User-provisioned OpenRouter API key when OpenRouter models are selected.',
     ...(!hasOpenRouterKey
       ? {
           diagnostic:
-            'Not set. Deterministic investigation tools continue working; provide your key in Settings or .env to unlock OpenRouter AI models.',
+            'Left for user provisioning. Deterministic investigation tools continue working; supply your key in Settings or .env when selecting OpenRouter.',
         }
       : {}),
   });
@@ -675,7 +1011,7 @@ async function buildConfigurationReport(params: {
     });
   }
 
-  // 3. OPENROUTER_CACHE_TTL_MS
+  // 3. OPENROUTER_CACHE_TTL_MS (agent-managed)
   const ttlRaw = env.OPENROUTER_CACHE_TTL_MS?.trim();
   const ttlNum = parsePositiveInt(ttlRaw);
   const ttlValid = ttlNum !== null && ttlNum >= 1000 && ttlNum <= 86_400_000;
@@ -687,6 +1023,7 @@ async function buildConfigurationReport(params: {
     isSecret: false,
     hasValue: Boolean(ttlRaw),
     displayValue: ttlRaw ?? null,
+    assignmentPolicy: 'agent_managed',
     source: sourceFor('OPENROUTER_CACHE_TTL_MS'),
     description: 'Model catalogue cache lifetime in milliseconds (1000–86400000).',
     ...(!ttlValid ? { diagnostic: 'Must be an integer between 1000 and 86400000.' } : {}),
@@ -816,10 +1153,11 @@ async function buildConfigurationReport(params: {
       : {}),
   });
 
-  // 8. TERMINAL_DRIVER
+  // 8. TERMINAL_DRIVER (agent-managed)
   const validDrivers = new Set([
     'cloud-shell-process',
     'linux-process',
+    'remote-sandbox',
     'preview-sandbox',
     'preview',
     'container',
@@ -829,7 +1167,7 @@ async function buildConfigurationReport(params: {
   let driverDiag: string | undefined;
   if (!rawDriver || !validDrivers.has(rawDriver)) {
     driverStatus = 'invalid_configuration';
-    driverDiag = `Unsupported TERMINAL_DRIVER "${rawDriver}". Expected cloud-shell-process, linux-process, auto, container, or preview-sandbox.`;
+    driverDiag = `Unsupported TERMINAL_DRIVER "${rawDriver}". Expected cloud-shell-process, linux-process, remote-sandbox, auto, container, or preview-sandbox.`;
   } else if ((rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process') && !isLinuxHost) {
     driverStatus = 'missing_dependency';
     driverDiag = `${rawDriver} requires a Linux / Google Cloud Shell host. Falling back to ${activeTerminalBackend}.`;
@@ -839,6 +1177,10 @@ async function buildConfigurationReport(params: {
       message: driverDiag,
       keys: ['TERMINAL_DRIVER'],
     });
+  } else if (rawDriver === 'remote-sandbox' && params.executionHostOverride?.state !== 'CONNECTED') {
+    driverStatus = 'missing_dependency';
+    driverDiag =
+      'TERMINAL_DRIVER=remote-sandbox requires an authenticated, CONNECTED EXECUTION_SERVICE_URL. Falling back to host driver.';
   } else if (rawDriver === 'container' && !dockerEnabled) {
     driverStatus = 'invalid_configuration';
     driverDiag = 'TERMINAL_DRIVER=container requires ENABLE_DOCKER_SANDBOX=true.';
@@ -848,8 +1190,8 @@ async function buildConfigurationReport(params: {
       message: driverDiag,
       keys: ['TERMINAL_DRIVER', 'ENABLE_DOCKER_SANDBOX'],
     });
-  } else if (rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process') {
-    driverStatus = 'detected';
+  } else if (rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process' || rawDriver === 'remote-sandbox') {
+    driverStatus = autoConfiguredKeys.has('TERMINAL_DRIVER') ? 'automatically_configured' : 'detected';
   }
   variables.push({
     key: 'TERMINAL_DRIVER',
@@ -859,12 +1201,14 @@ async function buildConfigurationReport(params: {
     isSecret: false,
     hasValue: Boolean(rawDriver),
     displayValue: rawDriver || null,
-    source:
-      rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process'
+    assignmentPolicy: 'agent_managed',
+    source: autoConfiguredKeys.has('TERMINAL_DRIVER')
+      ? 'auto_configured'
+      : rawDriver === 'cloud-shell-process' || rawDriver === 'linux-process' || rawDriver === 'remote-sandbox'
         ? 'detected'
         : sourceFor('TERMINAL_DRIVER'),
     description:
-      'Active terminal execution backend (cloud-shell-process / linux-process on Cloud Shell & Linux, container with Docker, or preview-sandbox).',
+      'Active terminal execution backend (cloud-shell-process / linux-process on Cloud Shell & Linux, remote-sandbox with Execution Service, container with Docker, or preview-sandbox).',
     ...(driverDiag ? { diagnostic: driverDiag } : {}),
   });
 
@@ -1035,12 +1379,26 @@ async function buildConfigurationReport(params: {
 
   // 13b. Separately Deployable Linux Execution Service Variables
   const execUrl = env.EXECUTION_SERVICE_URL?.trim() ?? '';
+  const execHostReport = params.executionHostOverride;
   let execUrlStatus: EnvVarConfigStatus = 'optional_disabled';
   let execUrlDiag: string | undefined;
 
   if (execUrl) {
     if (isValidHttpUrl(execUrl)) {
-      execUrlStatus = 'detected';
+      if (execHostReport && execHostReport.state !== 'CONNECTED') {
+        execUrlStatus =
+          execHostReport.state === 'AUTHENTICATION_FAILED'
+            ? 'invalid_configuration'
+            : 'missing_dependency';
+        execUrlDiag = `Configured URL could not be verified as CONNECTED (state=${execHostReport.state}): ${execHostReport.statusDetail}`;
+      } else {
+        execUrlStatus = autoConfiguredKeys.has('EXECUTION_SERVICE_URL')
+          ? 'automatically_configured'
+          : 'detected';
+        if (execHostReport?.state === 'CONNECTED') {
+          execUrlDiag = `Authenticated health check and approved execution test verified (${execHostReport.driverDisplayName} on ${execHostReport.runtimeOs}).`;
+        }
+      }
     } else {
       execUrlStatus = 'invalid_configuration';
       execUrlDiag = 'EXECUTION_SERVICE_URL must be a valid http:// or https:// URL.';
@@ -1051,6 +1409,9 @@ async function buildConfigurationReport(params: {
         keys: ['EXECUTION_SERVICE_URL'],
       });
     }
+  } else {
+    execUrlDiag =
+      'Not auto-assigned: no separate Cloud Shell or Linux Execution Service endpoint passed an authenticated health check from this runtime (never fabricated).';
   }
 
   variables.push({
@@ -1061,25 +1422,47 @@ async function buildConfigurationReport(params: {
     isSecret: false,
     hasValue: Boolean(execUrl),
     displayValue: execUrl || null,
-    source: execUrl ? 'existing_env' : 'optional_disabled',
+    assignmentPolicy: 'agent_managed',
+    source: execUrl
+      ? autoConfiguredKeys.has('EXECUTION_SERVICE_URL')
+        ? 'auto_configured'
+        : 'existing_env'
+      : 'optional_disabled',
     description: 'URL of the separately deployed Linux execution service (e.g. Cloud Run or Cloud Shell microservice).',
     ...(execUrlDiag ? { diagnostic: execUrlDiag } : {}),
   });
 
   const execToken = env.EXECUTION_SERVICE_TOKEN?.trim() ?? '';
+  const execIamAuth = env.EXECUTION_SERVICE_IAM_AUTH?.trim() ?? '';
   variables.push({
     key: 'EXECUTION_SERVICE_TOKEN',
     category: 'security',
-    status: execToken ? 'detected' : execUrl ? 'requires_user_input' : 'optional_disabled',
+    status: execToken
+      ? 'detected'
+      : execUrl && execIamAuth.toLowerCase() !== 'true'
+        ? 'requires_user_input'
+        : 'optional_disabled',
     required: false,
     isSecret: true,
     hasValue: Boolean(execToken),
     displayValue: execToken ? SECRET_MASK : null,
-    source: execToken ? 'existing_env' : 'optional_disabled',
-    description: 'Shared secret Bearer token used to authenticate calls to the Linux execution service.',
+    assignmentPolicy: 'user_managed',
+    source: execToken
+      ? 'existing_env'
+      : execUrl && execIamAuth.toLowerCase() !== 'true'
+        ? 'user_input_required'
+        : 'optional_disabled',
+    description: 'User-provisioned Bearer token when token authentication is used for the Linux execution service.',
+    ...(!execToken
+      ? {
+          diagnostic:
+            execUrl && execIamAuth.toLowerCase() !== 'true'
+              ? 'Left for user provisioning (required when authenticating to the execution service via Bearer token instead of Cloud Run IAM).'
+              : 'Left for user provisioning when token authentication is used.',
+        }
+      : {}),
   });
 
-  const execIamAuth = env.EXECUTION_SERVICE_IAM_AUTH?.trim() ?? '';
   variables.push({
     key: 'EXECUTION_SERVICE_IAM_AUTH',
     category: 'security',
@@ -1092,13 +1475,15 @@ async function buildConfigurationReport(params: {
     description: 'Enables automatic Google Cloud IAM service-to-service authentication (OIDC tokens) on Cloud Run.',
   });
 
-  // 14. Stage 6 OpenCode Optional Variables
+  // 14. Stage 6 OpenCode Variables
   const opencodeEnabledRaw = env.OPENCODE_ENABLED?.trim() ?? 'false';
   const opencodeEnabled = opencodeEnabledRaw.toLowerCase() === 'true';
   const opencodeServerUrl = env.OPENCODE_SERVER_URL?.trim() ?? '';
   const opencodeCliPath = env.OPENCODE_CLI_PATH?.trim() ?? '';
   const opencodeModel = env.OPENCODE_MODEL?.trim() ?? '';
   const opencodePassword = env.OPENCODE_PASSWORD?.trim() ?? '';
+  const opencodeApiKey = env.OPENCODE_API_KEY?.trim() ?? '';
+  const probe = params.openCodeProbe;
 
   variables.push({
     key: 'OPENCODE_ENABLED',
@@ -1106,25 +1491,37 @@ async function buildConfigurationReport(params: {
     status: !isBooleanString(opencodeEnabledRaw)
       ? 'invalid_configuration'
       : opencodeEnabled
-        ? 'detected'
+        ? autoConfiguredKeys.has('OPENCODE_ENABLED')
+          ? 'automatically_configured'
+          : 'detected'
         : 'optional_disabled',
     required: false,
     isSecret: false,
     hasValue: Boolean(opencodeEnabledRaw),
     displayValue: opencodeEnabledRaw,
-    source: opencodeEnabled ? 'existing_env' : 'optional_disabled',
+    assignmentPolicy: 'agent_managed',
+    source: autoConfiguredKeys.has('OPENCODE_ENABLED')
+      ? 'auto_configured'
+      : opencodeEnabled
+        ? 'existing_env'
+        : 'optional_disabled',
     description: 'Enables optional Stage 6 OpenCode coding assistant integration.',
   });
 
-  let serverUrlStatus: EnvConfigVariableReport['status'] = opencodeEnabled
-    ? 'requires_user_input'
-    : 'optional_disabled';
+  let serverUrlStatus: EnvConfigVariableReport['status'] = 'optional_disabled';
   let serverUrlDiag: string | undefined;
   const isLocalServer = isLocalhostUrl(opencodeServerUrl);
 
   if (opencodeServerUrl) {
     if (isValidHttpUrl(opencodeServerUrl)) {
-      serverUrlStatus = 'detected';
+      serverUrlStatus = autoConfiguredKeys.has('OPENCODE_SERVER_URL')
+        ? 'automatically_configured'
+        : 'detected';
+      if (probe?.serverHealthy) {
+        serverUrlDiag = `Reachable OpenCode HTTP server verified${probe.serverVersion ? ` (v${probe.serverVersion})` : ''}.`;
+      } else if (probe?.serverAuthRequired) {
+        serverUrlDiag = 'OpenCode HTTP server responded with 401 Basic Auth challenge; OPENCODE_PASSWORD is required.';
+      }
       if (!isLocalServer && opencodeEnabled && !opencodePassword) {
         diagnostics.push({
           severity: 'warning',
@@ -1152,8 +1549,9 @@ async function buildConfigurationReport(params: {
         keys: ['OPENCODE_SERVER_URL'],
       });
     }
-  } else if (opencodeEnabled && !opencodeCliPath) {
-    serverUrlDiag = 'Set OPENCODE_SERVER_URL (or OPENCODE_CLI_PATH) to activate OpenCode.';
+  } else {
+    serverUrlDiag =
+      'Not auto-assigned: no live OpenCode HTTP server detected at http://127.0.0.1:4096 in this container (and Cloud Shell localhost is isolated from this container).';
   }
 
   variables.push({
@@ -1164,8 +1562,13 @@ async function buildConfigurationReport(params: {
     isSecret: false,
     hasValue: Boolean(opencodeServerUrl),
     displayValue: opencodeServerUrl || null,
-    source: opencodeServerUrl ? 'existing_env' : opencodeEnabled ? 'user_input_required' : 'optional_disabled',
-    description: 'Optional URL of a running local/remote OpenCode HTTP server.',
+    assignmentPolicy: 'agent_managed',
+    source: opencodeServerUrl
+      ? autoConfiguredKeys.has('OPENCODE_SERVER_URL')
+        ? 'auto_configured'
+        : 'existing_env'
+      : 'optional_disabled',
+    description: 'URL of a reachable local/remote OpenCode HTTP server (verified before auto-assignment).',
     ...(serverUrlDiag ? { diagnostic: serverUrlDiag } : {}),
   });
 
@@ -1173,7 +1576,9 @@ async function buildConfigurationReport(params: {
     ? 'detected'
     : opencodeEnabled && opencodeServerUrl && !isLocalServer
       ? 'requires_user_input'
-      : 'optional_disabled';
+      : probe?.serverAuthRequired
+        ? 'requires_user_input'
+        : 'optional_disabled';
 
   variables.push({
     key: 'OPENCODE_PASSWORD',
@@ -1183,25 +1588,89 @@ async function buildConfigurationReport(params: {
     isSecret: true,
     hasValue: Boolean(opencodePassword),
     displayValue: opencodePassword ? SECRET_MASK : null,
+    assignmentPolicy: 'user_managed',
     source: opencodePassword
       ? 'existing_env'
-      : opencodeEnabled && opencodeServerUrl && !isLocalServer
+      : passwordStatus === 'requires_user_input'
         ? 'user_input_required'
         : 'optional_disabled',
     description:
-      'Optional server password for HTTP Basic Authentication (username: opencode). Required for remote server connections.',
+      'User-provisioned HTTP Basic Authentication password (username: opencode). Never overwritten or fabricated automatically.',
+    ...(!opencodePassword
+      ? {
+          diagnostic:
+            passwordStatus === 'requires_user_input'
+              ? 'Left for user provisioning: required for Basic Auth against the configured OpenCode server.'
+              : 'Left for user provisioning when OpenCode Basic Authentication is used.',
+        }
+      : {}),
   });
+
+  const openCodeApiKeyNeeded = Boolean(opencodeEnabled && !opencodeServerUrl);
+  variables.push({
+    key: 'OPENCODE_API_KEY',
+    category: 'opencode',
+    status: opencodeApiKey
+      ? 'detected'
+      : openCodeApiKeyNeeded
+        ? 'requires_user_input'
+        : 'optional_disabled',
+    required: false,
+    isSecret: true,
+    hasValue: Boolean(opencodeApiKey),
+    displayValue: opencodeApiKey ? SECRET_MASK : null,
+    assignmentPolicy: 'user_managed',
+    source: opencodeApiKey
+      ? 'existing_env'
+      : openCodeApiKeyNeeded
+        ? 'user_input_required'
+        : 'optional_disabled',
+    description:
+      'User-provisioned OpenCode upstream LLM API key (only required when OpenCode CLI connects directly without a pre-authenticated server).',
+    ...(!opencodeApiKey
+      ? {
+          diagnostic: openCodeApiKeyNeeded
+            ? 'Left for user provisioning (required only when OpenCode CLI authenticates directly to an external LLM provider).'
+            : 'Left for user provisioning; only required when direct OpenCode LLM API auth is used.',
+        }
+      : {}),
+  });
+
+  let cliStatus: EnvConfigVariableReport['status'] = 'optional_disabled';
+  let cliDiag: string | undefined;
+  if (opencodeCliPath) {
+    if (probe?.cliExecutableValid === false) {
+      cliStatus = 'invalid_configuration';
+      cliDiag = `Configured OPENCODE_CLI_PATH (${opencodeCliPath}) does not exist or is not executable.`;
+    } else {
+      cliStatus = autoConfiguredKeys.has('OPENCODE_CLI_PATH')
+        ? 'automatically_configured'
+        : 'detected';
+      if (probe?.cliVersion) {
+        cliDiag = `Verified OpenCode CLI executable (${probe.cliVersion}).`;
+      }
+    }
+  } else {
+    cliDiag =
+      'Not auto-assigned: opencode binary was not found in PATH or standard install locations in this runtime.';
+  }
 
   variables.push({
     key: 'OPENCODE_CLI_PATH',
     category: 'opencode',
-    status: opencodeCliPath ? 'detected' : 'optional_disabled',
+    status: cliStatus,
     required: false,
     isSecret: false,
     hasValue: Boolean(opencodeCliPath),
     displayValue: opencodeCliPath || null,
-    source: opencodeCliPath ? 'existing_env' : 'optional_disabled',
-    description: 'Optional custom path to the OpenCode CLI binary.',
+    assignmentPolicy: 'agent_managed',
+    source: opencodeCliPath
+      ? autoConfiguredKeys.has('OPENCODE_CLI_PATH')
+        ? 'auto_configured'
+        : 'existing_env'
+      : 'optional_disabled',
+    description: 'Path to the OpenCode CLI binary (auto-detected from host PATH when installed).',
+    ...(cliDiag ? { diagnostic: cliDiag } : {}),
   });
 
   variables.push({

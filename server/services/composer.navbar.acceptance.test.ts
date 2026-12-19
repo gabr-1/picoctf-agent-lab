@@ -61,22 +61,21 @@ function createUnconfiguredProvider(): ModelProvider {
 }
 
 describe('Navbar Simplification & Central Composer Acceptance', () => {
-  it('renders simplified navbar without New Challenge while preserving Solve, Workspaces, Architecture, and Terminal', () => {
+  it('renders consolidated 3-zone navbar without New Challenge while preserving Solve, History, Technical Details, and New Solve', () => {
     const html = renderToStaticMarkup(React.createElement(App));
 
     assert.doesNotMatch(html, /New Challenge/);
     assert.match(html, />Solve</);
-    assert.match(html, />Workspaces \(0\)</);
-    assert.match(html, />Orchestration</);
-    assert.match(html, />Architecture</);
-    assert.match(html, />Terminal</);
+    assert.match(html, />History</);
+    assert.match(html, />Technical Details</);
+    assert.match(html, />New Solve</);
     assert.match(
       html,
-      /Describe your CTF challenge or paste its challenge description\.\.\./
+      /Paste the PicoCTF challenge description, hints, ciphertext, or nc\/URL details\.\.\./
     );
   });
 
-  it('renders HeroComposer with objective input, Guided/Agent mode, model selector, progress, and validation error states', () => {
+  it('renders simplified HeroComposer with description input, file attach, Solve button, and validation states without manual selectors', () => {
     const existingChallenge: Challenge = {
       id: 'chal_existing_1',
       title: 'Existing Forensics Workspace',
@@ -122,16 +121,6 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
       React.createElement(HeroComposer, {
         challenges: [existingChallenge],
         modelsCatalogue: catalogue,
-        loadingModels: false,
-        refreshingModels: false,
-        modelsError: null,
-        modelSearch: '',
-        freeOnlyModels: true,
-        modelCapabilityFilter: '',
-        onModelSearchChange: () => {},
-        onFreeOnlyChange: () => {},
-        onCapabilityFilterChange: () => {},
-        onRefreshModels: () => {},
         submitting: false,
         progressMessage: null,
         error: null,
@@ -139,39 +128,28 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
       })
     );
 
-    assert.match(idleHtml, /aria-label="Challenge objective"/);
     assert.match(idleHtml, /aria-label="Challenge description"/);
-    assert.match(idleHtml, /Existing Forensics Workspace/);
-    assert.match(idleHtml, /Guided Mode/);
-    assert.match(idleHtml, /Agent Mode \(Approval Gated\)/);
-    assert.match(idleHtml, /Auto-Detect \(Free-First\)/);
-    assert.match(idleHtml, /Start Investigation/);
+    assert.match(idleHtml, /Attach Files/);
+    assert.match(idleHtml, />Solve</);
+    assert.doesNotMatch(idleHtml, /Guided Mode/);
+    assert.doesNotMatch(idleHtml, /Agent Mode \(Approval Gated\)/);
+    assert.doesNotMatch(idleHtml, /Auto-Detect \(Free-First\)/);
 
     const submittingHtml = renderToStaticMarkup(
       React.createElement(HeroComposer, {
         challenges: [existingChallenge],
         modelsCatalogue: catalogue,
-        loadingModels: false,
-        refreshingModels: false,
-        modelsError: null,
-        modelSearch: '',
-        freeOnlyModels: true,
-        modelCapabilityFilter: '',
-        onModelSearchChange: () => {},
-        onFreeOnlyChange: () => {},
-        onCapabilityFilterChange: () => {},
-        onRefreshModels: () => {},
         submitting: true,
-        progressMessage: 'Generating Challenge Intelligence profile & investigation plan...',
+        progressMessage: 'Launching autonomous investigation & verification...',
         error: 'Simulated validation feedback',
         onSubmit: async () => {},
       })
     );
 
-    assert.match(submittingHtml, /Starting Investigation\.\.\./);
+    assert.match(submittingHtml, /Solving\.\.\./);
     assert.match(
       submittingHtml,
-      /Generating Challenge Intelligence profile &amp; investigation plan\.\.\./
+      /Launching autonomous investigation &amp; verification\.\.\./
     );
     assert.match(submittingHtml, /Simulated validation feedback/);
   });

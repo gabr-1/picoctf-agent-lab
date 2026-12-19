@@ -31,11 +31,10 @@ COPY tsconfig.json ./
 COPY shared ./shared
 COPY server/interfaces ./server/interfaces
 COPY server/config ./server/config
+COPY server/execution ./server/execution
+COPY server/security ./server/security
 COPY server/terminal ./server/terminal
 COPY server/execution-service ./server/execution-service
-
-# Ensure tsx is available if not in prod dependencies, or install tsx globally/locally
-RUN npm install --no-save tsx
 
 RUN mkdir -p /data/exec-workspaces/workspaces \
     && chown -R node:node /app /data
@@ -44,4 +43,4 @@ USER node
 
 EXPOSE 8080
 
-CMD ["npx", "tsx", "server/execution-service/index.ts"]
+CMD ["./node_modules/.bin/tsx", "server/execution-service/index.ts"]

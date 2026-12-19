@@ -2473,6 +2473,11 @@ export function SettingsView({
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-500">
                         {item.required ? 'Required' : 'Optional'}
+                        {item.assignmentPolicy
+                          ? item.assignmentPolicy === 'agent_managed'
+                            ? ' · Agent-managed'
+                            : ' · User-managed'
+                          : ''}
                       </div>
                     </td>
                     <td className="px-4 py-3 align-top text-slate-400 whitespace-nowrap">

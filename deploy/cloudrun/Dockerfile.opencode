@@ -1,0 +1,87 @@
+# ==========================================
+# Hardened OpenCode v2.5.1 Sidecar Image
+# Runs strictly bound to 127.0.0.1:4096 with Basic Auth
+# ==========================================
+FROM node:22-bookworm-slim AS runner
+
+WORKDIR /data/workspaces
+
+# Install minimal runtime tools needed for workspace file inspection (no privileged services)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pinned OpenCode CLI v2.5.1 globally
+RUN npm install -g opencode-ai@2.5.1 && npm cache clean --force
+
+# Fail-closed launcher: enforces Basic Auth password, permissions, and loopback binding
+RUN cat <<'EOF' > /usr/local/bin/start-opencode-sidecar.mjs
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+
+const password = (process.env.OPENCODE_SERVER_PASSWORD || process.env.OPENCODE_PASSWORD || '').trim();
+if (!password) {
+  console.error('FATAL: OPENCODE_PASSWORD is required to start the OpenCode sidecar with HTTP Basic Authentication.');
+  process.exit(1);
+}
+
+const dataHome = process.env.XDG_DATA_HOME || '/data/opencode';
+const workspacesDir = process.env.OPENCODE_WORKSPACE_ROOT || '/data/workspaces';
+for (const dir of [dataHome, workspacesDir]) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // Ignore if already mounted read-write by Cloud Run volume
+  }
+}
+
+const env = {
+  ...process.env,
+  HOME: process.env.HOME || dataHome,
+  XDG_DATA_HOME: dataHome,
+  OPENCODE_SERVER_USERNAME: process.env.OPENCODE_SERVER_USERNAME || 'opencode',
+  OPENCODE_SERVER_PASSWORD: password,
+  OPENCODE_PERMISSION: process.env.OPENCODE_PERMISSION || JSON.stringify({
+    bash: 'deny',
+    webfetch: 'deny',
+    edit: 'ask',
+  }),
+};
+
+const child = spawn(
+  'opencode',
+  ['serve', '--hostname', '127.0.0.1', '--port', '4096'],
+  { cwd: workspacesDir, env, stdio: 'inherit', shell: false }
+);
+
+const forward = (sig) => {
+  if (!child.killed) {
+    child.kill(sig);
+  }
+};
+process.once('SIGTERM', () => forward('SIGTERM'));
+process.once('SIGINT', () => forward('SIGINT'));
+
+child.on('exit', (code, signal) => {
+  if (signal) {
+    process.exit(1);
+  }
+  process.exit(code ?? 1);
+});
+EOF
+
+RUN mkdir -p /data/workspaces /data/opencode \
+    && chown -R node:node /data \
+    && chmod 0755 /usr/local/bin/start-opencode-sidecar.mjs
+
+USER node
+
+ENV HOME=/data/opencode
+ENV XDG_DATA_HOME=/data/opencode
+ENV OPENCODE_PERMISSION='{"bash":"deny","webfetch":"deny","edit":"ask"}'
+
+EXPOSE 4096
+
+CMD ["node", "/usr/local/bin/start-opencode-sidecar.mjs"]

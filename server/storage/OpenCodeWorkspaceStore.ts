@@ -1,7 +1,11 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { OpenCodeSession } from '../../shared/types.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from './jsonFilePersistence.js';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_SESSIONS_PER_CHALLENGE = 12;
@@ -58,19 +62,18 @@ export class OpenCodeWorkspaceStore {
 
   public async init(): Promise<void> {
     await fs.mkdir(this.dirPath, { recursive: true });
+    await cleanupOrphanedTempFiles(this.dirPath, 'sessions.');
     this.startupWarnings = [];
     await this.enqueueWrite(async () => {
-      const { records, corrupted } = await this.readAllSafe();
+      const { records, exists, corrupted, backupPath } = await this.readAllSafe();
       if (corrupted) {
         this.startupWarnings.push(
-          'Recovered OpenCode session store from corrupted JSON; unreadable entries were discarded.'
+          `Recovered OpenCode session store from corrupted JSON${backupPath ? ` (backup: ${path.basename(backupPath)})` : ''}; unreadable entries were discarded.`
         );
         await this.writeAll(records);
         return;
       }
-      try {
-        await fs.access(this.filePath);
-      } catch {
+      if (!exists) {
         await this.writeAll([]);
       }
     });
@@ -160,34 +163,20 @@ export class OpenCodeWorkspaceStore {
 
   private async readAllSafe(): Promise<{
     records: OpenCodeWorkspaceRecord[];
+    exists: boolean;
     corrupted: boolean;
+    backupPath?: string;
   }> {
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { records: [], corrupted: true };
-      }
-      const valid = parsed.filter(isValidRecord);
-      return {
-        records: valid,
-        corrupted: valid.length !== parsed.length,
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { records: [], corrupted: false };
-      }
-      return { records: [], corrupted: true };
-    }
+    const result = await readJsonArraySafe<OpenCodeWorkspaceRecord>(this.filePath, isValidRecord);
+    return {
+      records: result.items,
+      exists: result.exists,
+      corrupted: result.corrupted,
+      backupPath: result.backupPath,
+    };
   }
 
   private async writeAll(records: OpenCodeWorkspaceRecord[]): Promise<void> {
-    await fs.mkdir(this.dirPath, { recursive: true });
-    const tmpFile = path.join(
-      this.dirPath,
-      `sessions.${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}.tmp`
-    );
-    await fs.writeFile(tmpFile, JSON.stringify(records, null, 2), 'utf-8');
-    await fs.rename(tmpFile, this.filePath);
+    await writeJsonFileSafe(this.filePath, records);
   }
 }

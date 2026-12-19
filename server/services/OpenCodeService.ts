@@ -73,6 +73,7 @@ export interface OpenCodeServiceOptions {
   defaultModel?: string;
   fetchFn?: typeof fetch;
   cliRunner?: OpenCodeCliRunner;
+  retryDelayMs?: number;
 }
 
 function sanitizeServerUrlForStatus(rawUrl: string): string | undefined {
@@ -127,6 +128,8 @@ function redactAllSecrets(input: string): string {
     process.env.GEMINI_API_KEY,
     process.env.TERMINAL_ACCESS_TOKEN,
     process.env.OPENCODE_PASSWORD,
+    process.env.OPENCODE_API_KEY,
+    process.env.EXECUTION_SERVICE_TOKEN,
     process.env.MODEL_PROVIDER_CONFIG,
   ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 
@@ -358,6 +361,7 @@ export class OpenCodeService {
   private readonly defaultModelOverride?: string;
   private readonly fetchFn: typeof fetch;
   private readonly cliRunner: OpenCodeCliRunner;
+  private readonly retryDelayMs: number;
   private cachedHealth: OpenCodeHealthStatus | null = null;
   private cachedAtMs = 0;
 
@@ -372,6 +376,7 @@ export class OpenCodeService {
     this.defaultModelOverride = options.defaultModel;
     this.fetchFn = options.fetchFn ?? fetch;
     this.cliRunner = options.cliRunner ?? defaultCliRunner;
+    this.retryDelayMs = options.retryDelayMs ?? 250;
   }
 
   private getConfig() {
@@ -445,6 +450,8 @@ export class OpenCodeService {
       return this.cachedHealth;
     }
 
+    let lastHttpAuthStatus: number | null = null;
+
     // 1. Probe HTTP OpenCode server if OPENCODE_SERVER_URL is configured
     if (cfg.serverUrl) {
       const safeUrl = sanitizeServerUrlForStatus(cfg.serverUrl);
@@ -474,7 +481,9 @@ export class OpenCodeService {
             const modeDesc =
               connectionMode === 'remote'
                 ? `Connected to remote OpenCode HTTP server (${safeUrl ?? 'configured'}).`
-                : `Connected to local OpenCode HTTP server (${safeUrl ?? 'configured'} / same runtime).`;
+                : runtimeEnvironment === 'cloud-run'
+                  ? `Connected to Cloud Run OpenCode sidecar (${safeUrl ?? 'http://127.0.0.1:4096'}).`
+                  : `Connected to local OpenCode HTTP server (${safeUrl ?? 'configured'} / same runtime).`;
             this.cachedHealth = {
               enabled: true,
               available: true,
@@ -492,6 +501,10 @@ export class OpenCodeService {
             };
             this.cachedAtMs = Date.now();
             return this.cachedHealth;
+          }
+          if (res.status === 401 || res.status === 403) {
+            lastHttpAuthStatus = res.status;
+            break;
           }
         } catch {
           // Try fallback health path or CLI probe
@@ -532,7 +545,11 @@ export class OpenCodeService {
     let unavailableReason: string;
     if (cfg.serverUrl) {
       const safeUrl = sanitizeServerUrlForStatus(cfg.serverUrl) ?? cfg.serverUrl;
-      if (
+      if (lastHttpAuthStatus === 401 || lastHttpAuthStatus === 403) {
+        unavailableReason = !cfg.password
+          ? `OpenCode server (${safeUrl}) rejected unauthenticated request (HTTP ${lastHttpAuthStatus}). Configure OPENCODE_PASSWORD for HTTP Basic Authentication (username: opencode).`
+          : `OpenCode server (${safeUrl}) rejected HTTP Basic Authentication credentials (HTTP ${lastHttpAuthStatus}). Verify OPENCODE_PASSWORD matches the OpenCode server secret.`;
+      } else if (
         connectionMode === 'local' &&
         (runtimeEnvironment === 'ai-studio-preview' || runtimeEnvironment === 'cloud-run')
       ) {
@@ -625,8 +642,9 @@ export class OpenCodeService {
       params.challengeId,
       params.auth
     );
-    const status = await this.getHealthStatus();
     const cfg = this.getConfig();
+    const shouldForceRefresh = Boolean(cfg.enabled && cfg.serverUrl && !this.cachedHealth?.available);
+    const status = await this.getHealthStatus(shouldForceRefresh);
     const cleanTitle =
       params.title?.trim().slice(0, 120) || `OpenCode · ${challenge.title.slice(0, 60)}`;
     const model = params.model?.trim() || cfg.defaultModel;
@@ -879,8 +897,9 @@ export class OpenCodeService {
       createdAt: nowUser,
     };
 
-    const status = await this.getHealthStatus();
     const cfg = this.getConfig();
+    const shouldForceRefresh = Boolean(cfg.enabled && cfg.serverUrl && !this.cachedHealth?.available);
+    const status = await this.getHealthStatus(shouldForceRefresh);
     const { promptPrefix, includedFiles } = await this.buildBoundedWorkspaceContext(
       challenge,
       workspaceDir
@@ -903,38 +922,76 @@ export class OpenCodeService {
         headers.Authorization = `Basic ${basicAuth}`;
       }
 
-      try {
-        if (!nextRemoteSessionId) {
-          const createRes = await this.fetchFn(
-            `${cfg.serverUrl}/session?directory=${encodeURIComponent(workspaceDir)}`,
-            {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ title: existingSession.title }),
-              signal: AbortSignal.timeout(10_000),
-            }
-          );
-          if (createRes.ok) {
-            const createdJson = (await createRes.json()) as { id?: unknown };
-            if (typeof createdJson.id === 'string' && createdJson.id.trim()) {
-              nextRemoteSessionId = createdJson.id.trim();
-            }
+      const createRemoteSession = async (): Promise<string | undefined> => {
+        const createRes = await this.fetchFn(
+          `${cfg.serverUrl}/session?directory=${encodeURIComponent(workspaceDir)}`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ title: existingSession.title }),
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
+        if (createRes.ok) {
+          const createdJson = (await createRes.json()) as { id?: unknown };
+          if (typeof createdJson.id === 'string' && createdJson.id.trim()) {
+            return createdJson.id.trim();
           }
         }
+        return undefined;
+      };
 
-        const targetPath = nextRemoteSessionId
-          ? `${cfg.serverUrl}/session/${encodeURIComponent(nextRemoteSessionId)}/message?directory=${encodeURIComponent(workspaceDir)}`
-          : `${cfg.serverUrl}/session/message?directory=${encodeURIComponent(workspaceDir)}`;
+      const sendWithReconnection = async (): Promise<Response> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            if (!nextRemoteSessionId) {
+              nextRemoteSessionId = await createRemoteSession();
+            }
 
-        const msgRes = await this.fetchFn(targetPath, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            parts: [{ type: 'text', text: combinedPrompt }],
-          }),
-          signal: AbortSignal.timeout(OPENCODE_CALL_TIMEOUT_MS),
-        });
+            const targetPath = nextRemoteSessionId
+              ? `${cfg.serverUrl}/session/${encodeURIComponent(nextRemoteSessionId)}/message?directory=${encodeURIComponent(workspaceDir)}`
+              : `${cfg.serverUrl}/session/message?directory=${encodeURIComponent(workspaceDir)}`;
+
+            const msgRes = await this.fetchFn(targetPath, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                ...(resolvedModel ? { model: resolvedModel } : {}),
+                parts: [{ type: 'text', text: combinedPrompt }],
+              }),
+              signal: AbortSignal.timeout(OPENCODE_CALL_TIMEOUT_MS),
+            });
+
+            // Sidecar restart can invalidate in-memory remote session IDs (404/410); recreate once
+            if ((msgRes.status === 404 || msgRes.status === 410) && nextRemoteSessionId && attempt === 0) {
+              nextRemoteSessionId = undefined;
+              continue;
+            }
+
+            // Transient gateway/startup errors during container restart -> brief backoff + single retry
+            if ((msgRes.status === 502 || msgRes.status === 503 || msgRes.status === 504) && attempt === 0) {
+              if (this.retryDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, this.retryDelayMs));
+              }
+              continue;
+            }
+
+            return msgRes;
+          } catch (err) {
+            if (attempt === 0) {
+              if (this.retryDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, this.retryDelayMs));
+              }
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw new Error('OpenCode HTTP request failed after reconnection attempt.');
+      };
+
+      try {
+        const msgRes = await sendWithReconnection();
 
         if (!msgRes.ok) {
           const errBody = await msgRes.text().catch(() => '');
@@ -952,6 +1009,7 @@ export class OpenCodeService {
           resolvedModel = extracted.model;
         }
       } catch (err) {
+        this.resetCache();
         const msg = err instanceof Error ? err.message : 'OpenCode HTTP request failed.';
         warnings.push(`OpenCode server call fell back gracefully: ${redactAllSecrets(msg)}`);
       }

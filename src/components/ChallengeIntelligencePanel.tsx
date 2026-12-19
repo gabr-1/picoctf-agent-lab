@@ -77,13 +77,18 @@ export function ChallengeIntelligencePanel({
     [onPlanUpdated]
   );
 
+  useEffect(() => {
+    if (data) {
+      syncProgressCallback(data);
+    }
+  }, [data, syncProgressCallback]);
+
   const loadIntelligence = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const res = await fetchChallengeIntelligence(challenge.id);
       setData(res);
-      syncProgressCallback(res);
       if (res.plan) {
         const drafts: Record<string, string> = {};
         for (const s of res.plan.steps) {
@@ -96,7 +101,7 @@ export function ChallengeIntelligencePanel({
     } finally {
       setLoading(false);
     }
-  }, [challenge.id, syncProgressCallback]);
+  }, [challenge.id]);
 
   useEffect(() => {
     if (initialData !== null || initialLoading !== undefined) {
@@ -108,7 +113,6 @@ export function ChallengeIntelligencePanel({
         if (!active) return;
         setData(res);
         setError(null);
-        syncProgressCallback(res);
         if (res.plan) {
           const drafts: Record<string, string> = {};
           for (const s of res.plan.steps) {
@@ -130,7 +134,7 @@ export function ChallengeIntelligencePanel({
     return () => {
       active = false;
     };
-  }, [challenge.id, refreshTrigger, syncProgressCallback, initialData, initialLoading]);
+  }, [challenge.id, refreshTrigger, initialData, initialLoading]);
 
   const handleGenerateProfileAndPlan = async () => {
     setWorking(true);
@@ -147,7 +151,6 @@ export function ChallengeIntelligencePanel({
         aiAvailable: data?.aiAvailable ?? profile.generationMode === 'ai_assisted',
       };
       setData(next);
-      syncProgressCallback(next);
       const drafts: Record<string, string> = {};
       for (const s of plan.steps) {
         drafts[s.stepId] = s.userObservations;
@@ -168,13 +171,11 @@ export function ChallengeIntelligencePanel({
     setError(null);
     try {
       const updatedPlan = await updateInvestigationStep(challenge.id, stepId, patch);
-      setData((prev) => {
-        const next = prev
+      setData((prev) =>
+        prev
           ? { ...prev, plan: updatedPlan }
-          : { profile: null, plan: updatedPlan, adaptations: [], aiAvailable: false };
-        syncProgressCallback(next);
-        return next;
-      });
+          : { profile: null, plan: updatedPlan, adaptations: [], aiAvailable: false }
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save step update.');
     } finally {
@@ -187,16 +188,12 @@ export function ChallengeIntelligencePanel({
     setError(null);
     try {
       const { plan, adaptation } = await adaptInvestigationPlan(challenge.id);
-      setData((prev) => {
-        const next: ChallengeIntelligenceResponse = {
-          profile: prev?.profile ?? null,
-          plan,
-          adaptations: [adaptation, ...(prev?.adaptations ?? [])],
-          aiAvailable: prev?.aiAvailable ?? false,
-        };
-        syncProgressCallback(next);
-        return next;
-      });
+      setData((prev) => ({
+        profile: prev?.profile ?? null,
+        plan,
+        adaptations: [adaptation, ...(prev?.adaptations ?? [])],
+        aiAvailable: prev?.aiAvailable ?? false,
+      }));
       const drafts: Record<string, string> = { ...noteDrafts };
       for (const s of plan.steps) {
         if (drafts[s.stepId] === undefined) {

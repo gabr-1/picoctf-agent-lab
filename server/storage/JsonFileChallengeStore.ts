@@ -8,6 +8,11 @@ import type {
   ChallengeUpdateInput,
 } from '../../shared/types.js';
 import type { ChallengeStore, StoredFileInput } from '../interfaces/storage.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from './jsonFilePersistence.js';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -77,6 +82,20 @@ function createInitialStarterChallenges(now: string): Challenge[] {
   ];
 }
 
+function isValidChallengeRecord(value: unknown): value is Challenge {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Partial<Challenge>;
+  return (
+    typeof obj.id === 'string' &&
+    SAFE_ID_REGEX.test(obj.id) &&
+    typeof obj.title === 'string' &&
+    typeof obj.category === 'string' &&
+    Array.isArray(obj.files)
+  );
+}
+
 export class JsonFileChallengeStore implements ChallengeStore {
   public readonly driverName = 'local-json-filesystem';
   private readonly dataDir: string;
@@ -93,14 +112,23 @@ export class JsonFileChallengeStore implements ChallengeStore {
   public async init(): Promise<void> {
     await fs.mkdir(this.dataDir, { recursive: true });
     await fs.mkdir(this.workspacesDir, { recursive: true });
+    await cleanupOrphanedTempFiles(this.dataDir, 'challenges.json.');
 
-    try {
-      await fs.access(this.dbFilePath);
-    } catch {
-      const now = new Date().toISOString();
-      const starter = createInitialStarterChallenges(now);
-      await this.writeAll(starter);
-    }
+    await this.enqueueWrite(async () => {
+      const { items, exists, corrupted } = await readJsonArraySafe<Challenge>(
+        this.dbFilePath,
+        isValidChallengeRecord
+      );
+      if (!exists) {
+        const now = new Date().toISOString();
+        const starter = createInitialStarterChallenges(now);
+        await this.writeAll(starter);
+        return;
+      }
+      if (corrupted) {
+        await this.writeAll(items);
+      }
+    });
   }
 
   public async list(): Promise<Challenge[]> {
@@ -506,19 +534,15 @@ export class JsonFileChallengeStore implements ChallengeStore {
   }
 
   private async readAll(): Promise<Challenge[]> {
-    try {
-      const raw = await fs.readFile(this.dbFilePath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as Challenge[]) : [];
-    } catch {
-      return [];
-    }
+    const { items } = await readJsonArraySafe<Challenge>(
+      this.dbFilePath,
+      isValidChallengeRecord
+    );
+    return items;
   }
 
   private async writeAll(items: Challenge[]): Promise<void> {
-    const tmpPath = `${this.dbFilePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(items, null, 2), 'utf-8');
-    await fs.rename(tmpPath, this.dbFilePath);
+    await writeJsonFileSafe(this.dbFilePath, items);
   }
 
   private enqueueWrite(task: () => Promise<void>): Promise<void> {

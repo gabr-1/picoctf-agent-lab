@@ -42,6 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DATA_DIR=/data
+ENV OPENCODE_ENABLED=false
+ENV OPENCODE_SERVER_URL=
+ENV OPENCODE_CLI_PATH=
+ENV OPENCODE_MODEL=
 
 # Create data directory and permissions
 RUN mkdir -p /data/workspaces /data/terminal-history /data/agent-runs /data/agent-usage /data/stage5 /data/opencode \
@@ -59,4 +63,4 @@ USER node
 
 EXPOSE 8080
 
-CMD ["node", "server.ts"]
+CMD ["./node_modules/.bin/tsx", "server.ts"]

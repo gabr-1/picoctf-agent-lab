@@ -18,6 +18,7 @@ import { AgentRunManager } from './server/services/AgentRunManager.js';
 import { AdaptiveLearningService } from './server/services/AdaptiveLearningService.js';
 import { ChallengeIntelligenceService } from './server/services/ChallengeIntelligenceService.js';
 import { ChallengeInstanceDetectionService } from './server/services/ChallengeInstanceDetectionService.js';
+import { ChallengeSolveService } from './server/services/ChallengeSolveService.js';
 import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
@@ -26,6 +27,7 @@ import { createEvidenceRouter } from './server/routes/evidenceRouter.js';
 import { createIntelligenceRouter } from './server/routes/intelligenceRouter.js';
 import { createLearningRouter } from './server/routes/learningRouter.js';
 import { createOpenCodeRouter } from './server/routes/openCodeRouter.js';
+import { createSolveRouter } from './server/routes/solveRouter.js';
 import { createVerificationRouter } from './server/routes/verificationRouter.js';
 import { JsonFileChallengeStore } from './server/storage/JsonFileChallengeStore.js';
 import { OpenCodeWorkspaceStore } from './server/storage/OpenCodeWorkspaceStore.js';
@@ -142,6 +144,20 @@ async function startServer(): Promise<void> {
     registry: providerRegistry,
   });
 
+  const solveService = new ChallengeSolveService({
+    store,
+    stage5Store,
+    orchestratorService,
+    verificationService,
+    detectionService,
+    evidenceWorkspaceService,
+    openCodeService,
+    terminalService,
+    providerRegistry,
+    dataDir: DATA_DIR,
+  });
+  await solveService.init();
+
   app.use(
     '/api/challenges',
     createChallengesRouter(store, accessController, {
@@ -151,8 +167,10 @@ async function startServer(): Promise<void> {
       terminalService,
       openCodeStore,
       detectionService,
+      solveService,
     })
   );
+  app.use('/api/solve', createSolveRouter(solveService, accessController));
   app.use('/api/models', createModelsRouter(providerRegistry, accessController));
   app.use(
     '/api/agents',

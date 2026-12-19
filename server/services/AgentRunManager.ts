@@ -10,6 +10,11 @@ import type {
   AgentRunListOptions,
   AgentRunStore,
 } from '../interfaces/orchestration.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from '../storage/jsonFilePersistence.js';
 
 const SAFE_RUN_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const DEFAULT_MAX_STORED_RUNS = 100;
@@ -158,15 +163,20 @@ export class AgentRunManager implements AgentRunStore {
 
   public async init(): Promise<void> {
     await fs.mkdir(this.runsDir, { recursive: true });
+    await cleanupOrphanedTempFiles(this.runsDir, 'runs.json.');
     this.startupRecoveryWarnings = [];
 
     await this.enqueueWrite(async () => {
-      const { runs, corrupted } = await this.readAllSafe();
+      const { runs, exists, corrupted, backupPath } = await this.readAllSafe();
       if (corrupted) {
         this.startupRecoveryWarnings.push(
-          'Recovered agent run store from corrupted JSON file; previous unreadable entries could not be parsed.'
+          `Recovered agent run store from corrupted JSON file${backupPath ? ` (backup: ${path.basename(backupPath)})` : ''}; previous unreadable entries could not be parsed.`
         );
         await this.writeAll(runs);
+        return;
+      }
+      if (!exists) {
+        await this.writeAll([]);
         return;
       }
 
@@ -489,29 +499,23 @@ export class AgentRunManager implements AgentRunStore {
     );
   }
 
-  private async readAllSafe(): Promise<{ runs: AgentRun[]; corrupted: boolean }> {
-    try {
-      const raw = await fs.readFile(this.dbFilePath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { runs: [], corrupted: true };
-      }
-      const valid = parsed.filter(isValidStoredRun);
-      return { runs: valid, corrupted: valid.length !== parsed.length };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'ENOENT') {
-        return { runs: [], corrupted: false };
-      }
-      return { runs: [], corrupted: true };
-    }
+  private async readAllSafe(): Promise<{
+    runs: AgentRun[];
+    exists: boolean;
+    corrupted: boolean;
+    backupPath?: string;
+  }> {
+    const result = await readJsonArraySafe<AgentRun>(this.dbFilePath, isValidStoredRun);
+    return {
+      runs: result.items,
+      exists: result.exists,
+      corrupted: result.corrupted,
+      backupPath: result.backupPath,
+    };
   }
 
   private async writeAll(runs: AgentRun[]): Promise<void> {
-    await fs.mkdir(this.runsDir, { recursive: true });
-    const tmpPath = `${this.dbFilePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(runs, null, 2), 'utf-8');
-    await fs.rename(tmpPath, this.dbFilePath);
+    await writeJsonFileSafe(this.dbFilePath, runs);
   }
 
   private enqueueWrite(task: () => Promise<void>): Promise<void> {

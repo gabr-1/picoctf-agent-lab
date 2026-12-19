@@ -256,6 +256,7 @@ export interface EnvConfigVariableReport {
   isSecret: boolean;
   hasValue: boolean;
   displayValue: string | null;
+  assignmentPolicy?: 'agent_managed' | 'user_managed';
   source:
     | 'auto_configured'
     | 'detected'
@@ -1395,3 +1396,113 @@ export interface OpenCodeWorkspaceResponse {
   sessions: OpenCodeSession[];
   activeSessionId: string | null;
 }
+
+// ===== AUTOMATED CHALLENGE SOLVE WORKFLOW CONTRACTS =====
+
+export const SOLVE_PROGRESS_STAGES = [
+  'analyzing_challenge',
+  'specialists_working',
+  'verifying_solution',
+  'flag_found',
+  'not_verified',
+  'failed',
+] as const;
+
+export type SolveProgressStage = (typeof SOLVE_PROGRESS_STAGES)[number];
+
+export interface PublicSolveEvidenceSummary {
+  fileCount: number;
+  inspectedArtifacts: string[];
+  evidenceCount: number;
+  contradictionCount: number;
+  verifiedFindingCount: number;
+}
+
+export interface RejectedFlagCandidate {
+  flag: string;
+  reason: string;
+}
+
+export interface SolveTechnicalDetails {
+  workspace: {
+    workspaceId: string;
+    ready: boolean;
+    fileCount: number;
+    terminalDriver: TerminalDriverKind | 'unavailable';
+    terminalConnected: boolean;
+    networkMode: NetworkPolicyMode | 'offline';
+  };
+  openRouter: {
+    configured: boolean;
+    status: 'completed' | 'partial' | 'failed' | 'unconfigured' | 'skipped';
+    modelsUsed: string[];
+    totalCalls: number;
+    maxCallsBudget: number;
+    actualTotalTokens: number;
+    estimatedPromptTokensTotal: number;
+    providerReportedCostUsd: number | null;
+    estimatedCostUsd: number | null;
+    usdCeiling: number | null;
+    freeOnlyDefault: boolean;
+    error?: string;
+  };
+  openCode: {
+    enabled: boolean;
+    available: boolean;
+    mode: OpenCodeHealthStatus['mode'];
+    connectionMode?: OpenCodeConnectionMode;
+    sessionId?: string;
+    proposedFilesCount: number;
+    findingsRecordedCount: number;
+    statusReason: string;
+    error?: string;
+  };
+  specialists: Array<{
+    role: SpecialistRoleId;
+    displayName: string;
+    status: AgentTaskStatus;
+    selectedModel?: string;
+    findingsCount: number;
+    durationMs?: number;
+    error?: string;
+  }>;
+  executionErrors: string[];
+  iterationsCompleted: number;
+}
+
+export interface PublicSolveResult {
+  solveId: string;
+  challengeId: string;
+  challengeTitle: string;
+  detectedCategory: ChallengeCategory;
+  stage: SolveProgressStage;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  outcome: 'pending' | 'flag_found' | 'not_verified' | 'failed';
+  verified: boolean;
+  verifiedFlag: string | null;
+  shortExplanation: string;
+  verificationSummary: string;
+  unresolvedReasons: string[];
+  rejectedCandidates: RejectedFlagCandidate[];
+  selectedSpecialists: SpecialistRoleId[];
+  openCodeUsed: boolean;
+  openCodeStatusReason: string;
+  instanceDetection?: ChallengeInstanceDetection;
+  agentRunId?: string;
+  evidenceSummary: PublicSolveEvidenceSummary;
+  technicalDetails?: SolveTechnicalDetails;
+  warnings: string[];
+  startedAt: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface StartSolveRequest {
+  challengeId: string;
+  objective?: string;
+  instructions?: string;
+  officialLinks?: string[];
+  modelChoice?: string;
+  allowDuplicate?: boolean;
+}
+

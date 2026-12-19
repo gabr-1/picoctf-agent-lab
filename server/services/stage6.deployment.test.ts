@@ -221,4 +221,48 @@ describe('Stage 6 — AI Studio Preview & Cloud Run Deployment Environment Archi
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('prepares hardened Cloud Run two-container sidecar deployment manifests with Secret Manager, probes, storage, and defaults disabled in base image', async () => {
+    const repoRoot = path.resolve(process.cwd());
+    const [sidecarYaml, appDockerfile, opencodeDockerfile, readmeMd] = await Promise.all([
+      fs.readFile(path.join(repoRoot, 'deploy/cloudrun/service-sidecar.yaml'), 'utf-8'),
+      fs.readFile(path.join(repoRoot, 'deploy/cloudrun/Dockerfile'), 'utf-8'),
+      fs.readFile(path.join(repoRoot, 'deploy/cloudrun/Dockerfile.opencode'), 'utf-8'),
+      fs.readFile(path.join(repoRoot, 'deploy/cloudrun/README.md'), 'utf-8'),
+    ]);
+
+    // Base app Dockerfile preserves Stage 6 disabled by default with empty credentials
+    assert.match(appDockerfile, /ENV OPENCODE_ENABLED=false/);
+    assert.match(appDockerfile, /ENV OPENCODE_SERVER_URL=\s*$/m);
+    assert.match(appDockerfile, /USER node/);
+
+    // Sidecar Dockerfile installs v2.5.1, enforces loopback 127.0.0.1:4096, fail-closed auth, and restricted permissions
+    assert.match(opencodeDockerfile, /opencode-ai@2\.5\.1/);
+    assert.match(opencodeDockerfile, /'127\.0\.0\.1'/);
+    assert.match(opencodeDockerfile, /'4096'/);
+    assert.match(opencodeDockerfile, /OPENCODE_PASSWORD is required/);
+    assert.match(opencodeDockerfile, /"bash":"deny"/);
+    assert.match(opencodeDockerfile, /USER node/);
+
+    // Knative multi-container YAML enforces container startup ordering, Secret Manager, probes, and workspace subPath isolation
+    assert.match(sidecarYaml, /run\.googleapis\.com\/container-dependencies:\s*'\{"app":\["opencode-sidecar"\]\}'/);
+    assert.match(sidecarYaml, /OPENCODE_SERVER_URL[\s\S]*?http:\/\/127\.0\.0\.1:4096/);
+    assert.match(sidecarYaml, /secretKeyRef:\s*\n\s*name:\s*opencode-password/);
+    assert.match(sidecarYaml, /secretKeyRef:\s*\n\s*name:\s*terminal-access-token/);
+    assert.match(sidecarYaml, /startupProbe:[\s\S]*?\/api\/system\/health/);
+    assert.match(sidecarYaml, /livenessProbe:[\s\S]*?\/api\/system\/health/);
+    assert.match(sidecarYaml, /tcpSocket:\s*\n\s*port:\s*4096/);
+    assert.match(sidecarYaml, /driver:\s*gcsfuse\.run\.googleapis\.com/);
+    assert.match(sidecarYaml, /subPath:\s*workspaces/);
+    assert.match(sidecarYaml, /subPath:\s*opencode/);
+    // OpenCode sidecar must not declare public containerPort ingress
+    const sidecarSection = sidecarYaml.split('- name: opencode-sidecar')[1] ?? '';
+    assert.doesNotMatch(sidecarSection, /containerPort:/);
+
+    // Deployment docs cover minScale billing and persistent storage
+    assert.match(readmeMd, /minScale/i);
+    assert.match(readmeMd, /billing/i);
+    assert.match(readmeMd, /Secret Manager/i);
+    assert.match(readmeMd, /gcsfuse/i);
+  });
 });

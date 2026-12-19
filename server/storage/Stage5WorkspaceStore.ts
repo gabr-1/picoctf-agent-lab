@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -15,6 +14,11 @@ import type {
   SolutionExplanationReport,
   VerificationAssessment,
 } from '../../shared/types.js';
+import {
+  cleanupOrphanedTempFiles,
+  readJsonArraySafe,
+  writeJsonFileSafe,
+} from './jsonFilePersistence.js';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -102,19 +106,18 @@ export class Stage5WorkspaceStore {
 
   public async init(): Promise<void> {
     await fs.mkdir(this.dirPath, { recursive: true });
+    await cleanupOrphanedTempFiles(this.dirPath, 'workspaces.');
     this.startupWarnings = [];
     await this.enqueueWrite(async () => {
-      const { records, corrupted } = await this.readAllSafe();
+      const { records, exists, corrupted, backupPath } = await this.readAllSafe();
       if (corrupted) {
         this.startupWarnings.push(
-          'Recovered Stage 5 workspace store from corrupted JSON; unreadable entries were discarded.'
+          `Recovered Stage 5 workspace store from corrupted JSON${backupPath ? ` (backup: ${path.basename(backupPath)})` : ''}; unreadable entries were discarded.`
         );
         await this.writeAll(records);
         return;
       }
-      try {
-        await fs.access(this.filePath);
-      } catch {
+      if (!exists) {
         await this.writeAll([]);
       }
     });
@@ -201,34 +204,20 @@ export class Stage5WorkspaceStore {
 
   private async readAllSafe(): Promise<{
     records: Stage5WorkspaceRecord[];
+    exists: boolean;
     corrupted: boolean;
+    backupPath?: string;
   }> {
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf-8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return { records: [], corrupted: true };
-      }
-      const valid = parsed.filter(isValidRecord);
-      return {
-        records: valid,
-        corrupted: valid.length !== parsed.length,
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { records: [], corrupted: false };
-      }
-      return { records: [], corrupted: true };
-    }
+    const result = await readJsonArraySafe<Stage5WorkspaceRecord>(this.filePath, isValidRecord);
+    return {
+      records: result.items,
+      exists: result.exists,
+      corrupted: result.corrupted,
+      backupPath: result.backupPath,
+    };
   }
 
   private async writeAll(records: Stage5WorkspaceRecord[]): Promise<void> {
-    await fs.mkdir(this.dirPath, { recursive: true });
-    const tmpFile = path.join(
-      this.dirPath,
-      `workspaces.${crypto.randomUUID()}.tmp`
-    );
-    await fs.writeFile(tmpFile, JSON.stringify(records, null, 2), 'utf-8');
-    await fs.rename(tmpFile, this.filePath);
+    await writeJsonFileSafe(this.filePath, records);
   }
 }

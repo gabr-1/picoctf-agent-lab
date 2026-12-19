@@ -47,6 +47,8 @@ export function redactProviderSecrets(text: string, secrets: Array<string | unde
     process.env.GEMINI_API_KEY,
     process.env.TERMINAL_ACCESS_TOKEN,
     process.env.OPENCODE_PASSWORD,
+    process.env.OPENCODE_API_KEY,
+    process.env.EXECUTION_SERVICE_TOKEN,
   ];
   for (const secret of candidateSecrets) {
     if (secret && secret.trim().length > 4) {

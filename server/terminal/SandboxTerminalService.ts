@@ -146,6 +146,7 @@ export class SandboxTerminalService implements TerminalService {
         'GEMINI_API_KEY',
         'OPENROUTER_API_KEY',
         'OPENCODE_PASSWORD',
+        'OPENCODE_API_KEY',
         'MODEL_PROVIDER_CONFIG',
         'TERMINAL_ACCESS_TOKEN',
         'EXECUTION_SERVICE_TOKEN',

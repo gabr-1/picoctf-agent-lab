@@ -3,23 +3,31 @@ import {
   ArrowUpRight,
   FileText,
   Menu,
+  Plus,
+  RotateCcw,
   Search,
-  Settings,
   ShieldCheck,
   TerminalSquare,
   X,
 } from 'lucide-react';
 import {
   CHALLENGE_CATEGORIES,
+  type AgentAnalyzeResponse,
   type ArchitectureOverviewResponse,
   type Challenge,
   type ChallengeCategory,
   type ChallengeFile,
   type ChallengeStatus,
   type ChallengeUpdateInput,
+  type ModelCapability,
+  type ModelsCatalogueResponse,
+  type PublicModelDescriptor,
+  type PublicSolveResult,
+  type SystemConfigurationReport,
 } from '@shared/types';
 import {
   analyzeChallenge,
+  cancelSolve,
   createChallenge,
   deleteChallenge,
   deleteChallengeFile,
@@ -27,13 +35,14 @@ import {
   fetchArchitectureOverview,
   fetchChallenges,
   fetchModelsCatalogue,
+  fetchSolveHistory,
+  fetchSolveStatus,
   fetchSystemConfig,
-  generateChallengeProfile,
-  generateInvestigationPlan,
   refreshModelsCatalogue,
+  retrySolve,
   revalidateSystemConfig,
   setApiAuthToken,
-  startAgentRun,
+  startSolve,
   subscribeAuthState,
   updateChallenge,
   uploadChallengeFile,
@@ -54,22 +63,13 @@ import {
 } from './components/HeroComposer';
 import { OrchestrationDashboard } from './components/OrchestrationDashboard';
 import { SettingsView } from './components/SettingsView';
+import { SolveResultPanel } from './components/SolveResultPanel';
 import { WorkspaceTerminalPanel } from './components/WorkspaceTerminalPanel';
-import type {
-  AgentAnalyzeResponse,
-  ModelCapability,
-  ModelsCatalogueResponse,
-  PublicModelDescriptor,
-  SystemConfigurationReport,
-} from '@shared/types';
 
-type NavSection =
-  | 'composer'
-  | 'workspaces'
-  | 'orchestration'
-  | 'architecture'
-  | 'terminal'
-  | 'settings';
+type PrimaryNav = 'solve' | 'history' | 'details';
+type DetailsTab = 'workspaces' | 'orchestration' | 'terminal' | 'architecture' | 'settings';
+
+const LAST_SOLVE_STORAGE_KEY = 'picoctf_last_solve_id';
 
 const STATUS_LABEL: Record<ChallengeStatus, string> = {
   unsolved: 'Unsolved',
@@ -83,17 +83,57 @@ const STATUS_TEXT_CLASS: Record<ChallengeStatus, string> = {
   solved: 'text-emerald-400',
 };
 
+const SOLVE_OUTCOME_LABEL: Record<PublicSolveResult['outcome'], string> = {
+  pending: 'Running',
+  flag_found: 'Verified Flag',
+  not_verified: 'Not Verified',
+  failed: 'Stopped',
+};
+
+const SOLVE_OUTCOME_CLASS: Record<PublicSolveResult['outcome'], string> = {
+  pending: 'text-cyan-300',
+  flag_found: 'text-emerald-400',
+  not_verified: 'text-amber-300',
+  failed: 'text-amber-300',
+};
+
 function deriveChallengeTitle(description: string, category: ChallengeCategory): string {
   const firstLine = description.split(/\r?\n/)[0]?.trim() ?? '';
   if (!firstLine) {
-    return `${category} Investigation`;
+    return `${category} Challenge`;
   }
   return firstLine.length > 54 ? `${firstLine.slice(0, 51)}...` : firstLine;
 }
 
+function readLastSolveId(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(LAST_SOLVE_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastSolveId(solveId: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (solveId) {
+      window.localStorage.setItem(LAST_SOLVE_STORAGE_KEY, solveId);
+    } else {
+      window.localStorage.removeItem(LAST_SOLVE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
 export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeNav, setActiveNav] = useState<NavSection>('composer');
+  const [primaryNav, setPrimaryNav] = useState<PrimaryNav>('solve');
+  const [detailsTab, setDetailsTab] = useState<DetailsTab>('workspaces');
+
+  const [activeSolveRun, setActiveSolveRun] = useState<PublicSolveResult | null>(null);
+  const [solveHistory, setSolveHistory] = useState<PublicSolveResult[]>([]);
+  const [retryingSolveId, setRetryingSolveId] = useState<string | null>(null);
 
   const [challenges, setChallenges] = useState<Challenge[]>([]);
   const [loadingChallenges, setLoadingChallenges] = useState(true);
@@ -101,14 +141,14 @@ export function App() {
 
   const [selectedChallengeId, setSelectedChallengeId] = useState<string | null>(null);
   const [terminalChallengeId, setTerminalChallengeId] = useState<string | null>(null);
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('guided');
-  const [selectedModelId, setSelectedModelId] = useState<string>('auto');
-  const [selectedModelDescriptor, setSelectedModelDescriptor] =
-    useState<PublicModelDescriptor | null>(null);
+  const [executionMode] = useState<ExecutionMode>('solve');
+  const [selectedModelId] = useState<string>('auto');
+  const [selectedModelDescriptor] = useState<PublicModelDescriptor | null>(null);
 
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const [composerProgress, setComposerProgress] = useState<string | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [composerKey, setComposerKey] = useState(0);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'All' | ChallengeCategory>('All');
@@ -134,7 +174,6 @@ export function App() {
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState('');
   const [freeOnlyModels, setFreeOnlyModels] = useState(true);
-  const [modelCapabilityFilter, setModelCapabilityFilter] = useState<ModelCapability | ''>('');
 
   const [analysisByChallengeId, setAnalysisByChallengeId] = useState<
     Record<string, AgentAnalyzeResponse>
@@ -145,12 +184,7 @@ export function App() {
   >({});
 
   const [detailInitialTab, setDetailInitialTab] = useState<WorkspaceTabId>('intelligence');
-  const [detailInitialAiView, setDetailInitialAiView] = useState<'orchestration' | 'single'>(
-    'orchestration'
-  );
-  const [detailInitialRunId, setDetailInitialRunId] = useState<string | null>(null);
   const [detailLaunchNonce, setDetailLaunchNonce] = useState<number>(0);
-  const [intelligenceRefreshNonce, setIntelligenceRefreshNonce] = useState<number>(0);
 
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [hasAuthToken, setHasAuthToken] = useState<boolean>(false);
@@ -166,6 +200,15 @@ export function App() {
       setLoadError(err instanceof Error ? err.message : 'Failed to load challenges.');
     } finally {
       setLoadingChallenges(false);
+    }
+  }, []);
+
+  const loadSolveHistory = useCallback(async () => {
+    try {
+      const runs = await fetchSolveHistory(30);
+      setSolveHistory(runs);
+    } catch {
+      // Non-fatal
     }
   }, []);
 
@@ -215,7 +258,7 @@ export function App() {
       const refreshed = await refreshModelsCatalogue({
         search: modelSearch,
         freeOnly: freeOnlyModels,
-        capability: modelCapabilityFilter,
+        capability: '' as ModelCapability | '',
         limit: 60,
       });
       setModelsCatalogue(refreshed);
@@ -231,7 +274,7 @@ export function App() {
     } finally {
       setRefreshingModels(false);
     }
-  }, [modelSearch, freeOnlyModels, modelCapabilityFilter]);
+  }, [modelSearch, freeOnlyModels]);
 
   useEffect(() => {
     return subscribeAuthState((next) => {
@@ -240,15 +283,39 @@ export function App() {
     });
   }, []);
 
-  const handleUnlockWithToken = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = authTokenDraft.trim();
-    if (!clean) return;
-    setApiAuthToken(clean);
-    setAuthTokenDraft('');
-    await Promise.all([loadChallenges(), loadArchitecture(), handleRefreshModels()]);
-  };
+  // Poll active running solve run until terminal state
+  useEffect(() => {
+    if (!activeSolveRun || activeSolveRun.status !== 'running') return;
+    let active = true;
+    const interval = setInterval(async () => {
+      try {
+        const updated = await fetchSolveStatus(activeSolveRun.solveId);
+        if (active && updated) {
+          setActiveSolveRun(updated);
+          if (updated.status !== 'running') {
+            void loadSolveHistory();
+            void loadChallenges();
+          }
+        }
+      } catch {
+        // Ignore transient polling errors
+      }
+    }, 1500);
 
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [activeSolveRun, loadChallenges, loadSolveHistory]);
+
+  // Persist last solve run id across page refreshes
+  useEffect(() => {
+    if (activeSolveRun?.solveId) {
+      writeLastSolveId(activeSolveRun.solveId);
+    }
+  }, [activeSolveRun?.solveId]);
+
+  // Initial hydration (challenges, history, last solve run, diagnostics)
   useEffect(() => {
     let active = true;
 
@@ -268,6 +335,31 @@ export function App() {
         if (active) {
           setLoadingChallenges(false);
         }
+      });
+
+    fetchSolveHistory(30)
+      .then((runs) => {
+        if (!active) return;
+        setSolveHistory(runs);
+        const savedSolveId = readLastSolveId();
+        if (savedSolveId) {
+          fetchSolveStatus(savedSolveId)
+            .then((found) => {
+              if (active && found) {
+                setActiveSolveRun(found);
+              }
+            })
+            .catch(() => {
+              if (active && runs.length > 0 && runs[0].status === 'running') {
+                setActiveSolveRun(runs[0]);
+              }
+            });
+        } else if (runs.length > 0 && runs[0].status === 'running') {
+          setActiveSolveRun(runs[0]);
+        }
+      })
+      .catch(() => {
+        // Non-fatal if solve history cannot be loaded initially
       });
 
     fetchArchitectureOverview()
@@ -317,15 +409,11 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-
     const timer = setTimeout(() => {
-      if (active) {
-        setLoadingModels(true);
-      }
+      if (active) setLoadingModels(true);
       fetchModelsCatalogue({
         search: modelSearch,
         freeOnly: freeOnlyModels,
-        capability: modelCapabilityFilter,
         limit: 60,
       })
         .then((catalogue) => {
@@ -342,9 +430,7 @@ export function App() {
           }
         })
         .finally(() => {
-          if (active) {
-            setLoadingModels(false);
-          }
+          if (active) setLoadingModels(false);
         });
     }, 150);
 
@@ -352,7 +438,7 @@ export function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [modelSearch, freeOnlyModels, modelCapabilityFilter]);
+  }, [modelSearch, freeOnlyModels]);
 
   const selectedChallenge = useMemo(
     () => challenges.find((c) => c.id === selectedChallengeId) ?? null,
@@ -376,9 +462,7 @@ export function App() {
       if (statusFilter !== 'all' && challenge.status !== statusFilter) {
         return false;
       }
-      if (!query) {
-        return true;
-      }
+      if (!query) return true;
       return (
         challenge.title.toLowerCase().includes(query) ||
         challenge.description.toLowerCase().includes(query) ||
@@ -400,98 +484,92 @@ export function App() {
     };
   }, [challenges]);
 
-  const openEditModal = (challenge: Challenge) => {
-    setEditingChallenge(challenge);
-    setModalError(null);
-    setModalOpen(true);
+  const handleNewSolve = () => {
+    setActiveSolveRun(null);
+    writeLastSolveId(null);
+    setComposerError(null);
+    setComposerKey((k) => k + 1);
+    setSelectedChallengeId(null);
+    setPrimaryNav('solve');
+    setMobileMenuOpen(false);
+  };
+
+  const handleCancelSolve = async (solveId: string) => {
+    try {
+      const cancelled = await cancelSolve(solveId);
+      setActiveSolveRun(cancelled);
+      void loadSolveHistory();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleRetrySolve = async (solveId: string) => {
+    setRetryingSolveId(solveId);
+    setComposerError(null);
+    try {
+      const nextRun = await retrySolve(solveId);
+      setActiveSolveRun(nextRun);
+      setPrimaryNav('solve');
+      void loadSolveHistory();
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : 'Unable to retry solve run.');
+    } finally {
+      setRetryingSolveId(null);
+    }
+  };
+
+  const handleUnlockWithToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = authTokenDraft.trim();
+    if (!clean) return;
+    setApiAuthToken(clean);
+    setAuthTokenDraft('');
+    await Promise.all([
+      loadChallenges(),
+      loadSolveHistory(),
+      loadArchitecture(),
+      handleRefreshModels(),
+    ]);
   };
 
   const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
     setComposerSubmitting(true);
     setComposerError(null);
-    setComposerProgress(
-      payload.targetChallengeId === 'new'
-        ? 'Creating isolated challenge workspace...'
-        : 'Updating challenge workspace...'
-    );
+    setComposerProgress('Creating challenge workspace...');
 
     try {
-      setExecutionMode(payload.executionMode);
-      setSelectedModelId(payload.modelChoice);
-      setSelectedModelDescriptor(payload.selectedModel ?? null);
-
-      const cleanObjective = payload.objective.trim();
       const cleanRawDesc = payload.description.trim();
-      const combinedPrompt = [
-        cleanObjective ? `Objective: ${cleanObjective}` : '',
-        cleanRawDesc,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const cleanDesc =
+        cleanRawDesc || `Workspace created for ${payload.category} file inspection.`;
+      const cleanTitle =
+        payload.title.trim() || deriveChallengeTitle(cleanDesc, payload.category);
 
-      let targetId: string;
-      let targetChallenge: Challenge;
+      const targetChallenge = await createChallenge({
+        title: cleanTitle,
+        category: payload.category,
+        difficulty: 'easy',
+        points: 100,
+        status: 'in_progress',
+        source: 'PicoCTF Agent Lab',
+        description: cleanDesc,
+        notes: payload.instructions ? `Instructions: ${payload.instructions}` : '',
+        autoDetectInstance: true,
+        autoDetectCategory: true,
+        ...(payload.instructions ? { instructions: payload.instructions } : {}),
+        ...(payload.officialLinks ? { officialLinks: payload.officialLinks } : {}),
+      });
 
-      if (payload.targetChallengeId === 'new') {
-        const cleanDesc =
-          cleanRawDesc ||
-          cleanObjective ||
-          `Workspace created for ${payload.category} file inspection.`;
-        const cleanTitle =
-          payload.title.trim() || deriveChallengeTitle(cleanDesc, payload.category);
-
-        setComposerProgress('Creating isolated workspace & analyzing competition instance cues...');
-        targetChallenge = await createChallenge({
-          title: cleanTitle,
-          category: payload.category,
-          difficulty: 'easy',
-          points: 100,
-          status: 'in_progress',
-          source: 'Authorized Workspace',
-          description: cleanDesc,
-          notes: [
-            cleanObjective ? `Objective: ${cleanObjective}` : '',
-            payload.instructions ? `Instructions: ${payload.instructions}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n\n'),
-          autoDetectInstance: true,
-          autoDetectCategory: payload.autoDetectCategory,
-          ...(payload.instructions ? { instructions: payload.instructions } : {}),
-          ...(payload.officialLinks ? { officialLinks: payload.officialLinks } : {}),
-        });
-        targetId = targetChallenge.id;
-        setChallenges((prev) => [targetChallenge, ...prev]);
-        setTerminalChallengeId(targetId);
-      } else {
-        const existing = challenges.find((c) => c.id === payload.targetChallengeId);
-        if (!existing) {
-          throw new Error('Selected challenge workspace was not found.');
-        }
-        targetId = existing.id;
-        targetChallenge = existing;
-        setTerminalChallengeId(targetId);
-
-        if (combinedPrompt) {
-          const appendedNotes = existing.notes
-            ? `${existing.notes}\n\n${combinedPrompt}`
-            : combinedPrompt;
-          targetChallenge = await updateChallenge(existing.id, {
-            notes: appendedNotes,
-            status: existing.status === 'unsolved' ? 'in_progress' : existing.status,
-          });
-          setChallenges((prev) =>
-            prev.map((c) => (c.id === targetChallenge.id ? targetChallenge : c))
-          );
-        }
-      }
+      const targetId = targetChallenge.id;
+      setChallenges((prev) => [targetChallenge, ...prev]);
+      setTerminalChallengeId(targetId);
 
       if (payload.files.length > 0) {
         const uploadedFiles: ChallengeFile[] = [];
         for (let i = 0; i < payload.files.length; i += 1) {
           const file = payload.files[i];
           setComposerProgress(
-            `Staging artifact ${i + 1} of ${payload.files.length} (${file.name})...`
+            `Staging file ${i + 1} of ${payload.files.length} (${file.name})...`
           );
           const uploaded = await uploadChallengeFile(targetId, file);
           uploadedFiles.push(uploaded);
@@ -507,62 +585,33 @@ export function App() {
               : c
           )
         );
-      }
-
-      // Inspect uploaded workspace files & updated instructions/links for remote instance cues
-      if (
-        payload.files.length > 0 ||
-        payload.targetChallengeId !== 'new'
-      ) {
-        setComposerProgress('Checking workspace files & instructions for remote instances...');
         try {
           const detectedRes = await detectStoredChallengeInstance(targetId, {
             ...(payload.instructions ? { instructions: payload.instructions } : {}),
             ...(payload.officialLinks ? { officialLinks: payload.officialLinks } : {}),
-            modelChoice: payload.modelChoice || 'auto',
+            modelChoice: 'auto',
           });
           setChallenges((prev) =>
             prev.map((c) => (c.id === detectedRes.challenge.id ? detectedRes.challenge : c))
           );
         } catch {
-          // Non-fatal if detection refresh fails; workspace remains ready for local analysis
+          // Non-fatal
         }
       }
 
-      if (payload.executionMode === 'agent') {
-        setComposerProgress('Launching multi-agent specialist orchestration...');
-        const startedRun = await startAgentRun({
-          challengeId: targetId,
-          modelChoice: payload.modelChoice || 'auto',
-          userPrompt: combinedPrompt || undefined,
-          includeFiles: true,
-        });
-        setDetailInitialTab('specialists');
-        setDetailInitialAiView('orchestration');
-        setDetailInitialRunId(startedRun.runId);
-        setDetailLaunchNonce((n) => n + 1);
-        setSelectedChallengeId(targetId);
-        setActiveNav('workspaces');
-      } else {
-        setComposerProgress('Generating Challenge Intelligence profile & investigation plan...');
-        try {
-          await generateChallengeProfile(targetId, {
-            modelChoice: payload.modelChoice || 'auto',
-          });
-          await generateInvestigationPlan(targetId, false);
-          setIntelligenceRefreshNonce((n) => n + 1);
-        } catch {
-          // ChallengeIntelligencePanel displays retry/manual controls if auto-generation fails
-        }
-        setDetailInitialTab('intelligence');
-        setDetailInitialAiView('orchestration');
-        setDetailInitialRunId(null);
-        setDetailLaunchNonce((n) => n + 1);
-        setSelectedChallengeId(targetId);
-        setActiveNav('workspaces');
-      }
+      setComposerProgress('Launching autonomous investigation & verification...');
+      const solveRun = await startSolve({
+        challengeId: targetId,
+        modelChoice: 'auto',
+        instructions: payload.instructions || undefined,
+        officialLinks: payload.officialLinks,
+      });
+      setActiveSolveRun(solveRun);
+      setSolveHistory((prev) => [solveRun, ...prev.filter((r) => r.solveId !== solveRun.solveId)]);
+      setSelectedChallengeId(null);
+      setPrimaryNav('solve');
     } catch (err) {
-      setComposerError(err instanceof Error ? err.message : 'Unable to start investigation.');
+      setComposerError(err instanceof Error ? err.message : 'Unable to start challenge solve.');
     } finally {
       setComposerSubmitting(false);
       setComposerProgress(null);
@@ -580,7 +629,7 @@ export function App() {
     try {
       const result = await analyzeChallenge({
         challengeId,
-        modelChoice: modelChoice || selectedModelId || 'auto',
+        modelChoice: modelChoice || 'auto',
         userPrompt,
         includeFiles,
       });
@@ -592,6 +641,20 @@ export function App() {
     } finally {
       setAnalyzingChallengeId((current) => (current === challengeId ? null : current));
     }
+  };
+
+  const openEditModal = (challenge: Challenge) => {
+    setEditingChallenge(challenge);
+    setModalError(null);
+    setModalOpen(true);
+  };
+
+  const openWorkspaceDiagnostics = (challengeId: string) => {
+    setDetailInitialTab('intelligence');
+    setDetailLaunchNonce((n) => n + 1);
+    setSelectedChallengeId(challengeId);
+    setDetailsTab('workspaces');
+    setPrimaryNav('details');
   };
 
   const handleModalSubmit = async (payload: ChallengeModalSubmitPayload) => {
@@ -608,8 +671,7 @@ export function App() {
       } else {
         const created = await createChallenge(cleanPayload);
         setChallenges((prev) => [created, ...prev]);
-        setSelectedChallengeId(created.id);
-        setActiveNav('workspaces');
+        openWorkspaceDiagnostics(created.id);
       }
       setModalOpen(false);
     } catch (err) {
@@ -627,6 +689,11 @@ export function App() {
   const handleChallengeDelete = async (id: string) => {
     await deleteChallenge(id);
     setChallenges((prev) => prev.filter((c) => c.id !== id));
+    setSolveHistory((prev) => prev.filter((r) => r.challengeId !== id));
+    if (activeSolveRun?.challengeId === id) {
+      setActiveSolveRun(null);
+      writeLastSolveId(null);
+    }
     if (selectedChallengeId === id) {
       setSelectedChallengeId(null);
     }
@@ -666,14 +733,8 @@ export function App() {
     );
   };
 
-  const renderChallengeTable = (secondary = false) => (
-    <section
-      className={`overflow-hidden rounded-2xl border backdrop-blur-md transition-colors duration-150 ${
-        secondary
-          ? 'border-white/[0.06] bg-[#080e1c]/50'
-          : 'border-white/10 bg-[#0b1120]/85'
-      }`}
-    >
+  const renderChallengeTable = () => (
+    <section className="overflow-hidden rounded-2xl border border-white/10 bg-[#0b1120]/85">
       {loadError ? (
         <div className="p-6 text-sm text-red-300">
           <p>{loadError}</p>
@@ -700,7 +761,7 @@ export function App() {
           </p>
           <p className="mt-1 text-xs text-slate-400">
             {challenges.length === 0
-              ? 'Use the composer above or create a challenge to stage artifacts and open the terminal.'
+              ? 'Paste a challenge in the Solve screen to start an autonomous investigation.'
               : 'Adjust your search query, category, or status filter.'}
           </p>
         </div>
@@ -711,8 +772,6 @@ export function App() {
               <tr className="border-b border-white/10 text-xs font-medium text-slate-400">
                 <th className="px-6 py-3">Challenge Workspace</th>
                 <th className="px-4 py-3">Category</th>
-                <th className="px-4 py-3">Difficulty</th>
-                <th className="px-4 py-3 text-right">Points</th>
                 <th className="px-4 py-3 text-right">Files</th>
                 <th className="px-6 py-3">Status</th>
               </tr>
@@ -721,13 +780,7 @@ export function App() {
               {filteredChallenges.map((challenge) => (
                 <tr
                   key={challenge.id}
-                  onClick={() => {
-                    setDetailInitialTab('intelligence');
-                    setDetailInitialAiView('orchestration');
-                    setDetailInitialRunId(null);
-                    setSelectedChallengeId(challenge.id);
-                    setActiveNav('workspaces');
-                  }}
+                  onClick={() => openWorkspaceDiagnostics(challenge.id)}
                   className="cursor-pointer transition-colors duration-150 hover:bg-white/[0.035]"
                 >
                   <td className="px-6 py-3.5">
@@ -735,16 +788,9 @@ export function App() {
                       <span>{challenge.title}</span>
                       <ArrowUpRight className="h-3.5 w-3.5 text-slate-500" />
                     </div>
-                    <div className="mt-0.5 text-xs text-slate-500">{challenge.source}</div>
                   </td>
                   <td className="px-4 py-3.5 text-cyan-300/90 whitespace-nowrap">
                     {challenge.category}
-                  </td>
-                  <td className="px-4 py-3.5 capitalize text-slate-400 whitespace-nowrap">
-                    {challenge.difficulty}
-                  </td>
-                  <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                    {challenge.points}
                   </td>
                   <td className="px-4 py-3.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
                     <span className="inline-flex items-center gap-1">
@@ -768,39 +814,188 @@ export function App() {
     </section>
   );
 
+  const renderHistoryView = () => (
+    <div className="mx-auto max-w-4xl space-y-8">
+      <div>
+        <h1 className="font-display text-xl font-semibold tracking-tight text-slate-100">
+          Solve History
+        </h1>
+        <p className="mt-1 text-sm text-slate-400">
+          Review previous autonomous runs, copy verified flags, or retry blocked investigations.
+        </p>
+      </div>
+
+      {solveHistory.length > 0 ? (
+        <section className="overflow-hidden rounded-2xl border border-white/10 bg-[#0b1120]/85">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-white/10 text-xs font-medium text-slate-400">
+                  <th className="px-6 py-3">Challenge</th>
+                  <th className="px-4 py-3">Outcome</th>
+                  <th className="px-4 py-3">Flag</th>
+                  <th className="px-6 py-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {solveHistory.map((run) => (
+                  <tr key={run.solveId} className="hover:bg-white/[0.025]">
+                    <td className="px-6 py-3.5">
+                      <div className="font-medium text-slate-100">{run.challengeTitle}</div>
+                      <div className="mt-0.5 text-xs text-slate-500">
+                        {run.detectedCategory} · {new Date(run.startedAt).toLocaleString()}
+                      </div>
+                    </td>
+                    <td
+                      className={`px-4 py-3.5 text-xs font-medium whitespace-nowrap ${
+                        SOLVE_OUTCOME_CLASS[run.outcome]
+                      }`}
+                    >
+                      {SOLVE_OUTCOME_LABEL[run.outcome]}
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-slate-300">
+                      {run.verified && run.verifiedFlag ? (
+                        <span className="select-all text-emerald-300">{run.verifiedFlag}</span>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                    </td>
+                    <td className="px-6 py-3.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSolveRun(run);
+                            setPrimaryNav('solve');
+                          }}
+                          className="rounded-md px-2 py-1 text-xs font-medium text-cyan-300 hover:bg-white/5 hover:text-cyan-200"
+                        >
+                          Open
+                        </button>
+                        {!run.verified && run.status !== 'running' ? (
+                          <button
+                            type="button"
+                            disabled={retryingSolveId === run.solveId}
+                            onClick={() => void handleRetrySolve(run.solveId)}
+                            className="inline-flex items-center gap-1 rounded-md border border-white/15 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Retry</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : (
+        <section className="rounded-2xl border border-white/10 bg-[#0b1120]/85 px-6 py-10 text-center">
+          <p className="text-sm font-medium text-slate-200">No solve runs yet</p>
+          <p className="mt-1 text-xs text-slate-400">
+            Submit a challenge from the Solve screen to build your investigation history.
+          </p>
+        </section>
+      )}
+
+      {challenges.length > 0 ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-200">
+              Saved Challenge Workspaces ({challenges.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setDetailsTab('workspaces');
+                setSelectedChallengeId(null);
+                setPrimaryNav('details');
+              }}
+              className="text-xs font-medium text-cyan-300 hover:text-cyan-200"
+            >
+              Inspect in Technical Details
+            </button>
+          </div>
+          {renderChallengeTable()}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const renderDetailsNav = () => {
+    const tabs: Array<{ id: DetailsTab; label: string }> = [
+      { id: 'workspaces', label: `Workspaces (${challenges.length})` },
+      { id: 'orchestration', label: 'Orchestration' },
+      { id: 'terminal', label: 'Terminal' },
+      { id: 'architecture', label: 'Architecture' },
+      { id: 'settings', label: 'Settings' },
+    ];
+
+    return (
+      <div className="mb-6 flex items-center gap-6 overflow-x-auto border-b border-white/[0.08]">
+        {tabs.map((tab) => {
+          const isActive = detailsTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setSelectedChallengeId(null);
+                setDetailsTab(tab.id);
+                if (tab.id === 'settings') void loadSystemConfig();
+                if (tab.id === 'terminal') {
+                  setTerminalChallengeId((prev) => prev ?? challenges[0]?.id ?? null);
+                }
+              }}
+              className={`border-b-2 pb-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                isActive
+                  ? 'border-cyan-400 text-cyan-200'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className="lab-ambient-backdrop flex min-h-screen flex-col text-slate-100">
       <div aria-hidden="true" className="lab-grid-overlay pointer-events-none fixed inset-0 z-0" />
 
-      {/* Top Navigation Bar (Compact, Transparent, Visually Secondary 3-Zone Contract) */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.05] bg-gradient-to-b from-[#050811]/85 via-[#050811]/55 to-transparent backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-8">
+      {/* Clean 3-Zone Top Navigation Bar */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[#050811]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-6 px-4 sm:px-8">
+          {/* Left: Wordmark */}
           <button
             type="button"
             onClick={() => {
               setSelectedChallengeId(null);
-              setActiveNav('composer');
+              setPrimaryNav('solve');
             }}
-            className="inline-flex items-center gap-2 rounded-md font-display text-sm font-semibold tracking-tight text-slate-200 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-md font-display text-sm font-semibold tracking-tight text-slate-100 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0"
           >
-            <ShieldCheck className="h-4 w-4 text-cyan-400/85" />
+            <ShieldCheck className="h-4 w-4 text-cyan-400" />
             <span>PicoCTF Agent Lab</span>
           </button>
 
+          {/* Center: 3 primary items */}
           <nav
-            className="hidden items-center gap-6 text-[13px] font-medium md:flex"
+            className="hidden items-center gap-7 text-sm font-medium md:flex"
             aria-label="Main navigation"
           >
             <button
               type="button"
               onClick={() => {
                 setSelectedChallengeId(null);
-                setActiveNav('composer');
+                setPrimaryNav('solve');
               }}
-              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'composer' && !selectedChallenge
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+              className={`rounded-md py-1 transition-colors whitespace-nowrap shrink-0 ${
+                primaryNav === 'solve' ? 'text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Solve
@@ -809,83 +1004,44 @@ export function App() {
               type="button"
               onClick={() => {
                 setSelectedChallengeId(null);
-                setActiveNav('workspaces');
+                setPrimaryNav('history');
+                void loadSolveHistory();
               }}
-              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'workspaces' || Boolean(selectedChallenge)
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+              className={`rounded-md py-1 transition-colors whitespace-nowrap shrink-0 ${
+                primaryNav === 'history' ? 'text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Workspaces ({challenges.length})
+              History
             </button>
             <button
               type="button"
               onClick={() => {
                 setSelectedChallengeId(null);
-                setActiveNav('orchestration');
+                setPrimaryNav('details');
               }}
-              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'orchestration' && !selectedChallenge
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+              className={`rounded-md py-1 transition-colors whitespace-nowrap shrink-0 ${
+                primaryNav === 'details' ? 'text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Orchestration
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedChallengeId(null);
-                setActiveNav('architecture');
-              }}
-              className={`rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'architecture'
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Architecture
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTerminalChallengeId((prev) => selectedChallengeId ?? prev ?? challenges[0]?.id ?? null);
-                setSelectedChallengeId(null);
-                setActiveNav('terminal');
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'terminal' && !selectedChallenge
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <TerminalSquare className="h-3.5 w-3.5" />
-              <span>Terminal</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedChallengeId(null);
-                setActiveNav('settings');
-                void loadSystemConfig();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-1 py-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0 ${
-                activeNav === 'settings' && !selectedChallenge
-                  ? 'text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Settings className="h-3.5 w-3.5" />
-              <span>Settings</span>
+              Technical Details
             </button>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0 md:hidden">
+          {/* Right: Primary action */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleNewSolve}
+              className="hidden h-8 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0 md:inline-flex"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>New Solve</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setMobileMenuOpen((prev) => !prev)}
-              className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+              className="rounded-lg border border-white/10 bg-white/5 p-2 text-slate-300 transition-colors hover:text-white md:hidden"
               aria-label="Toggle navigation menu"
             >
               {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
@@ -893,7 +1049,6 @@ export function App() {
           </div>
         </div>
 
-        {/* Mobile Nav Menu */}
         {mobileMenuOpen ? (
           <div className="border-t border-white/10 bg-[#080d17] px-4 py-3 md:hidden">
             <div className="flex flex-col gap-1">
@@ -901,7 +1056,7 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setSelectedChallengeId(null);
-                  setActiveNav('composer');
+                  setPrimaryNav('solve');
                   setMobileMenuOpen(false);
                 }}
                 className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
@@ -912,60 +1067,32 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setSelectedChallengeId(null);
-                  setActiveNav('workspaces');
+                  setPrimaryNav('history');
+                  void loadSolveHistory();
                   setMobileMenuOpen(false);
                 }}
                 className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
               >
-                Workspaces ({challenges.length})
+                History
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setSelectedChallengeId(null);
-                  setActiveNav('orchestration');
+                  setPrimaryNav('details');
                   setMobileMenuOpen(false);
                 }}
                 className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
               >
-                Orchestration
+                Technical Details
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedChallengeId(null);
-                  setActiveNav('architecture');
-                  setMobileMenuOpen(false);
-                }}
-                className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
+                onClick={handleNewSolve}
+                className="mt-1 inline-flex items-center gap-2 rounded-lg border border-white/15 px-3 py-2 text-left text-sm font-medium text-cyan-200 hover:bg-white/5"
               >
-                Architecture
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setTerminalChallengeId((prev) => selectedChallengeId ?? prev ?? challenges[0]?.id ?? null);
-                  setSelectedChallengeId(null);
-                  setActiveNav('terminal');
-                  setMobileMenuOpen(false);
-                }}
-                className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
-              >
-                <TerminalSquare className="h-4 w-4 text-cyan-300" />
-                <span>Terminal</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedChallengeId(null);
-                  setActiveNav('settings');
-                  setMobileMenuOpen(false);
-                  void loadSystemConfig();
-                }}
-                className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-200 hover:bg-white/5"
-              >
-                <Settings className="h-4 w-4 text-cyan-300" />
-                <span>Settings</span>
+                <Plus className="h-4 w-4" />
+                <span>New Solve</span>
               </button>
             </div>
           </div>
@@ -982,7 +1109,7 @@ export function App() {
             <div>
               <p className="font-semibold text-amber-200">Operator Access Token Required</p>
               <p className="text-amber-200/80">
-                Server bearer authentication is enabled. Enter your operator token (held in memory only, never saved to browser storage).
+                Server bearer authentication is enabled. Enter your operator token (held in memory only).
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -996,15 +1123,15 @@ export function App() {
               />
               <button
                 type="submit"
-                className="rounded-lg bg-cyan-400 px-3 py-1.5 font-semibold text-slate-950 hover:brightness-110 whitespace-nowrap"
+                className="rounded-lg bg-cyan-400 px-3 py-1.5 font-semibold text-slate-950 hover:bg-cyan-300 whitespace-nowrap"
               >
-                Unlock Workspace
+                Unlock
               </button>
             </div>
           </form>
         ) : hasAuthToken ? (
           <div className="mb-4 flex items-center justify-end gap-2 text-[11px] text-slate-400">
-            <span>Operator session unlocked (in-memory only)</span>
+            <span>Operator session active (in-memory)</span>
             <button
               type="button"
               onClick={() => setApiAuthToken('')}
@@ -1015,269 +1142,235 @@ export function App() {
           </div>
         ) : null}
 
-        {activeNav === 'architecture' ? (
-          <ArchitectureView
-            overview={architecture}
-            loading={loadingArch}
-            error={archError}
-            onRetry={() => void loadArchitecture()}
-            modelsCatalogue={modelsCatalogue}
-            loadingModels={loadingModels}
-            refreshingModels={refreshingModels}
-            modelsError={modelsError}
-            freeOnlyModels={freeOnlyModels}
-            modelSearch={modelSearch}
-            onFreeOnlyChange={setFreeOnlyModels}
-            onModelSearchChange={setModelSearch}
-            onRefreshModels={() => void handleRefreshModels()}
-          />
-        ) : activeNav === 'settings' && !selectedChallenge ? (
-          <SettingsView
-            config={systemConfig}
-            loading={loadingConfig}
-            validating={validatingConfig}
-            error={configError}
-            onRetry={() => void loadSystemConfig()}
-            onRevalidate={handleRevalidateConfig}
-            onConfigUpdated={setSystemConfig}
-            onKeyConfigured={() => void handleRefreshModels()}
-          />
-        ) : activeNav === 'terminal' && !selectedChallenge ? (
-          <div className="space-y-4">
-            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0b1120]/85 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-                  <TerminalSquare className="h-4 w-4 text-cyan-300" />
-                  <span>Workspace Terminal</span>
-                </div>
-                {challenges.length > 0 ? (
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-400">
-                    <span>Workspace:</span>
-                    <select
-                      value={activeTerminalChallenge?.id ?? ''}
-                      onChange={(e) => setTerminalChallengeId(e.target.value)}
-                      aria-label="Select terminal challenge workspace"
-                      className="rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-cyan-400/50 focus:outline-none"
-                    >
-                      {challenges.map((chal) => (
-                        <option key={chal.id} value={chal.id} className="bg-slate-900">
-                          {chal.title} ({chal.category})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-              </div>
-
-              {activeTerminalChallenge ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDetailInitialTab('intelligence');
-                    setSelectedChallengeId(activeTerminalChallenge.id);
-                    setActiveNav('workspaces');
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-cyan-200 transition-colors hover:border-cyan-400/40 hover:bg-white/10"
-                >
-                  <span>Open Full Workspace</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" />
-                </button>
-              ) : null}
-            </section>
-
-            {activeTerminalChallenge ? (
-              <WorkspaceTerminalPanel
-                key={activeTerminalChallenge.id}
-                challengeId={activeTerminalChallenge.id}
-              />
-            ) : (
-              <section className="rounded-2xl border border-white/10 bg-[#0b1120]/85 px-6 py-12 text-center">
-                <p className="text-sm font-medium text-slate-200">
-                  No challenge workspace selected yet
-                </p>
-                <p className="mt-1 text-xs text-slate-400">
-                  Describe or paste a CTF challenge in the Solve composer first to launch an isolated `/workspace` terminal.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('composer')}
-                  className="mt-4 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-400 to-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110"
-                >
-                  Open Solve Composer
-                </button>
-              </section>
-            )}
-          </div>
-        ) : activeNav === 'orchestration' && !selectedChallenge ? (
-          <OrchestrationDashboard
-            challenges={challenges}
-            modelsCatalogue={modelsCatalogue}
-            architecture={architecture}
-            defaultModelChoice={selectedModelId}
-            onSelectChallenge={(challengeId) => {
-              setSelectedChallengeId(challengeId);
-              setActiveNav('workspaces');
-            }}
-          />
-        ) : selectedChallenge ? (
-          <ChallengeDetailPanel
-            key={`${selectedChallenge.id}:${detailLaunchNonce}`}
-            challenge={selectedChallenge}
-            architecture={architecture}
-            modelsCatalogue={modelsCatalogue}
-            availableModels={modelsCatalogue?.models}
-            selectedModelDescriptor={selectedModelDescriptor}
-            executionMode={executionMode}
-            selectedModelId={selectedModelId}
-            analysisResult={analysisByChallengeId[selectedChallenge.id] ?? null}
-            analyzing={analyzingChallengeId === selectedChallenge.id}
-            analysisError={analysisErrorByChallengeId[selectedChallenge.id] ?? null}
-            initialWorkspaceTab={detailInitialTab}
-            initialAiViewMode={detailInitialAiView}
-            initialSelectedRunId={detailInitialRunId}
-            intelligenceRefreshTrigger={intelligenceRefreshNonce}
-            onAnalyze={handleAnalyzeChallenge}
-            onBack={() => {
-              setSelectedChallengeId(null);
-              setActiveNav('composer');
-            }}
-            onEdit={openEditModal}
-            onUpdate={handleChallengeUpdate}
-            onChallengeUpdated={(updated) =>
-              setChallenges((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-            }
-            onDelete={handleChallengeDelete}
-            onUploadFile={handleFileUpload}
-            onDeleteFile={handleFileDelete}
-          />
-        ) : activeNav === 'workspaces' ? (
-          <div className="space-y-6">
-            <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
-                <div className="text-xs text-slate-400">Total Workspaces</div>
-                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
-                  {stats.total}
-                </div>
-              </div>
-              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
-                <div className="text-xs text-slate-400">In Progress</div>
-                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-300">
-                  {stats.inProgress}
-                </div>
-              </div>
-              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
-                <div className="text-xs text-slate-400">Solved</div>
-                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-400">
-                  {stats.solved}
-                </div>
-              </div>
-              <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
-                <div className="text-xs text-slate-400">Workspace Files</div>
-                <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-cyan-300">
-                  {stats.files}
-                </div>
-              </div>
-            </section>
-
-            {/* Filter Controls */}
-            <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
-              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500" />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search challenge workspaces..."
-                    className="w-full rounded-lg border border-white/10 bg-slate-950/70 py-2 pr-3 pl-9 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={categoryFilter}
-                    onChange={(e) =>
-                      setCategoryFilter(e.target.value as 'All' | ChallengeCategory)
-                    }
-                    aria-label="Filter by category"
-                    className="rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-slate-200 focus:border-cyan-400/50 focus:outline-none"
-                  >
-                    <option value="All" className="bg-slate-900">
-                      All Categories
-                    </option>
-                    {CHALLENGE_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat} className="bg-slate-900">
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/70 p-1">
-                    {(['all', 'unsolved', 'in_progress', 'solved'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setStatusFilter(st)}
-                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                          statusFilter === st
-                            ? 'bg-cyan-500/20 text-cyan-200'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {st === 'all' ? 'All' : STATUS_LABEL[st]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {renderChallengeTable(false)}
-          </div>
-        ) : (
-          <div className="space-y-16 pb-6 sm:space-y-20">
+        {primaryNav === 'solve' ? (
+          <div className="pb-8">
             <HeroComposer
-              challenges={challenges}
-              modelsCatalogue={modelsCatalogue}
-              loadingModels={loadingModels}
-              refreshingModels={refreshingModels}
-              modelsError={modelsError}
-              modelSearch={modelSearch}
-              freeOnlyModels={freeOnlyModels}
-              modelCapabilityFilter={modelCapabilityFilter}
-              onModelSearchChange={setModelSearch}
-              onFreeOnlyChange={setFreeOnlyModels}
-              onCapabilityFilterChange={setModelCapabilityFilter}
-              onRefreshModels={() => void handleRefreshModels()}
+              key={composerKey}
               submitting={composerSubmitting}
               progressMessage={composerProgress}
               error={composerError}
               onSubmit={handleComposerSubmit}
             />
 
-            {/* Visually Secondary Existing Workspaces Section Below Hero */}
-            <section className="mx-auto w-full max-w-4xl space-y-4 border-t border-white/[0.06] pt-8">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-sm font-semibold tracking-tight text-slate-200">
-                    Recent Challenge Workspaces
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Resume an isolated challenge workspace or inspect staged files and terminal history.
-                  </p>
-                </div>
+            {activeSolveRun ? (
+              <SolveResultPanel
+                solveRun={activeSolveRun}
+                retrying={retryingSolveId === activeSolveRun.solveId}
+                onCancel={(solveId) => void handleCancelSolve(solveId)}
+                onRetry={(solveId) => void handleRetrySolve(solveId)}
+                onReset={handleNewSolve}
+                onInspectWorkspace={openWorkspaceDiagnostics}
+              />
+            ) : null}
+          </div>
+        ) : primaryNav === 'history' ? (
+          renderHistoryView()
+        ) : (
+          <div>
+            {renderDetailsNav()}
 
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('workspaces')}
-                  className="rounded-md px-1 py-0.5 text-xs font-medium text-cyan-300/85 transition-colors duration-150 hover:text-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 whitespace-nowrap shrink-0"
-                >
-                  View all workspaces ({challenges.length})
-                </button>
+            {detailsTab === 'architecture' ? (
+              <ArchitectureView
+                overview={architecture}
+                loading={loadingArch}
+                error={archError}
+                onRetry={() => void loadArchitecture()}
+                modelsCatalogue={modelsCatalogue}
+                loadingModels={loadingModels}
+                refreshingModels={refreshingModels}
+                modelsError={modelsError}
+                freeOnlyModels={freeOnlyModels}
+                modelSearch={modelSearch}
+                onFreeOnlyChange={setFreeOnlyModels}
+                onModelSearchChange={setModelSearch}
+                onRefreshModels={() => void handleRefreshModels()}
+              />
+            ) : detailsTab === 'settings' && !selectedChallenge ? (
+              <SettingsView
+                config={systemConfig}
+                loading={loadingConfig}
+                validating={validatingConfig}
+                error={configError}
+                onRetry={() => void loadSystemConfig()}
+                onRevalidate={handleRevalidateConfig}
+                onConfigUpdated={setSystemConfig}
+                onKeyConfigured={() => void handleRefreshModels()}
+              />
+            ) : detailsTab === 'terminal' && !selectedChallenge ? (
+              <div className="space-y-4">
+                <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0b1120]/85 px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                      <TerminalSquare className="h-4 w-4 text-cyan-300" />
+                      <span>Workspace Terminal</span>
+                    </div>
+                    {challenges.length > 0 ? (
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-400">
+                        <span>Workspace:</span>
+                        <select
+                          value={activeTerminalChallenge?.id ?? ''}
+                          onChange={(e) => setTerminalChallengeId(e.target.value)}
+                          aria-label="Select terminal challenge workspace"
+                          className="rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-cyan-400/50 focus:outline-none"
+                        >
+                          {challenges.map((chal) => (
+                            <option key={chal.id} value={chal.id} className="bg-slate-900">
+                              {chal.title} ({chal.category})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                  </div>
+
+                  {activeTerminalChallenge ? (
+                    <button
+                      type="button"
+                      onClick={() => openWorkspaceDiagnostics(activeTerminalChallenge.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-white/10"
+                    >
+                      <span>Open Full Workspace</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </button>
+                  ) : null}
+                </section>
+
+                {activeTerminalChallenge ? (
+                  <WorkspaceTerminalPanel
+                    key={activeTerminalChallenge.id}
+                    challengeId={activeTerminalChallenge.id}
+                  />
+                ) : (
+                  <section className="rounded-2xl border border-white/10 bg-[#0b1120]/85 px-6 py-12 text-center">
+                    <p className="text-sm font-medium text-slate-200">
+                      No challenge workspace available yet
+                    </p>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Submit a challenge from Solve to create an isolated workspace terminal.
+                    </p>
+                  </section>
+                )}
               </div>
+            ) : detailsTab === 'orchestration' && !selectedChallenge ? (
+              <OrchestrationDashboard
+                challenges={challenges}
+                modelsCatalogue={modelsCatalogue}
+                architecture={architecture}
+                defaultModelChoice={selectedModelId}
+                onSelectChallenge={openWorkspaceDiagnostics}
+              />
+            ) : selectedChallenge ? (
+              <ChallengeDetailPanel
+                key={`${selectedChallenge.id}:${detailLaunchNonce}`}
+                challenge={selectedChallenge}
+                architecture={architecture}
+                modelsCatalogue={modelsCatalogue}
+                availableModels={modelsCatalogue?.models}
+                selectedModelDescriptor={selectedModelDescriptor}
+                executionMode={executionMode}
+                selectedModelId={selectedModelId}
+                analysisResult={analysisByChallengeId[selectedChallenge.id] ?? null}
+                analyzing={analyzingChallengeId === selectedChallenge.id}
+                analysisError={analysisErrorByChallengeId[selectedChallenge.id] ?? null}
+                initialWorkspaceTab={detailInitialTab}
+                initialAiViewMode="orchestration"
+                initialSelectedRunId={null}
+                intelligenceRefreshTrigger={0}
+                onAnalyze={handleAnalyzeChallenge}
+                onBack={() => setSelectedChallengeId(null)}
+                onEdit={openEditModal}
+                onUpdate={handleChallengeUpdate}
+                onChallengeUpdated={(updated) =>
+                  setChallenges((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                }
+                onDelete={handleChallengeDelete}
+                onUploadFile={handleFileUpload}
+                onDeleteFile={handleFileDelete}
+              />
+            ) : (
+              <div className="space-y-6">
+                <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                  <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                    <div className="text-xs text-slate-400">Total Workspaces</div>
+                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                      {stats.total}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                    <div className="text-xs text-slate-400">In Progress</div>
+                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-300">
+                      {stats.inProgress}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                    <div className="text-xs text-slate-400">Solved</div>
+                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-400">
+                      {stats.solved}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                    <div className="text-xs text-slate-400">Workspace Files</div>
+                    <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-cyan-300">
+                      {stats.files}
+                    </div>
+                  </div>
+                </section>
 
-              {renderChallengeTable(true)}
-            </section>
+                <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-4">
+                  <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-500" />
+                      <input
+                        type="search"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search challenge workspaces..."
+                        className="w-full rounded-lg border border-white/10 bg-slate-950/70 py-2 pr-3 pl-9 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={categoryFilter}
+                        onChange={(e) =>
+                          setCategoryFilter(e.target.value as 'All' | ChallengeCategory)
+                        }
+                        aria-label="Filter by category"
+                        className="rounded-lg border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-slate-200 focus:border-cyan-400/50 focus:outline-none"
+                      >
+                        <option value="All" className="bg-slate-900">
+                          All Categories
+                        </option>
+                        {CHALLENGE_CATEGORIES.map((cat) => (
+                          <option key={cat} value={cat} className="bg-slate-900">
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/70 p-1">
+                        {(['all', 'unsolved', 'in_progress', 'solved'] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setStatusFilter(st)}
+                            className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              statusFilter === st
+                                ? 'bg-cyan-500/20 text-cyan-200'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {st === 'all' ? 'All' : STATUS_LABEL[st]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {renderChallengeTable()}
+              </div>
+            )}
           </div>
         )}
       </main>
@@ -1286,7 +1379,7 @@ export function App() {
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 sm:px-8">
           <span className="inline-flex items-center gap-1.5">
             <ShieldCheck className="h-3.5 w-3.5 text-teal-400/75" />
-            <span>Authorized educational CTF challenges and isolated workspaces only.</span>
+            <span>Authorized CTF challenges and isolated workspaces only.</span>
           </span>
           <span className="font-mono text-slate-600">PicoCTF Agent Lab</span>
         </div>

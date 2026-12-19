@@ -53,6 +53,8 @@ import type {
   TerminalStatusResponse,
   VerificationAndReportsResponse,
   VerificationAssessment,
+  PublicSolveResult,
+  StartSolveRequest,
 } from '@shared/types';
 
 export interface ModelsCatalogueQuery {
@@ -1174,4 +1176,52 @@ export async function rejectOpenCodeProposal(
     }
   );
   return parseJsonResponse<{ proposal: OpenCodeProposal }>(res);
+}
+
+// ===== AUTOMATED CHALLENGE SOLVE WORKFLOW =====
+
+export async function startSolve(payload: StartSolveRequest): Promise<PublicSolveResult> {
+  const res = await authorizedFetch('/api/solve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{ solveRun: PublicSolveResult }>(res);
+  return data.solveRun;
+}
+
+export async function fetchSolveStatus(solveId: string): Promise<PublicSolveResult> {
+  const res = await authorizedFetch(`/api/solve/${encodeURIComponent(solveId)}`);
+  const data = await parseJsonResponse<{ solveRun: PublicSolveResult }>(res);
+  return data.solveRun;
+}
+
+export async function fetchChallengeLatestSolve(
+  challengeId: string
+): Promise<PublicSolveResult | null> {
+  const res = await authorizedFetch(`/api/solve/challenge/${encodeURIComponent(challengeId)}`);
+  const data = await parseJsonResponse<{ solveRun: PublicSolveResult | null }>(res);
+  return data.solveRun;
+}
+
+export async function fetchSolveHistory(limit = 25): Promise<PublicSolveResult[]> {
+  const res = await authorizedFetch(`/api/solve?limit=${encodeURIComponent(String(limit))}`);
+  const data = await parseJsonResponse<{ solveRuns: PublicSolveResult[] }>(res);
+  return data.solveRuns;
+}
+
+export async function retrySolve(solveId: string): Promise<PublicSolveResult> {
+  const res = await authorizedFetch(`/api/solve/${encodeURIComponent(solveId)}/retry`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ solveRun: PublicSolveResult }>(res);
+  return data.solveRun;
+}
+
+export async function cancelSolve(solveId: string): Promise<PublicSolveResult> {
+  const res = await authorizedFetch(`/api/solve/${encodeURIComponent(solveId)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ solveRun: PublicSolveResult }>(res);
+  return data.solveRun;
 }

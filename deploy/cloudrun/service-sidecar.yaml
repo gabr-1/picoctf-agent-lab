@@ -5,23 +5,27 @@ metadata:
   annotations:
     run.googleapis.com/ingress: all
     run.googleapis.com/launch-stage: BETA
-    run.googleapis.com/description: "PicoCTF Agent Lab with OpenCode v2.5.1 Sidecar"
+    run.googleapis.com/description: "PicoCTF Agent Lab with Permanent OpenCode v2.5.1 Sidecar"
 spec:
   template:
     metadata:
       annotations:
-        # Multi-container support on Cloud Run (Sidecar pattern)
+        # Multi-container startup ordering: Cloud Run waits for opencode-sidecar startupProbe before starting app
         run.googleapis.com/container-dependencies: '{"app":["opencode-sidecar"]}'
         run.googleapis.com/execution-environment: gen2
+        # Set minScale to "1" to eliminate cold starts (increases always-on billing; see deploy/cloudrun/README.md)
         autoscaling.knative.dev/minScale: "0"
-        autoscaling.knative.dev/maxScale: "10"
+        # Keep maxScale at "1" when using file-backed JSON stores over shared persistent storage
+        autoscaling.knative.dev/maxScale: "1"
     spec:
+      serviceAccountName: picoctf-app-sa@PROJECT_ID.iam.gserviceaccount.com
       containers:
-        # Primary Application Container
+        # 1. Primary Application Container (Public HTTPS Ingress on port 8080)
         - name: app
-          image: gcr.io/PROJECT_ID/picoctf-agent-lab:latest
+          image: REGION-docker.pkg.dev/PROJECT_ID/picoctf/picoctf-agent-lab:latest
           ports:
-            - containerPort: 8080
+            - name: http1
+              containerPort: 8080
           env:
             - name: NODE_ENV
               value: "production"
@@ -29,12 +33,14 @@ spec:
               value: "8080"
             - name: DATA_DIR
               value: "/data"
-            # Stage 6 OpenCode Sidecar Connection (Localhost loopback shared between containers)
+            # Stage 6 OpenCode Sidecar Configuration (loopback shared inside pod)
             - name: OPENCODE_ENABLED
               value: "true"
             - name: OPENCODE_SERVER_URL
               value: "http://127.0.0.1:4096"
             - name: OPENCODE_MODEL
+              value: ""
+            - name: OPENCODE_CLI_PATH
               value: ""
             - name: OPENCODE_PASSWORD
               valueFrom:
@@ -42,6 +48,8 @@ spec:
                   name: opencode-password
                   key: latest
             # Terminal & Security Policy
+            - name: TERMINAL_DRIVER
+              value: "linux-process"
             - name: TERMINAL_NETWORK_MODE
               value: "offline"
             - name: TERMINAL_AUTH_REQUIRED
@@ -57,39 +65,78 @@ spec:
             limits:
               cpu: "2"
               memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /api/system/health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /api/system/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
-            - name: workspace-storage
+            - name: persistent-data
               mountPath: /data
 
-        # OpenCode v2.5.1 Local Sidecar Container
+        # 2. OpenCode v2.5.1 Local Sidecar Container (No public ports; loopback 127.0.0.1:4096 only)
         - name: opencode-sidecar
-          image: gcr.io/PROJECT_ID/opencode:v2.5.1
-          command:
-            - opencode
-            - serve
-            - --port
-            - "4096"
-            - --hostname
-            - "127.0.0.1"
+          image: REGION-docker.pkg.dev/PROJECT_ID/picoctf/opencode-sidecar:v2.5.1
           env:
+            - name: HOME
+              value: "/data/opencode"
+            - name: XDG_DATA_HOME
+              value: "/data/opencode"
+            - name: OPENCODE_SERVER_USERNAME
+              value: "opencode"
             - name: OPENCODE_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: opencode-password
                   key: latest
-            # Hardened sandbox permissions: Deny bash shell & webfetch, require human review for edits
+            # Hardened sandbox permissions: deny bash & webfetch; require explicit user approval for edits
             - name: OPENCODE_PERMISSION
               value: '{"bash":"deny","webfetch":"deny","edit":"ask"}'
           resources:
             limits:
               cpu: "1"
               memory: "1Gi"
+          startupProbe:
+            tcpSocket:
+              port: 4096
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 20
+          livenessProbe:
+            tcpSocket:
+              port: 4096
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
           volumeMounts:
-            - name: workspace-storage
-              mountPath: /data
+            # Sidecar can access ONLY CTF challenge workspaces & its own session directory (not app stores/tokens)
+            - name: persistent-data
+              mountPath: /data/workspaces
+              subPath: workspaces
+            - name: persistent-data
+              mountPath: /data/opencode
+              subPath: opencode
 
+      # Persistent Cloud Storage FUSE volume (replace PICOCTF_DATA_BUCKET before deploy)
+      # Note: gcsfuse lacks POSIX flock() and cross-process atomic rename guarantees; maxScale MUST stay "1".
       volumes:
-        - name: workspace-storage
-          emptyDir:
-            medium: Memory
-            sizeLimit: "2Gi"
+        - name: persistent-data
+          csi:
+            driver: gcsfuse.run.googleapis.com
+            readOnly: false
+            volumeAttributes:
+              bucketName: PICOCTF_DATA_BUCKET
+              mountOptions: "implicit-dirs=true"
