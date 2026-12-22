@@ -148,16 +148,28 @@ export class AgentRunManager implements AgentRunStore {
       }
     }
 
+    const rawMaxCalls = process.env.MAX_MODEL_CALLS_PER_RUN?.trim();
+    let parsedMaxCalls = 8;
+    if (rawMaxCalls && /^\d+$/.test(rawMaxCalls)) {
+      const n = Number.parseInt(rawMaxCalls, 10);
+      if (Number.isSafeInteger(n) && n >= 1 && n <= 50) {
+        parsedMaxCalls = n;
+      }
+    }
+
+    const envAllowPaid = process.env.ALLOW_PAID_MODEL_EXECUTION?.trim().toLowerCase() === 'true';
+
     return {
       maxActiveRunsPerOwner: overrides.maxActiveRunsPerOwner ?? this.maxActiveRunsPerOwner,
       maxGlobalActiveRuns: overrides.maxGlobalActiveRuns ?? this.maxGlobalActiveRuns,
       maxConcurrentModelCallsPerRun: overrides.maxConcurrentModelCallsPerRun ?? 2,
-      maxModelCallsPerRun: overrides.maxModelCallsPerRun ?? 8,
+      maxModelCallsPerRun: overrides.maxModelCallsPerRun ?? parsedMaxCalls,
       maxSpecialistDurationMs: overrides.maxSpecialistDurationMs ?? 45_000,
       maxRunDurationMs: overrides.maxRunDurationMs ?? 180_000,
       maxUsdBudgetPerRun:
         overrides.maxUsdBudgetPerRun !== undefined ? overrides.maxUsdBudgetPerRun : parsedUsd,
-      allowPaidTiers: overrides.allowPaidTiers ?? false,
+      allowPaidTiers:
+        overrides.allowPaidTiers !== undefined ? overrides.allowPaidTiers : envAllowPaid,
     };
   }
 

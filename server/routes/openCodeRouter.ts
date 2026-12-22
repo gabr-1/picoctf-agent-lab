@@ -35,7 +35,10 @@ export function createOpenCodeRouter(
     try {
       const refresh = req.query.refresh === 'true';
       const status = await service.getHealthStatus(refresh);
-      res.json({ status });
+      const runtime = service.getRuntimeManager()
+        ? await service.getRuntimeManager()!.getStatus(refresh)
+        : undefined;
+      res.json({ status, ...(runtime ? { runtime } : {}) });
     } catch (err) {
       handleError(res, err);
     }

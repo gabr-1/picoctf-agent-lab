@@ -158,6 +158,7 @@ export interface PublicModelDescriptor {
   supportsStreaming?: boolean;
   supportsTools?: boolean;
   supportsReasoning?: boolean;
+  supportedParameters?: string[];
   providerConfigured?: boolean;
   taskSuitabilityNote?: string;
 }
@@ -607,7 +608,7 @@ export interface ArchitectureOverviewResponse {
   agentRoles: Array<{
     role: string;
     purpose: string;
-    status: 'planned' | 'active';
+    status: 'planned' | 'active' | 'idle' | 'unavailable';
   }>;
   sandboxPolicy: SandboxPolicySummary;
   openCode?: OpenCodeHealthStatus;
@@ -1335,6 +1336,142 @@ export interface OpenCodeHealthStatus {
   connectionMode?: OpenCodeConnectionMode;
   runtimeEnvironment?: OpenCodeRuntimeEnvironment;
   authConfigured?: boolean;
+  managedInternally?: boolean;
+  apiCompatible?: boolean;
+  openRouterProviderConnected?: boolean;
+}
+
+export type OpenCodeRuntimeState =
+  | 'not_installed'
+  | 'bootstrapping'
+  | 'starting'
+  | 'running'
+  | 'crashed'
+  | 'stopping'
+  | 'stopped'
+  | 'external'
+  | 'unavailable';
+
+export interface HostingCapabilityCheck {
+  supported: boolean;
+  detail: string;
+}
+
+export interface HostingCapabilitiesReport {
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  runtimeEnvironment: OpenCodeRuntimeEnvironment;
+  childProcesses: HostingCapabilityCheck;
+  nativeBinaryExecution: HostingCapabilityCheck;
+  persistentStorage: HostingCapabilityCheck;
+  backgroundProcesses: HostingCapabilityCheck;
+  workspaceConfinement: HostingCapabilityCheck;
+  previewProxy: HostingCapabilityCheck;
+  restartRecovery: HostingCapabilityCheck;
+  allRequiredSupported: boolean;
+  missingCapabilities: string[];
+  recommendedAlternative?: string;
+  checkedAt: string;
+}
+
+export interface OpenCodeApiProbeSummary {
+  globalHealth: boolean;
+  globalHealthStatus?: number;
+  session: boolean;
+  config: boolean;
+  provider: boolean;
+  apiInfo: 'json' | 'html_spa' | 'unreachable';
+  unauthenticatedRejected: boolean;
+}
+
+export interface OpenCodeRuntimeStatus {
+  state: OpenCodeRuntimeState;
+  managedInternally: boolean;
+  installed: boolean;
+  binarySource: 'pinned_dependency' | 'cached' | 'env_cli_path' | 'missing';
+  binaryVersion?: string;
+  compatibleVersion: boolean;
+  serverUrl?: string;
+  port?: number;
+  pid?: number;
+  authMode: 'auto_generated' | 'configured' | 'none';
+  authConfigured: boolean;
+  apiCompatible: boolean;
+  apiProbes: OpenCodeApiProbeSummary;
+  openRouterProviderConnected: boolean;
+  restartCount: number;
+  maxAutoRestarts: number;
+  credentialRotatedAt?: string;
+  lastStartedAt?: string;
+  lastHealthCheckAt?: string;
+  lastError?: string;
+  reason: string;
+  hosting: HostingCapabilitiesReport;
+}
+
+export type IntegrationBadgeState =
+  | 'installed'
+  | 'configured'
+  | 'running'
+  | 'connected'
+  | 'tested_successfully'
+  | 'unavailable';
+
+export interface IntegrationStatusDashboard {
+  checkedAt: string;
+  openCode: {
+    badge: IntegrationBadgeState;
+    installed: boolean;
+    configured: boolean;
+    running: boolean;
+    connected: boolean;
+    testedSuccessfully: boolean;
+    managedInternally: boolean;
+    version?: string;
+    apiCompatible: boolean;
+    apiProbes: OpenCodeApiProbeSummary;
+    serverUrl?: string;
+    authMode: 'auto_generated' | 'configured' | 'none';
+    openRouterProviderConnected: boolean;
+    restartCount: number;
+    credentialRotatedAt?: string;
+    lastHealthCheckAt?: string;
+    reason: string;
+  };
+  openRouter: {
+    badge: IntegrationBadgeState;
+    configured: boolean;
+    connected: boolean;
+    testedSuccessfully: boolean;
+    modelsCount: number;
+    selectedModel: string;
+    selectedModelPricingStatus: 'verified_free' | 'paid' | 'unpriced' | 'auto';
+    freeOnlyDefault: boolean;
+    maxUsdBudgetPerRun: number;
+    maxModelCallsPerRun: number;
+    lastUpdatedAt?: string | null;
+    reason: string;
+  };
+  workspaceStorage: {
+    badge: IntegrationBadgeState;
+    driver: string;
+    writable: boolean;
+    workspaceCount: number;
+    detail: string;
+  };
+  terminal: {
+    badge: IntegrationBadgeState;
+    driver: string;
+    available: boolean;
+    detail: string;
+  };
+  preview: {
+    badge: IntegrationBadgeState;
+    available: boolean;
+    detail: string;
+  };
+  hosting: HostingCapabilitiesReport;
 }
 
 export interface OpenCodePatchChange {
@@ -1505,4 +1642,467 @@ export interface StartSolveRequest {
   modelChoice?: string;
   allowDuplicate?: boolean;
 }
+
+// ===== DUAL-MODE AUTONOMOUS AGENT PLATFORM CONTRACTS =====
+
+export const TASK_WORKFLOW_MODES = ['BUILD', 'SOLVE', 'NEEDS_CLARIFICATION'] as const;
+export type TaskWorkflowMode = (typeof TASK_WORKFLOW_MODES)[number];
+
+export const DUAL_TASK_PROGRESS_STAGES = [
+  'understanding_request',
+  'selecting_workflow',
+  'preparing_workspace',
+  'agents_working',
+  'testing_verification',
+  'completed',
+  'needs_clarification',
+  'failed',
+] as const;
+
+export type DualTaskProgressStage = (typeof DUAL_TASK_PROGRESS_STAGES)[number];
+
+export const GENERAL_TASK_CATEGORIES = [
+  'NEW_PROJECT',
+  'MODIFY_PROJECT',
+  'DEBUG_PROJECT',
+  'EXPLAIN_CODE',
+  'AUTOMATE_TASK',
+  'DATA_ANALYSIS',
+  'SECURITY_CTF',
+  'OTHER',
+] as const;
+
+export type GeneralTaskCategory = (typeof GENERAL_TASK_CATEGORIES)[number];
+
+export const GENERAL_SPECIALIST_ROLES = [
+  'software_architect',
+  'frontend_developer',
+  'backend_developer',
+  'database_engineer',
+  'ui_ux_specialist',
+  'debugging_specialist',
+  'testing_qa',
+  'security_reviewer',
+  'code_reviewer',
+  'documentation_specialist',
+] as const;
+
+export type GeneralSpecialistRoleId = (typeof GENERAL_SPECIALIST_ROLES)[number];
+
+export interface GeneralSpecialistProfile {
+  role: GeneralSpecialistRoleId;
+  displayName: string;
+  focus: string;
+}
+
+export type ProjectPreviewStatus =
+  | 'stopped'
+  | 'starting'
+  | 'running'
+  | 'failed'
+  | 'unsupported';
+
+export interface ProjectPreviewState {
+  workspaceId: string;
+  status: ProjectPreviewStatus;
+  kind?: 'static' | 'node-server';
+  port?: number;
+  previewPath?: string;
+  entrypoint?: string;
+  command?: string;
+  startedAt?: string;
+  lastLog?: string;
+  error?: string;
+  logs: string[];
+}
+
+export interface ProjectConversationTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  summary?: string;
+}
+
+export interface ProjectFileTreeNode {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  extension: string;
+}
+
+export interface ProjectWorkspaceSummary {
+  workspaceId: string;
+  title: string;
+  description: string;
+  category: GeneralTaskCategory;
+  techStack: string[];
+  fileCount: number;
+  taskCount: number;
+  lastTaskStatus?: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
+  buildStatus?: BuildVerificationStatus;
+  previewStatus: ProjectPreviewStatus;
+  previewPath?: string;
+  latestTaskId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnalystClassificationDecision {
+  mode: TaskWorkflowMode;
+  taskCategory?: GeneralTaskCategory;
+  generalSpecialists?: GeneralSpecialistRoleId[];
+  confidence: 'high' | 'medium' | 'low';
+  rationale: string;
+  objective: string;
+  detectedDomain: string;
+  requiredTools: string[];
+  suggestedStack?: string[];
+  selectedSpecialists: SpecialistRoleId[];
+  executionPlan: string[];
+  clarificationQuestion?: string;
+  classifiedBy: 'openrouter_ai' | 'deterministic_heuristic';
+  modelUsed?: string;
+  signals: string[];
+}
+
+export interface CollaborationExchangeRecord {
+  round: number;
+  actor: 'analyst_team' | 'openrouter' | 'opencode' | 'workspace_runner';
+  phase: 'classify' | 'plan' | 'execute' | 'review' | 'improve' | 'verify';
+  summary: string;
+  artifactsReferenced: string[];
+  errorsDetected: string[];
+  timestamp: string;
+}
+
+export interface BuildProjectFileSummary {
+  path: string;
+  sizeBytes: number;
+  action: 'created' | 'modified';
+  appliedBy: 'openrouter' | 'opencode';
+}
+
+export interface BuildCommandRecord {
+  command: string;
+  purpose: string;
+  exitCode: number;
+  durationMs: number;
+  outputPreview: string;
+  status: 'passed' | 'failed' | 'blocked';
+  round: number;
+  executedAt: string;
+}
+
+export type BuildVerificationStatus =
+  | 'verified_passing'
+  | 'build_failed'
+  | 'files_generated_untested'
+  | 'blocked';
+
+export interface BuildProjectResult {
+  projectSummary: string;
+  techStack: string[];
+  workspaceId: string;
+  buildStatus: BuildVerificationStatus;
+  testsRun: boolean;
+  testsPassed: boolean;
+  buildRun: boolean;
+  buildPassed: boolean;
+  artifacts: BuildProjectFileSummary[];
+  commandsExecuted: BuildCommandRecord[];
+  collaborationRounds: number;
+  openRouterUsed: boolean;
+  openRouterStatusReason: string;
+  openCodeUsed: boolean;
+  openCodeStatusReason: string;
+  openRouterNotes: string[];
+  openCodeNotes: string[];
+  unresolvedIssues: string[];
+  modelsUsed: string[];
+  totalModelCalls: number;
+  actualTotalTokens: number;
+  providerReportedCostUsd: number | null;
+  estimatedCostUsd: number | null;
+  freeOnlyMode: boolean;
+  usdCeiling: number | null;
+}
+
+export interface DualTaskTechnicalDetails {
+  workspace: {
+    workspaceId: string;
+    ready: boolean;
+    fileCount: number;
+    terminalDriver: TerminalDriverKind | 'unavailable';
+    terminalConnected: boolean;
+    networkMode: NetworkPolicyMode | 'offline';
+  };
+  openRouter: {
+    configured: boolean;
+    status: 'completed' | 'partial' | 'failed' | 'unconfigured' | 'skipped';
+    modelsUsed: string[];
+    totalCalls: number;
+    maxCallsBudget: number;
+    actualTotalTokens: number;
+    providerReportedCostUsd: number | null;
+    estimatedCostUsd: number | null;
+    usdCeiling: number | null;
+    freeOnlyDefault: boolean;
+    error?: string;
+  };
+  openCode: {
+    enabled: boolean;
+    available: boolean;
+    mode: OpenCodeHealthStatus['mode'];
+    connectionMode?: OpenCodeConnectionMode;
+    sessionId?: string;
+    proposedFilesCount: number;
+    appliedFilesCount: number;
+    statusReason: string;
+    error?: string;
+  };
+  executionErrors: string[];
+  iterationsCompleted: number;
+}
+
+export const ORCHESTRATOR_LOGICAL_ROLES = [
+  'analyst',
+  'planner',
+  'software_architect',
+  'frontend_developer',
+  'backend_developer',
+  'database_engineer',
+  'ui_ux_specialist',
+  'opencode_executor',
+  'debugging_specialist',
+  'testing_qa',
+  'security_reviewer',
+  'code_reviewer',
+  'documentation_specialist',
+  'verification_analyst',
+] as const;
+
+export type OrchestratorLogicalRoleId = (typeof ORCHESTRATOR_LOGICAL_ROLES)[number];
+
+export type OrchestratorSpecialistStatus =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export interface OrchestratorSpecialistTelemetry {
+  role: OrchestratorLogicalRoleId;
+  displayName: string;
+  category: 'core' | 'engineering' | 'quality';
+  status: OrchestratorSpecialistStatus;
+  responsibility: string;
+  dependencies: OrchestratorLogicalRoleId[];
+  modelUsed?: string;
+  outputSummary?: string;
+  artifacts?: string[];
+  error?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export interface OrchestratorArchitectureTelemetry {
+  checkedAt: string;
+  orchestratorState: 'idle' | 'active' | 'degraded';
+  autonomousMode: true;
+  manualEngagementRequired: false;
+  activeTasksCount: number;
+  totalTasksCount: number;
+  openCodeRuntime: {
+    state: OpenCodeRuntimeState;
+    installed: boolean;
+    apiCompatible: boolean;
+    managedInternally: boolean;
+    version?: string;
+    reason: string;
+  };
+  openRouter: {
+    configured: boolean;
+    modelsCount: number;
+  };
+  activeRun: {
+    taskId: string;
+    title: string;
+    mode: TaskWorkflowMode;
+    taskCategory?: GeneralTaskCategory;
+    stage: DualTaskProgressStage;
+    status: PublicDualTaskResult['status'];
+    workspaceId: string;
+    startedAt: string;
+    completedAt?: string;
+    buildStatus?: BuildVerificationStatus;
+    verificationPassed: boolean;
+    openRouterUsed: boolean;
+    openCodeUsed: boolean;
+    openCodeStatusReason: string;
+    modelsUsed: string[];
+    totalModelCalls: number;
+    actualTotalTokens: number;
+    estimatedCostUsd: number | null;
+    collaborationLog: CollaborationExchangeRecord[];
+    specialists: OrchestratorSpecialistTelemetry[];
+    unresolvedIssues: string[];
+  } | null;
+  idleRoster: OrchestratorSpecialistTelemetry[];
+  recentTasks: Array<{
+    taskId: string;
+    title: string;
+    mode: TaskWorkflowMode;
+    taskCategory?: GeneralTaskCategory;
+    status: PublicDualTaskResult['status'];
+    stage: DualTaskProgressStage;
+    workspaceId: string;
+    startedAt: string;
+    completedAt?: string;
+    summary: string;
+  }>;
+}
+
+export interface PublicDualTaskResult {
+  taskId: string;
+  workspaceId: string;
+  title: string;
+  requestText: string;
+  instructions?: string;
+  officialLinks?: string[];
+  mode: TaskWorkflowMode;
+  taskCategory?: GeneralTaskCategory;
+  generalSpecialists?: GeneralSpecialistRoleId[];
+  iterationNumber?: number;
+  isIteration?: boolean;
+  conversationTurns?: ProjectConversationTurn[];
+  preview?: ProjectPreviewState;
+  stage: DualTaskProgressStage;
+  status: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
+  analystDecision?: AnalystClassificationDecision;
+  clarificationQuestion?: string;
+  clarificationHistory: Array<{ question: string; answer: string; answeredAt: string }>;
+  collaborationLog: CollaborationExchangeRecord[];
+  specialists?: OrchestratorSpecialistTelemetry[];
+  solveRunId?: string;
+  solveResult?: PublicSolveResult;
+  buildResult?: BuildProjectResult;
+  technicalDetails?: DualTaskTechnicalDetails;
+  warnings: string[];
+  summary: string;
+  startedAt: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface SubmitDualTaskRequest {
+  title?: string;
+  description: string;
+  instructions?: string;
+  officialLinks?: string[];
+  workspaceId?: string;
+  modelChoice?: string;
+  allowDuplicate?: boolean;
+  isIteration?: boolean;
+  preferredStack?: string;
+}
+
+// ===== B345T 44 Assistant (Conversational AI Chatbot) =====
+
+export type AssistantMessageRole = 'user' | 'assistant';
+
+export interface AssistantMessage {
+  id: string;
+  role: AssistantMessageRole;
+  content: string;
+  createdAt: string;
+  modelLabel?: string;
+  modelId?: string;
+  providerId?: string;
+  fallbackUsed?: boolean;
+  streamed?: boolean;
+  error?: string;
+  status?: 'streaming' | 'completed' | 'error';
+}
+
+export interface AssistantConversationSummary {
+  id: string;
+  title: string;
+  messageCount: number;
+  lastMessagePreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssistantConversation {
+  id: string;
+  title: string;
+  messages: AssistantMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssistantModelCandidate {
+  id: string;
+  providerId: string;
+  friendlyLabel: string;
+  displayName: string;
+  isVerifiedFree: boolean;
+  pricingLabel: string;
+  contextLength: number | null;
+  supportedParameters: string[];
+  supportsStreaming: boolean;
+  suitabilityScore: number;
+  suitabilityReason: string;
+  description: string;
+}
+
+export interface AssistantModelConfig {
+  mode: 'auto' | 'manual';
+  selectedModelId: string;
+  freeOnlyEnforced: boolean;
+  maxUsdBudgetPerRun: number;
+}
+
+export interface AssistantStatusSummary {
+  available: boolean;
+  openRouterConfigured: boolean;
+  catalogueLoaded: boolean;
+  catalogueCount: number;
+  verifiedFreeConversationalCount: number;
+  config: AssistantModelConfig;
+  activeModel: AssistantModelCandidate | null;
+  fallbackCount: number;
+  builderModelLabel: string;
+  openCodeStatusLabel: string;
+  pricingPolicyLabel: string;
+  reason: string;
+  checkedAt: string;
+}
+
+export type AssistantStreamEvent =
+  | {
+      type: 'meta';
+      conversationId: string;
+      userMessage: AssistantMessage;
+      assistantMessageId: string;
+      modelLabel: string;
+      modelId: string;
+      providerId: string;
+      fallbackUsed: boolean;
+    }
+  | {
+      type: 'delta';
+      text: string;
+    }
+  | {
+      type: 'done';
+      message: AssistantMessage;
+      conversation: AssistantConversationSummary;
+    }
+  | {
+      type: 'error';
+      error: string;
+      message?: AssistantMessage;
+    };
 

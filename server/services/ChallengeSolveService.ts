@@ -39,6 +39,7 @@ import type { ChallengeInstanceDetectionService } from './ChallengeInstanceDetec
 import type { EvidenceWorkspaceService } from './EvidenceWorkspaceService.js';
 import { classifyCtfTaskCategory } from './IntelligentModelRouter.js';
 import type { OpenCodeService } from './OpenCodeService.js';
+import { RemoteChallengeAccessService } from './RemoteChallengeAccessService.js';
 import { selectRelevantSpecialists } from './specialists/SpecialistAgents.js';
 import type { VerificationEngineService } from './VerificationEngineService.js';
 
@@ -410,6 +411,7 @@ export interface ChallengeSolveServiceDeps {
   openCodeService?: OpenCodeService;
   terminalService?: SandboxTerminalService;
   providerRegistry?: ProviderRegistry;
+  remoteAccessService?: RemoteChallengeAccessService;
   dataDir?: string;
 }
 
@@ -423,6 +425,7 @@ export class ChallengeSolveService {
   private readonly openCodeService?: OpenCodeService;
   private readonly terminalService?: SandboxTerminalService;
   private readonly providerRegistry?: ProviderRegistry;
+  private readonly remoteAccessService: RemoteChallengeAccessService;
   private readonly persistencePath: string | null;
   private readonly solves = new Map<string, InternalSolveRecord>();
   private readonly latestSolveByChallenge = new Map<string, string>();
@@ -440,6 +443,7 @@ export class ChallengeSolveService {
     this.openCodeService = deps.openCodeService;
     this.terminalService = deps.terminalService;
     this.providerRegistry = deps.providerRegistry;
+    this.remoteAccessService = deps.remoteAccessService ?? new RemoteChallengeAccessService();
     this.persistencePath = deps.dataDir
       ? path.join(deps.dataDir, 'solve-runs', 'solves.json')
       : null;
@@ -847,6 +851,10 @@ export class ChallengeSolveService {
         openRouterStatus = openRouterError ? 'failed' : 'skipped';
       }
 
+      const effectiveChallengeNetworkMode = this.terminalService
+        ? this.terminalService.getChallengeNetworkPolicySummary(challenge.id).networkMode
+        : terminalStatus?.networkMode ?? 'offline';
+
       return {
         workspace: {
           workspaceId: challenge.id,
@@ -854,7 +862,7 @@ export class ChallengeSolveService {
           fileCount: challenge.files.length,
           terminalDriver: terminalStatus?.activeDriver ?? 'unavailable',
           terminalConnected,
-          networkMode: terminalStatus?.networkMode ?? 'offline',
+          networkMode: effectiveChallengeNetworkMode,
         },
         openRouter: {
           configured,
@@ -932,6 +940,52 @@ export class ChallengeSolveService {
         challenge = updatedChallenge;
       }
 
+      // Automatically fetch any submitted remote downloadable challenge files safely into workspace
+      const remoteDownloadUrls = detectionResult.detection.downloadableFiles.filter((item) =>
+        /^https?:\/\//i.test(item)
+      );
+      if (remoteDownloadUrls.length > 0) {
+        this.updateRecord(solveId, {
+          verificationSummary: `Downloading ${remoteDownloadUrls.length} submitted challenge artifact link(s) safely into workspace.`,
+        });
+        const dlBatch = await this.remoteAccessService.downloadArtifactsToWorkspace({
+          challenge,
+          downloadUrls: remoteDownloadUrls,
+          store: this.store,
+          stage5Store: this.stage5Store,
+          ownerId: auth.ownerId,
+        });
+        if (dlBatch.warnings.length > 0) {
+          warnings.push(...dlBatch.warnings);
+        }
+        if (dlBatch.downloaded.length > 0) {
+          const refreshedAfterDl = await this.store.getById(challenge.id);
+          if (refreshedAfterDl) challenge = refreshedAfterDl;
+        }
+      }
+
+      // Automatically authorize and probe any detected public competition instance for agent access
+      const targetInstance = challenge.instance ?? detectionResult.proposedInstance;
+      if (targetInstance?.host && targetInstance?.port) {
+        this.updateRecord(solveId, {
+          verificationSummary: `Authorizing and probing remote challenge target ${targetInstance.host}:${targetInstance.port}.`,
+        });
+        const probeRes = await this.remoteAccessService.authorizeAndProbeInstance({
+          challenge,
+          instance: targetInstance,
+          detection: detectionResult.detection,
+          store: this.store,
+          terminalService: this.terminalService,
+          stage5Store: this.stage5Store,
+          auth,
+        });
+        if (probeRes.warnings.length > 0) {
+          warnings.push(...probeRes.warnings);
+        }
+        const refreshedAfterProbe = await this.store.getById(challenge.id);
+        if (refreshedAfterProbe) challenge = refreshedAfterProbe;
+      }
+
       const terminalHistory = this.terminalService
         ? await this.terminalService.getHistory(challenge.id, auth.ownerId)
         : [];
@@ -961,16 +1015,17 @@ export class ChallengeSolveService {
       const selection = selectRelevantSpecialists(challenge, taskCategory, request.objective);
       const selectedSpecialists: SpecialistRoleId[] = selection.selected.map((s) => s.role);
 
+      const configuredDefaultModel =
+        request.modelChoice || process.env.OPENROUTER_DEFAULT_MODEL?.trim() || 'auto';
       const runOrchestratorPass = async (userPrompt: string): Promise<PublicAgentRun> => {
         try {
           return await this.orchestratorService.startInvestigationRun({
             challengeId: challenge.id,
             auth,
-            modelChoice: request.modelChoice || 'auto',
+            modelChoice: configuredDefaultModel,
             userPrompt,
             includeFiles: true,
             allowDuplicate: true,
-            allowPaidTiers: false,
           });
         } catch (err) {
           if (err instanceof AgentOrchestrationError && err.statusCode === 400) {
@@ -980,11 +1035,10 @@ export class ChallengeSolveService {
             return this.orchestratorService.startInvestigationRun({
               challengeId: challenge.id,
               auth,
-              modelChoice: request.modelChoice || 'auto',
+              modelChoice: configuredDefaultModel,
               userPrompt,
               includeFiles: false,
               allowDuplicate: true,
-              allowPaidTiers: false,
             });
           }
           throw err;
@@ -1428,7 +1482,9 @@ export class ChallengeSolveService {
           ? `${detection.hostname}:${detection.port}`
           : 'the remote challenge server';
       unresolvedReasons.push(
-        `Challenge uses a live competition instance (${target}) which requires interactive or approved network interaction beyond static file analysis.`
+        challenge.instance?.allowedInNetworkPolicy
+          ? `Challenge endpoint (${target}) was automatically authorized and probed, but solving still requires interactive or multi-step exploitation beyond the initial response.`
+          : `Challenge uses a live competition instance (${target}) which requires interactive or approved network interaction beyond static file analysis.`
       );
     } else if (detection.status === 'INSTANCE_UNCONFIRMED') {
       unresolvedReasons.push(

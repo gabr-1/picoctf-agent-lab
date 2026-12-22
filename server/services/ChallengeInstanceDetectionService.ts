@@ -162,7 +162,13 @@ function looksLikeValidHostnameOrIp(host: string): boolean {
   return Boolean(tld && /^[a-z]{2,24}$/.test(tld));
 }
 
+const CTF_INSTANCE_OR_ARTIFACT_HOST_REGEX =
+  /(?:^|\.)(?:challenges\.picoctf\.org|picoctf\.net|chals\.io|ctfchallenge\.[a-z]{2,10})$/i;
+
 function isReferenceHostOrPath(hostname: string, pathname: string): boolean {
+  if (CTF_INSTANCE_OR_ARTIFACT_HOST_REGEX.test(hostname)) {
+    return false;
+  }
   if (REFERENCE_HOST_PATTERNS.some((pat) => pat.test(hostname))) {
     return true;
   }
@@ -180,7 +186,7 @@ function isDownloadUrl(url: URL, rawContextLine: string): boolean {
   if (DOWNLOAD_PATH_PATTERN.test(pathname + url.search)) {
     return true;
   }
-  if (/\b(wget|download|artifact|source\s+file|attachment|tarball|zip\s+file)\b/i.test(rawContextLine)) {
+  if (/\b(wget|curl\s+-o|download|artifact|source\s+file|attachment|tarball|zip\s+file)\b/i.test(rawContextLine)) {
     // Only treat as file download if there is no explicit non-standard service port or if path clearly points to a resource
     if (!url.port && pathname && pathname !== '/') {
       return true;
@@ -459,21 +465,23 @@ export function detectChallengeInstanceDeterministically(
       const matchedLine =
         text.split(/\r?\n/).find((l) => l.includes(rawUrl)) ?? rawUrl;
 
-      if (isReferenceHostOrPath(hostname, pathname)) {
-        referenceLinks.push(rawUrl);
+      if (isDownloadUrl(parsed, matchedLine) && !/^github\.com$/i.test(hostname)) {
+        downloadableFiles.push(rawUrl);
         continue;
       }
 
-      if (isDownloadUrl(parsed, matchedLine)) {
-        downloadableFiles.push(rawUrl);
+      if (isReferenceHostOrPath(hostname, pathname)) {
+        referenceLinks.push(rawUrl);
         continue;
       }
 
       const explicitPort = parsed.port ? Number.parseInt(parsed.port, 10) : null;
       const hasExplicitInstanceCue =
         explicitPort !== null ||
-        /\b(instance|website|challenge\s+(?:url|site|endpoint|app)|visit|browse|open\s+the\s+(?:site|link|page)|web\s+service|server\s+running)\b/i.test(
-          matchedLine + '\n' + (seg.location === 'official_link' ? 'official_link instance' : '')
+        seg.location === 'official_link' ||
+        CTF_INSTANCE_OR_ARTIFACT_HOST_REGEX.test(hostname) ||
+        /\b(instance|website|web\s+app|challenge\s+(?:url|site|endpoint|app)|visit|browse|open\s+the\s+(?:site|link|page)|web\s+service|server\s+running|solve|ctf|picoctf|flag|target|endpoint|login|admin)\b/i.test(
+          matchedLine
         );
 
       if (!hasExplicitInstanceCue) {
@@ -568,7 +576,7 @@ export function detectChallengeInstanceDeterministically(
         missingInformation: [],
         downloadableFiles: dedupedDownloads,
         referenceLinks: dedupedReferences,
-        reason: `Explicit remote competition instance detected (${best.protocol}://${best.host}:${best.port}). User confirmation is required before adding this endpoint to the workspace terminal allowlist.`,
+        reason: `Explicit remote competition instance detected (${best.protocol}://${best.host}:${best.port}). Automatically authorized during agent solve with private-IP protections enforced.`,
         detectionMode: 'deterministic',
         analyzedAt,
       },

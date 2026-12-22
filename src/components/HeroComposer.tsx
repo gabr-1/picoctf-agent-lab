@@ -16,6 +16,13 @@ import type {
 
 export type ExecutionMode = 'guided' | 'agent' | 'solve';
 
+const STARTER_PROMPTS = [
+  'Build a modern e-commerce store with product listings, shopping cart, and admin dashboard',
+  'Create a school management app with student registration and teacher dashboards',
+  'Build a Python automation tool that validates and summarizes CSV reports',
+  'Debug an existing React application and fix failing tests',
+];
+
 export interface ComposerSubmitPayload {
   targetChallengeId: string | 'new';
   title: string;
@@ -23,6 +30,7 @@ export interface ComposerSubmitPayload {
   description: string;
   instructions?: string;
   officialLinks?: string[];
+  preferredStack?: string;
   category: ChallengeCategory;
   autoDetectCategory: boolean;
   modelChoice: string;
@@ -64,6 +72,7 @@ export function HeroComposer({
 }: HeroComposerProps) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [preferredStack, setPreferredStack] = useState('');
   const [instructions, setInstructions] = useState('');
   const [officialLinksText, setOfficialLinksText] = useState('');
   const [contextFieldsOpen, setContextFieldsOpen] = useState(false);
@@ -92,18 +101,18 @@ export function HeroComposer({
 
     if (description.trim().length === 0 && pendingFiles.length === 0) {
       setValidationError(
-        'Paste a PicoCTF challenge description or attach at least one challenge file to solve.'
+        'Describe what you want to build, fix, or analyze—or attach project files to get started.'
       );
       return;
     }
 
     if (title.trim().length > 140) {
-      setValidationError('Challenge title must be 140 characters or fewer.');
+      setValidationError('Project title must be 140 characters or fewer.');
       return;
     }
 
     if (description.trim().length > 5000) {
-      setValidationError('Challenge description must be 5000 characters or fewer.');
+      setValidationError('Request description must be 5000 characters or fewer.');
       return;
     }
 
@@ -116,7 +125,7 @@ export function HeroComposer({
       try {
         const parsed = new URL(rawLink);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          setValidationError('Official links must start with http:// or https://.');
+          setValidationError('Reference links must start with http:// or https://.');
           return;
         }
       } catch {
@@ -130,13 +139,14 @@ export function HeroComposer({
       title: title.trim(),
       objective: '',
       description: description.trim(),
+      ...(preferredStack.trim() ? { preferredStack: preferredStack.trim() } : {}),
       ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
       ...(parsedLinks.length > 0 ? { officialLinks: parsedLinks } : {}),
       category: 'General Skills',
       autoDetectCategory: true,
       modelChoice: 'auto',
       selectedModel: null,
-      executionMode: 'solve',
+      executionMode: 'agent',
       files: pendingFiles,
     });
   };
@@ -144,14 +154,14 @@ export function HeroComposer({
   const activeError = validationError ?? error;
 
   return (
-    <section className="mx-auto flex w-full max-w-3xl flex-col items-center pt-10 pb-4 text-center sm:pt-16 sm:pb-6">
+    <section className="mx-auto flex w-full max-w-3xl flex-col items-center pt-10 pb-4 text-center sm:pt-14 sm:pb-6">
       <h1 className="max-w-2xl text-balance font-display text-3xl font-semibold tracking-[-0.025em] text-slate-50 sm:text-[2.75rem] sm:leading-[1.12]">
-        Solve a PicoCTF challenge
+        What do you want to build today?
       </h1>
 
       <p className="mt-3 max-w-xl text-sm leading-relaxed text-slate-400 sm:text-[15px]">
-        Paste the prompt, attach any challenge files, and press Solve. Specialist agents
-        investigate automatically and return only independently verified flags.
+        Describe an app, feature, bug fix, automation script, or upload an existing project.
+        B345T 44 plans, writes files, runs tests, and coordinates OpenRouter and OpenCode automatically.
       </p>
 
       <div className="mt-8 w-full rounded-2xl border border-white/10 bg-[#080e1c]/95 shadow-[0_24px_64px_-28px_rgba(0,0,0,0.75)] transition-colors duration-150 focus-within:border-cyan-400/45">
@@ -184,8 +194,8 @@ export function HeroComposer({
               setDescription(e.target.value);
               setValidationError(null);
             }}
-            aria-label="Challenge description"
-            placeholder="Paste the PicoCTF challenge description, hints, ciphertext, or nc/URL details..."
+            aria-label="Describe what you want to build, fix, or analyze"
+            placeholder="Build me a modern school management application with student registration, teacher dashboards, and an admin panel..."
             className="min-h-[132px] w-full resize-y bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-[15px]"
           />
 
@@ -214,7 +224,7 @@ export function HeroComposer({
             </div>
           ) : null}
 
-          {/* Optional extra context disclosure */}
+          {/* Optional extra project context disclosure */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <button
               type="button"
@@ -227,15 +237,15 @@ export function HeroComposer({
                   contextFieldsOpen ? 'rotate-180' : ''
                 }`}
               />
-              <span>Optional title &amp; instance links</span>
+              <span>Optional project title, stack &amp; links</span>
             </button>
           </div>
 
           {contextFieldsOpen ? (
             <div className="mt-2.5 grid grid-cols-1 gap-3 rounded-lg border border-white/[0.08] bg-slate-950/60 p-3.5 sm:grid-cols-2">
-              <div className="sm:col-span-2">
+              <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Challenge Title (optional)
+                  Project Title (optional)
                 </label>
                 <input
                   type="text"
@@ -245,14 +255,28 @@ export function HeroComposer({
                     setTitle(e.target.value);
                     setValidationError(null);
                   }}
-                  placeholder="Auto-named from challenge prompt if blank"
-                  aria-label="Challenge title"
+                  placeholder="Auto-named from your request if blank"
+                  aria-label="Project title"
                   className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Instance Instructions (optional)
+                  Preferred Stack (optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={preferredStack}
+                  onChange={(e) => setPreferredStack(e.target.value)}
+                  placeholder="e.g. HTML/JS, Node.js, Python..."
+                  aria-label="Preferred technology stack"
+                  className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  Extra Instructions (optional)
                 </label>
                 <textarea
                   rows={2}
@@ -262,14 +286,14 @@ export function HeroComposer({
                     setInstructions(e.target.value);
                     setValidationError(null);
                   }}
-                  placeholder="nc, ssh, or launch guidance..."
-                  aria-label="Competition instructions"
+                  placeholder="Constraints, design goals, or test notes..."
+                  aria-label="Additional instructions"
                   className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Official Links (optional)
+                  Reference Links (optional)
                 </label>
                 <textarea
                   rows={2}
@@ -280,7 +304,7 @@ export function HeroComposer({
                     setValidationError(null);
                   }}
                   placeholder="https://..."
-                  aria-label="Official competition links"
+                  aria-label="Reference links"
                   className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
                 />
               </div>
@@ -319,7 +343,7 @@ export function HeroComposer({
               disabled={submitting}
               className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-cyan-400 px-6 text-sm font-semibold text-slate-950 transition-colors hover:bg-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
             >
-              <span>{submitting ? 'Solving...' : 'Solve'}</span>
+              <span>{submitting ? 'Starting...' : 'Run Agent'}</span>
               {submitting ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
@@ -328,6 +352,23 @@ export function HeroComposer({
             </button>
           </div>
         </form>
+      </div>
+
+      {/* Subtle Starter Examples */}
+      <div className="mt-5 flex w-full flex-wrap items-center justify-center gap-2">
+        {STARTER_PROMPTS.map((example) => (
+          <button
+            key={example}
+            type="button"
+            onClick={() => {
+              setDescription(example);
+              setValidationError(null);
+            }}
+            className="max-w-full truncate rounded-lg border border-white/[0.07] bg-white/[0.02] px-3 py-1.5 text-xs text-slate-400 transition-colors hover:border-white/15 hover:bg-white/[0.05] hover:text-slate-200"
+          >
+            {example}
+          </button>
+        ))}
       </div>
     </section>
   );

@@ -269,7 +269,7 @@ export function OpenCodePanel({
           <div className="flex flex-wrap items-center gap-2">
             <Code2 className="h-4 w-4 text-cyan-300" />
             <h2 className="font-display text-base font-semibold text-white">
-              OpenCode Local Workspace Assistant (Optional)
+              OpenCode Internal Workspace Runtime
             </h2>
             {status ? (
               <span
@@ -282,7 +282,7 @@ export function OpenCodePanel({
             ) : null}
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            Strictly confined to <code className="text-cyan-300">/workspace</code> for this challenge. Process secrets are excluded and proposed file edits require explicit human approval before writing.
+            Automatically managed by B345T 44 and strictly confined to <code className="text-cyan-300">/workspace</code>. Process secrets are excluded and manual diff proposals require explicit approval here before writing.
           </p>
         </div>
 

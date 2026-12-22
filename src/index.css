@@ -64,3 +64,34 @@
   }
 }
 
+.lab-theme-high-contrast {
+  background-color: #02040a;
+  background-image: none;
+  color: #f8fafc;
+}
+
+.lab-theme-high-contrast section {
+  border-color: rgba(226, 232, 240, 0.28);
+}
+
+.lab-theme-system-light {
+  color-scheme: light;
+  background-color: #0f172a;
+}
+
+.lab-ui-compact main {
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+
+.lab-ui-compact section {
+  padding: 1rem;
+}
+
+.lab-ui-reduce-motion *,
+.lab-ui-reduce-motion *::before,
+.lab-ui-reduce-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}

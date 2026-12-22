@@ -15,14 +15,35 @@ import {
   type ProviderManagerService,
   type UpsertProviderInput,
 } from '../providers/ProviderManagerService.js';
+import {
+  OpenRouterProvider,
+  redactProviderSecrets,
+} from '../providers/OpenRouterProvider.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
-import type { TerminalAccessController } from '../security/terminalAccessControl.js';
+import {
+  getRequestTerminalAuth,
+  type TerminalAccessController,
+} from '../security/terminalAccessControl.js';
 import { getArchitectureOverview } from '../services/architectureOverview.js';
-import type { OpenCodeService } from '../services/OpenCodeService.js';
+import type { DualAgentOrchestratorService } from '../services/DualAgentOrchestratorService.js';
+import { createIdleSpecialistRoster } from '../services/orchestratorRoster.js';
+import {
+  classifyOpenCodeConnectionMode,
+  detectRuntimeEnvironment,
+  type OpenCodeService,
+} from '../services/OpenCodeService.js';
+import type {
+  IntegrationBadgeState,
+  IntegrationStatusDashboard,
+  OrchestratorArchitectureTelemetry,
+} from '../../shared/types.js';
+import type { OpenCodeRuntimeManager } from '../services/OpenCodeRuntimeManager.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 
 export interface SystemRouterOptions {
   openCodeService?: OpenCodeService;
+  openCodeRuntimeManager?: OpenCodeRuntimeManager;
+  dualOrchestrator?: DualAgentOrchestratorService;
   terminalService?: SandboxTerminalService;
   accessController?: TerminalAccessController;
   providerManager?: ProviderManagerService;
@@ -44,6 +65,8 @@ export function createSystemRouter(
 
   const {
     openCodeService,
+    openCodeRuntimeManager,
+    dualOrchestrator,
     terminalService,
     accessController,
     providerManager,
@@ -80,10 +103,27 @@ export function createSystemRouter(
     });
   });
 
-  router.get('/architecture', async (_req, res) => {
-    const openCodeStatus = openCodeService
-      ? await openCodeService.getHealthStatus(false).catch(() => undefined)
-      : undefined;
+  const requireAuthIfConfigured: express.RequestHandler = (req, res, next) => {
+    if (accessController) {
+      accessController.requireHttpAuth(req, res, next);
+      return;
+    }
+    next();
+  };
+
+  router.get('/architecture', async (req, res) => {
+    const [openCodeStatus, openCodeRuntime] = await Promise.all([
+      openCodeService ? openCodeService.getHealthStatus(false).catch(() => undefined) : Promise.resolve(undefined),
+      openCodeRuntimeManager ? openCodeRuntimeManager.getStatus(false).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    const auth = getRequestTerminalAuth(req);
+    const orchestratorTelemetry = dualOrchestrator?.getOrchestratorArchitectureTelemetry(
+      auth.ownerId,
+      {
+        openCodeRuntime: openCodeRuntime ?? null,
+        openCodeHealth: openCodeStatus ?? null,
+      }
+    );
     const termStatus = terminalService?.getStatus();
     res.json(
       getArchitectureOverview(
@@ -92,18 +132,78 @@ export function createSystemRouter(
         sandboxPolicy,
         openCodeStatus,
         undefined,
-        termStatus?.executionHost
+        termStatus?.executionHost,
+        orchestratorTelemetry
       )
     );
   });
 
-  const requireAuthIfConfigured: express.RequestHandler = (req, res, next) => {
-    if (accessController) {
-      accessController.requireHttpAuth(req, res, next);
-      return;
+  router.get('/orchestration', requireAuthIfConfigured, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === 'true';
+      const auth = getRequestTerminalAuth(req);
+      const [openCodeStatus, openCodeRuntime] = await Promise.all([
+        openCodeService ? openCodeService.getHealthStatus(refresh).catch(() => null) : Promise.resolve(null),
+        openCodeRuntimeManager ? openCodeRuntimeManager.getStatus(refresh).catch(() => null) : Promise.resolve(null),
+        refresh ? registry.refreshAllProviders(true).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      if (dualOrchestrator) {
+        const telemetry = dualOrchestrator.getOrchestratorArchitectureTelemetry(auth.ownerId, {
+          openCodeRuntime,
+          openCodeHealth: openCodeStatus,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(telemetry);
+        return;
+      }
+
+      const orSummary = registry.listProviderCatalogueStatuses().find((p) => p.id === 'openrouter');
+      const orConfigured = Boolean((targetEnv.OPENROUTER_API_KEY ?? '').trim() || orSummary?.configured);
+      const runtimeState = openCodeRuntime?.state ?? (openCodeStatus?.available ? 'running' : 'stopped');
+      const fallbackTelemetry: OrchestratorArchitectureTelemetry = {
+        checkedAt: new Date().toISOString(),
+        orchestratorState:
+          runtimeState === 'crashed' || runtimeState === 'unavailable' || runtimeState === 'stopped'
+            ? 'degraded'
+            : 'idle',
+        autonomousMode: true,
+        manualEngagementRequired: false,
+        activeTasksCount: 0,
+        totalTasksCount: 0,
+        openCodeRuntime: {
+          state: runtimeState,
+          installed: Boolean(openCodeRuntime?.installed ?? openCodeStatus?.available),
+          apiCompatible: Boolean(openCodeRuntime?.apiCompatible ?? openCodeStatus?.apiCompatible),
+          managedInternally: Boolean(
+            openCodeRuntime?.managedInternally ?? openCodeStatus?.managedInternally
+          ),
+          ...(openCodeRuntime?.binaryVersion || openCodeStatus?.version
+            ? { version: openCodeRuntime?.binaryVersion ?? openCodeStatus?.version }
+            : {}),
+          reason:
+            openCodeRuntime?.reason ??
+            openCodeStatus?.reason ??
+            'OpenCode runtime diagnostics unavailable.',
+        },
+        openRouter: {
+          configured: orConfigured,
+          modelsCount: orSummary?.modelsCount ?? 0,
+        },
+        activeRun: null,
+        idleRoster: createIdleSpecialistRoster(),
+        recentTasks: [],
+      };
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(fallbackTelemetry);
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to load orchestrator telemetry.'
+        ),
+      });
     }
-    next();
-  };
+  });
 
   const requireSameOriginIfConfigured: express.RequestHandler = (req, res, next) => {
     if (accessController) {
@@ -209,7 +309,11 @@ export function createSystemRouter(
     }
   );
 
-  router.put('/config/terminal-security', requireAuthIfConfigured, async (req, res) => {
+  router.put(
+    '/config/terminal-security',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
     try {
       const rawTargets = req.body?.allowedTargets;
       if (rawTargets !== undefined && typeof rawTargets !== 'string' && !Array.isArray(rawTargets)) {
@@ -365,7 +469,11 @@ export function createSystemRouter(
     res.json(manager.listManagedProviders());
   });
 
-  router.post('/config/providers', requireAuthIfConfigured, async (req, res) => {
+  router.post(
+    '/config/providers',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
     const manager = ensureProviderManager(res);
     if (!manager) return;
     try {
@@ -382,12 +490,16 @@ export function createSystemRouter(
     }
   });
 
-  router.put('/config/providers/:id', requireAuthIfConfigured, async (req, res) => {
+  router.put(
+    '/config/providers/:id',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
     const manager = ensureProviderManager(res);
     if (!manager) return;
     try {
       const provider = await manager.updateProvider(
-        req.params.id,
+        String(req.params.id),
         (req.body ?? {}) as UpsertProviderInput
       );
       res.json({ provider, state: manager.listManagedProviders() });
@@ -402,11 +514,15 @@ export function createSystemRouter(
     }
   });
 
-  router.delete('/config/providers/:id', requireAuthIfConfigured, async (req, res) => {
+  router.delete(
+    '/config/providers/:id',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
     const manager = ensureProviderManager(res);
     if (!manager) return;
     try {
-      await manager.deleteProvider(req.params.id);
+      await manager.deleteProvider(String(req.params.id));
       res.json({ deleted: true, state: manager.listManagedProviders() });
     } catch (err) {
       if (err instanceof ProviderManagerError) {
@@ -423,7 +539,7 @@ export function createSystemRouter(
     const manager = ensureProviderManager(res);
     if (!manager) return;
     try {
-      const result = await manager.testProviderConnection(req.params.id);
+      const result = await manager.testProviderConnection(String(req.params.id));
       res.json({ result, state: manager.listManagedProviders() });
     } catch (err) {
       if (err instanceof ProviderManagerError) {
@@ -436,69 +552,734 @@ export function createSystemRouter(
     }
   });
 
-  // ===== C. OpenCode Integration Configuration =====
-  router.put('/config/opencode', requireAuthIfConfigured, async (req, res) => {
-    try {
-      const body = req.body ?? {};
-      const enabled = Boolean(body.enabled);
-      const serverUrl = typeof body.serverUrl === 'string' ? body.serverUrl.trim() : '';
-      const cliPath = typeof body.cliPath === 'string' ? body.cliPath.trim() : '';
-      const model = typeof body.model === 'string' ? body.model.trim() : '';
-      const clearPassword = Boolean(body.clearPassword);
-      const password = typeof body.password === 'string' ? body.password.trim() : '';
+  // ===== C. OpenCode Integration Configuration & Connection Test =====
+  router.put(
+    '/config/opencode',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      try {
+        const body = req.body ?? {};
+        const enabled = Boolean(body.enabled);
+        const serverUrl = typeof body.serverUrl === 'string' ? body.serverUrl.trim() : '';
+        const cliPath = typeof body.cliPath === 'string' ? body.cliPath.trim() : '';
+        const model = typeof body.model === 'string' ? body.model.trim() : '';
+        const clearPassword = Boolean(body.clearPassword);
+        const password = typeof body.password === 'string' ? body.password.trim() : '';
 
-      if (serverUrl) {
-        try {
-          const parsed = new URL(serverUrl);
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-            res.status(400).json({ error: 'OPENCODE_SERVER_URL must start with http:// or https://.' });
+        if (serverUrl) {
+          try {
+            const parsed = new URL(serverUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              res.status(400).json({ error: 'OPENCODE_SERVER_URL must start with http:// or https://.' });
+              return;
+            }
+          } catch {
+            res.status(400).json({ error: 'Invalid OPENCODE_SERVER_URL format.' });
             return;
           }
+        }
+
+        const envUpdates: Array<{ key: string; value: string }> = [
+          { key: 'OPENCODE_ENABLED', value: enabled ? 'true' : 'false' },
+          { key: 'OPENCODE_SERVER_URL', value: serverUrl },
+          { key: 'OPENCODE_CLI_PATH', value: cliPath },
+          { key: 'OPENCODE_MODEL', value: model },
+        ];
+
+        targetEnv.OPENCODE_ENABLED = enabled ? 'true' : 'false';
+        if (serverUrl) targetEnv.OPENCODE_SERVER_URL = serverUrl;
+        else delete targetEnv.OPENCODE_SERVER_URL;
+
+        if (cliPath) targetEnv.OPENCODE_CLI_PATH = cliPath;
+        else delete targetEnv.OPENCODE_CLI_PATH;
+
+        if (model) targetEnv.OPENCODE_MODEL = model;
+        else delete targetEnv.OPENCODE_MODEL;
+
+        // Empty password NEVER overwrites an existing stored password unless clearPassword is explicitly true
+        if (clearPassword) {
+          delete targetEnv.OPENCODE_PASSWORD;
+          envUpdates.push({ key: 'OPENCODE_PASSWORD', value: '' });
+        } else if (password) {
+          targetEnv.OPENCODE_PASSWORD = password;
+          envUpdates.push({ key: 'OPENCODE_PASSWORD', value: password });
+        }
+
+        let persistedToEnv = false;
+        try {
+          await persistEnvUpdates(resolvedRootDir, envUpdates, { allowExplicitSecretOverwrite: true });
+          persistedToEnv = true;
         } catch {
-          res.status(400).json({ error: 'Invalid OPENCODE_SERVER_URL format.' });
+          persistedToEnv = false;
+        }
+
+        if (openCodeService && typeof openCodeService.resetCache === 'function') {
+          openCodeService.resetCache();
+        }
+
+        const report = await buildReport();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, persistedToEnv, report });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to update OpenCode configuration.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/config/opencode/test',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      try {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const overrideUrl =
+          typeof body.serverUrl === 'string' && body.serverUrl.trim()
+            ? body.serverUrl.trim().replace(/\/+$/, '')
+            : undefined;
+        const overridePassword =
+          typeof body.password === 'string' && body.password.trim()
+            ? body.password.trim()
+            : undefined;
+        const hasOverrides = Boolean(overrideUrl || overridePassword);
+
+        if (overrideUrl) {
+          let parsed: URL;
+          try {
+            parsed = new URL(overrideUrl);
+          } catch {
+            res.status(400).json({ ok: false, error: 'Invalid OpenCode server URL format.' });
+            return;
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            res.status(400).json({
+              ok: false,
+              error: 'OpenCode server URL must start with http:// or https://.',
+            });
+            return;
+          }
+        }
+
+        if (!hasOverrides && openCodeService) {
+          const status = await openCodeService.getHealthStatus(true);
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            ok: status.available,
+            status,
+            message: status.reason,
+          });
           return;
+        }
+
+        // Transient draft test without overwriting saved env or service state
+        const targetUrl = (overrideUrl ?? targetEnv.OPENCODE_SERVER_URL ?? '').trim().replace(/\/+$/, '');
+        const passwordToUse = overridePassword ?? targetEnv.OPENCODE_PASSWORD?.trim() ?? '';
+        const checkedAt = new Date().toISOString();
+        const connectionMode = classifyOpenCodeConnectionMode(targetUrl);
+        const runtimeEnvironment = detectRuntimeEnvironment();
+
+        if (!targetUrl) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            ok: false,
+            status: {
+              enabled: true,
+              available: false,
+              mode: 'unavailable',
+              reason: 'Enter an OpenCode server URL before testing the connection.',
+              aiCommandExecutionEnabled: false,
+              autoApplyDisabled: true,
+              checkedAt,
+              connectionMode,
+              runtimeEnvironment,
+              authConfigured: Boolean(passwordToUse),
+            },
+            message: 'Enter an OpenCode server URL before testing the connection.',
+          });
+          return;
+        }
+
+        const safeUrl = (() => {
+          try {
+            const p = new URL(targetUrl);
+            return `${p.protocol}//${p.host}`;
+          } catch {
+            return targetUrl;
+          }
+        })();
+
+        const headers: Record<string, string> = {};
+        if (passwordToUse) {
+          headers.Authorization = `Basic ${Buffer.from(`opencode:${passwordToUse}`).toString('base64')}`;
+        }
+
+        let authStatus: number | null = null;
+        for (const healthPath of ['/global/health', '/health']) {
+          try {
+            const probeRes = await fetch(`${targetUrl}${healthPath}`, {
+              method: 'GET',
+              headers,
+              signal: AbortSignal.timeout(3000),
+            });
+            if (probeRes.ok) {
+              let version: string | undefined;
+              try {
+                const json = (await probeRes.json()) as { version?: unknown };
+                if (typeof json.version === 'string' && json.version.trim()) {
+                  version = json.version.trim();
+                }
+              } catch {
+                // Non-JSON 200 OK
+              }
+              const message = `Connected to OpenCode server (${safeUrl})${version ? ` v${version}` : ''}.`;
+              res.setHeader('Cache-Control', 'no-store');
+              res.json({
+                ok: true,
+                status: {
+                  enabled: true,
+                  available: true,
+                  mode: 'http-server',
+                  serverUrl: safeUrl,
+                  ...(version ? { version } : {}),
+                  reason: message,
+                  aiCommandExecutionEnabled: false,
+                  autoApplyDisabled: true,
+                  checkedAt,
+                  connectionMode,
+                  runtimeEnvironment,
+                  authConfigured: Boolean(passwordToUse),
+                },
+                message,
+              });
+              return;
+            }
+            if (probeRes.status === 401 || probeRes.status === 403) {
+              authStatus = probeRes.status;
+              break;
+            }
+          } catch {
+            // Try next path
+          }
+        }
+
+        const reason =
+          authStatus === 401 || authStatus === 403
+            ? !passwordToUse
+              ? `OpenCode server (${safeUrl}) rejected unauthenticated request (HTTP ${authStatus}). Supply OPENCODE_PASSWORD (username: opencode).`
+              : `OpenCode server (${safeUrl}) rejected HTTP Basic Authentication credentials (HTTP ${authStatus}).`
+            : `Unable to reach OpenCode server at ${safeUrl}. Verify the URL, running server, and network reachability.`;
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: false,
+          status: {
+            enabled: true,
+            available: false,
+            mode: 'unavailable',
+            serverUrl: safeUrl,
+            reason,
+            aiCommandExecutionEnabled: false,
+            autoApplyDisabled: true,
+            checkedAt,
+            connectionMode,
+            runtimeEnvironment,
+            authConfigured: Boolean(passwordToUse),
+          },
+          message: reason,
+        });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to test OpenCode connection.'
+          ),
+        });
+      }
+    }
+  );
+
+  // ===== D. OpenRouter Key Management & Connection Test =====
+  router.post(
+    '/config/openrouter/key',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      const apiKey =
+        req.body && typeof req.body === 'object' && typeof req.body.apiKey === 'string'
+          ? req.body.apiKey.trim()
+          : '';
+      if (!apiKey) {
+        res.status(400).json({
+          error: 'API key is required. Empty input never overwrites an existing saved key.',
+        });
+        return;
+      }
+
+      try {
+        targetEnv.OPENROUTER_API_KEY = apiKey;
+        let persistedToEnv = false;
+        try {
+          await persistEnvUpdates(
+            resolvedRootDir,
+            [{ key: 'OPENROUTER_API_KEY', value: apiKey }],
+            { allowExplicitSecretOverwrite: true }
+          );
+          persistedToEnv = true;
+        } catch {
+          persistedToEnv = false;
+        }
+
+        const newProvider = new OpenRouterProvider({ apiKey });
+        registry.registerProvider(newProvider);
+        const refreshResult = await registry.refreshAllProviders(true).catch(() => ({
+          warnings: [] as string[],
+        }));
+        if (openCodeRuntimeManager) {
+          void openCodeRuntimeManager.syncEnvironment().then(() => {
+            openCodeService?.resetCache();
+          }).catch(() => {});
+        }
+        const report = await buildReport();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          configured: true,
+          persistedToEnv,
+          modelsCount: newProvider.listModels().length,
+          warnings: refreshResult.warnings.map((w) => redactProviderSecrets(w)),
+          message: persistedToEnv
+            ? 'OpenRouter API key saved securely to backend .env.'
+            : 'OpenRouter API key saved in backend memory (use environment variable for restart persistence in read-only deployments).',
+          report,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to save OpenRouter API key.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/config/openrouter/key',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      try {
+        delete targetEnv.OPENROUTER_API_KEY;
+        let persistedToEnv = false;
+        try {
+          await persistEnvUpdates(
+            resolvedRootDir,
+            [{ key: 'OPENROUTER_API_KEY', value: '' }],
+            { allowExplicitSecretOverwrite: true }
+          );
+          persistedToEnv = true;
+        } catch {
+          persistedToEnv = false;
+        }
+
+        registry.registerProvider(new OpenRouterProvider({ apiKey: '' }));
+        if (openCodeRuntimeManager) {
+          void openCodeRuntimeManager.syncEnvironment().then(() => {
+            openCodeService?.resetCache();
+          }).catch(() => {});
+        }
+        const report = await buildReport();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          configured: false,
+          persistedToEnv,
+          message: 'OpenRouter API key cleared from backend.',
+          report,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to clear OpenRouter API key.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/config/openrouter/test',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      try {
+        const draftKey =
+          req.body && typeof req.body === 'object' && typeof req.body.apiKey === 'string'
+            ? req.body.apiKey.trim()
+            : '';
+
+        if (draftKey) {
+          const tempProvider = new OpenRouterProvider({ apiKey: draftKey });
+          const result = await tempProvider.testConnection();
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({ ok: result.ok, result });
+          return;
+        }
+
+        if (providerManager) {
+          const result = await providerManager.testProviderConnection('openrouter');
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({ ok: result.ok, result, state: providerManager.listManagedProviders() });
+          return;
+        }
+
+        const existing = registry.getProvider('openrouter');
+        if (existing && 'testConnection' in existing && typeof existing.testConnection === 'function') {
+          const result = await existing.testConnection();
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({ ok: result.ok, result });
+          return;
+        }
+
+        const fallback = new OpenRouterProvider({
+          apiKey: targetEnv.OPENROUTER_API_KEY?.trim() || undefined,
+        });
+        const result = await fallback.testConnection();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: result.ok, result });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'OpenRouter connection test failed.'
+          ),
+        });
+      }
+    }
+  );
+
+  // ===== E. Model & Spending Budget Settings =====
+  router.put(
+    '/config/models-budget',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      try {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const updates: Array<{ key: string; value: string }> = [];
+
+        if (body.freeOnly !== undefined) {
+          if (typeof body.freeOnly !== 'boolean') {
+            res.status(400).json({ error: 'freeOnly must be a boolean.' });
+            return;
+          }
+          const allowPaidVal = body.freeOnly ? 'false' : 'true';
+          targetEnv.ALLOW_PAID_MODEL_EXECUTION = allowPaidVal;
+          updates.push({ key: 'ALLOW_PAID_MODEL_EXECUTION', value: allowPaidVal });
+        }
+
+        if (body.maxUsdBudgetPerRun !== undefined) {
+          const n = Number(body.maxUsdBudgetPerRun);
+          if (!Number.isFinite(n) || n < 0 || n > 100) {
+            res.status(400).json({
+              error: 'MAX_USD_BUDGET_PER_RUN must be a finite number between 0 and 100 USD.',
+            });
+            return;
+          }
+          const formatted = String(n);
+          targetEnv.MAX_USD_BUDGET_PER_RUN = formatted;
+          updates.push({ key: 'MAX_USD_BUDGET_PER_RUN', value: formatted });
+        }
+
+        if (body.maxModelCallsPerRun !== undefined) {
+          const n = Number(body.maxModelCallsPerRun);
+          if (!Number.isInteger(n) || n < 1 || n > 50) {
+            res.status(400).json({
+              error: 'MAX_MODEL_CALLS_PER_RUN must be an integer between 1 and 50.',
+            });
+            return;
+          }
+          const formatted = String(n);
+          targetEnv.MAX_MODEL_CALLS_PER_RUN = formatted;
+          updates.push({ key: 'MAX_MODEL_CALLS_PER_RUN', value: formatted });
+        }
+
+        if (body.defaultModel !== undefined) {
+          if (typeof body.defaultModel !== 'string') {
+            res.status(400).json({ error: 'defaultModel must be a string.' });
+            return;
+          }
+          const clean = body.defaultModel.trim() || 'auto';
+          if (clean.length > 160 || /[\r\n]/.test(clean)) {
+            res.status(400).json({ error: 'Invalid defaultModel value.' });
+            return;
+          }
+          targetEnv.OPENROUTER_DEFAULT_MODEL = clean;
+          updates.push({ key: 'OPENROUTER_DEFAULT_MODEL', value: clean });
+        }
+
+        if (updates.length === 0) {
+          res.status(400).json({ error: 'No valid model or spending settings supplied.' });
+          return;
+        }
+
+        let persistedToEnv = false;
+        try {
+          await persistEnvUpdates(resolvedRootDir, updates);
+          persistedToEnv = true;
+        } catch {
+          persistedToEnv = false;
+        }
+
+        const report = await buildReport();
+        res.json({
+          ok: true,
+          persistedToEnv,
+          message: persistedToEnv
+            ? 'Model and spending limits saved and applied immediately.'
+            : 'Model and spending limits applied in memory (writable .env unavailable in this deployment).',
+          report,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to save model and spending settings.'
+          ),
+        });
+      }
+    }
+  );
+
+  // ===== Internal OpenCode Runtime & Unified Integration Status Dashboard =====
+  router.get('/integrations/status', requireAuthIfConfigured, async (req, res) => {
+    try {
+      const refresh = req.query.refresh === 'true';
+      const checkedAt = new Date().toISOString();
+      const initialOrSummary = registry.listProviderCatalogueStatuses().find((p) => p.id === 'openrouter');
+      const shouldRefreshProviders =
+        refresh ||
+        (process.env.NODE_ENV !== 'test' &&
+          Boolean((targetEnv.OPENROUTER_API_KEY ?? '').trim() || initialOrSummary?.configured) &&
+          (initialOrSummary?.modelsCount ?? 0) === 0 &&
+          !initialOrSummary?.lastError);
+
+      const [ocHealth, rtStatus, challenges] = await Promise.all([
+        openCodeService ? openCodeService.getHealthStatus(refresh).catch(() => null) : null,
+        openCodeRuntimeManager ? openCodeRuntimeManager.getStatus(refresh).catch(() => null) : null,
+        store.list().catch(() => []),
+        shouldRefreshProviders ? registry.refreshAllProviders(refresh).catch(() => null) : null,
+      ]);
+
+      const orSummary = registry.listProviderCatalogueStatuses().find((p) => p.id === 'openrouter');
+      const orConfigured = Boolean((targetEnv.OPENROUTER_API_KEY ?? '').trim() || orSummary?.configured);
+      const orModelsCount = orSummary?.modelsCount ?? 0;
+      const orConnected = Boolean(orConfigured && orModelsCount > 0 && !orSummary?.lastError);
+      const selectedModel = (targetEnv.OPENROUTER_DEFAULT_MODEL ?? 'auto').trim() || 'auto';
+      let selectedModelPricingStatus: IntegrationStatusDashboard['openRouter']['selectedModelPricingStatus'] = 'auto';
+      if (selectedModel !== 'auto') {
+        const match = registry
+          .listPublicModels({ includeDisabled: true })
+          .find((m) => m.id === selectedModel);
+        if (match?.pricing) {
+          selectedModelPricingStatus =
+            match.pricing.promptPerMillionUsd === 0 && match.pricing.completionPerMillionUsd === 0
+              ? 'verified_free'
+              : 'paid';
+        } else {
+          selectedModelPricingStatus = 'unpriced';
         }
       }
 
-      const envUpdates: Array<{ key: string; value: string }> = [
-        { key: 'OPENCODE_ENABLED', value: enabled ? 'true' : 'false' },
-        { key: 'OPENCODE_SERVER_URL', value: serverUrl },
-        { key: 'OPENCODE_CLI_PATH', value: cliPath },
-        { key: 'OPENCODE_MODEL', value: model },
-      ];
+      const freeOnlyDefault =
+        (targetEnv.ALLOW_PAID_MODEL_EXECUTION ?? 'false').trim().toLowerCase() !== 'true';
+      const maxUsdRaw = Number(targetEnv.MAX_USD_BUDGET_PER_RUN ?? '0');
+      const maxCallsRaw = Number(targetEnv.MAX_MODEL_CALLS_PER_RUN ?? '8');
 
-      targetEnv.OPENCODE_ENABLED = enabled ? 'true' : 'false';
-      if (serverUrl) targetEnv.OPENCODE_SERVER_URL = serverUrl;
-      else delete targetEnv.OPENCODE_SERVER_URL;
+      const ocInstalled = Boolean(rtStatus?.installed);
+      const ocConfigured = Boolean(rtStatus?.authConfigured || ocHealth?.authConfigured);
+      const ocRunning = Boolean(rtStatus?.state === 'running' || (ocHealth?.available && ocHealth.mode === 'http-server'));
+      const ocConnected = Boolean(ocHealth?.available || (rtStatus?.state === 'running' && rtStatus.apiProbes.globalHealth));
+      const ocTested = Boolean(rtStatus?.apiCompatible && rtStatus.apiProbes.unauthenticatedRejected);
+      const ocBadge: IntegrationBadgeState = ocTested
+        ? 'tested_successfully'
+        : ocConnected
+          ? 'connected'
+          : ocRunning
+            ? 'running'
+            : ocConfigured && ocInstalled
+              ? 'configured'
+              : ocInstalled
+                ? 'installed'
+                : 'unavailable';
 
-      if (cliPath) targetEnv.OPENCODE_CLI_PATH = cliPath;
-      else delete targetEnv.OPENCODE_CLI_PATH;
+      const orBadge: IntegrationBadgeState =
+        orConnected && orSummary?.lastUpdatedAt
+          ? 'tested_successfully'
+          : orConnected
+            ? 'connected'
+            : orConfigured
+              ? 'configured'
+              : 'unavailable';
 
-      if (model) targetEnv.OPENCODE_MODEL = model;
-      else delete targetEnv.OPENCODE_MODEL;
+      const termDriver = terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver;
+      const termAvailable = Boolean(termDriver);
+      const storageWritable = rtStatus?.hosting.persistentStorage.supported ?? true;
+      const previewAvailable = rtStatus?.hosting.previewProxy.supported ?? false;
 
-      if (clearPassword) {
-        delete targetEnv.OPENCODE_PASSWORD;
-        envUpdates.push({ key: 'OPENCODE_PASSWORD', value: '' });
-      } else if (password) {
-        targetEnv.OPENCODE_PASSWORD = password;
-        envUpdates.push({ key: 'OPENCODE_PASSWORD', value: password });
-      }
+      const hosting = rtStatus?.hosting ?? {
+        platform: process.platform,
+        arch: process.arch,
+        nodeVersion: process.version,
+        runtimeEnvironment: detectRuntimeEnvironment(),
+        childProcesses: { supported: true, detail: 'Not probed yet.' },
+        nativeBinaryExecution: { supported: false, detail: 'Runtime manager not attached.' },
+        persistentStorage: { supported: storageWritable, detail: 'Using default data store.' },
+        backgroundProcesses: { supported: false, detail: 'Runtime manager not attached.' },
+        workspaceConfinement: { supported: true, detail: 'Workspace path guards active.' },
+        previewProxy: { supported: previewAvailable, detail: 'Not probed yet.' },
+        restartRecovery: { supported: false, detail: 'Runtime manager not attached.' },
+        allRequiredSupported: false,
+        missingCapabilities: ['OpenCodeRuntimeManager not attached'],
+        checkedAt,
+      };
 
-      await persistEnvUpdates(resolvedRootDir, envUpdates, { allowExplicitSecretOverwrite: true });
+      const dashboard: IntegrationStatusDashboard = {
+        checkedAt,
+        openCode: {
+          badge: ocBadge,
+          installed: ocInstalled,
+          configured: ocConfigured,
+          running: ocRunning,
+          connected: ocConnected,
+          testedSuccessfully: ocTested,
+          managedInternally: Boolean(rtStatus?.managedInternally ?? ocHealth?.managedInternally),
+          version: rtStatus?.binaryVersion ?? ocHealth?.version,
+          apiCompatible: Boolean(rtStatus?.apiCompatible ?? ocHealth?.apiCompatible),
+          apiProbes: rtStatus?.apiProbes ?? {
+            globalHealth: ocConnected,
+            session: false,
+            config: false,
+            provider: false,
+            apiInfo: 'unreachable',
+            unauthenticatedRejected: false,
+          },
+          serverUrl: rtStatus?.serverUrl ?? ocHealth?.serverUrl,
+          authMode: rtStatus?.authMode ?? (ocHealth?.authConfigured ? 'configured' : 'none'),
+          openRouterProviderConnected: Boolean(
+            rtStatus?.openRouterProviderConnected ?? ocHealth?.openRouterProviderConnected
+          ),
+          restartCount: rtStatus?.restartCount ?? 0,
+          credentialRotatedAt: rtStatus?.credentialRotatedAt,
+          lastHealthCheckAt: rtStatus?.lastHealthCheckAt ?? ocHealth?.checkedAt,
+          reason: rtStatus?.reason ?? ocHealth?.reason ?? 'OpenCode status unavailable.',
+        },
+        openRouter: {
+          badge: orBadge,
+          configured: orConfigured,
+          connected: orConnected,
+          testedSuccessfully: Boolean(orConnected && orSummary?.lastUpdatedAt),
+          modelsCount: orModelsCount,
+          selectedModel,
+          selectedModelPricingStatus,
+          freeOnlyDefault,
+          maxUsdBudgetPerRun: Number.isFinite(maxUsdRaw) && maxUsdRaw >= 0 ? maxUsdRaw : 0,
+          maxModelCallsPerRun: Number.isFinite(maxCallsRaw) && maxCallsRaw >= 1 ? Math.round(maxCallsRaw) : 8,
+          lastUpdatedAt: orSummary?.lastUpdatedAt ?? null,
+          reason: orConnected
+            ? `Connected to OpenRouter (${orModelsCount} models catalogued).`
+            : orConfigured
+              ? orSummary?.lastError || 'OPENROUTER_API_KEY configured; refresh or test connection to verify.'
+              : 'OPENROUTER_API_KEY is not configured in backend settings.',
+        },
+        workspaceStorage: {
+          badge: storageWritable ? 'tested_successfully' : 'unavailable',
+          driver: store.driverName,
+          writable: storageWritable,
+          workspaceCount: challenges.length,
+          detail: hosting.persistentStorage.detail,
+        },
+        terminal: {
+          badge: termAvailable ? 'running' : 'unavailable',
+          driver: termDriver,
+          available: termAvailable,
+          detail: termAvailable
+            ? `Workspace-confined terminal driver active (${termDriver}).`
+            : 'Terminal driver unavailable in this host.',
+        },
+        preview: {
+          badge: previewAvailable ? 'tested_successfully' : 'unavailable',
+          available: previewAvailable,
+          detail: hosting.previewProxy.detail,
+        },
+        hosting,
+      };
 
-      if (openCodeService && typeof openCodeService.resetCache === 'function') {
-        openCodeService.resetCache();
-      }
-
-      const report = await buildReport();
-      res.json({ ok: true, report });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(dashboard);
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update OpenCode configuration.',
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to inspect integration status.'
+        ),
       });
     }
   });
+
+  router.post(
+    '/integrations/opencode/restart',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const runtime = await openCodeRuntimeManager.restart();
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: runtime.state === 'running', runtime });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to restart internal OpenCode runtime.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/opencode/rotate-credentials',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const runtime = await openCodeRuntimeManager.rotateCredentials();
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: runtime.state === 'running' || runtime.state === 'external',
+          message: 'Internal OpenCode credentials rotated and server restarted cleanly.',
+          runtime,
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to rotate internal OpenCode credentials.'
+          ),
+        });
+      }
+    }
+  );
 
   return router;
 }

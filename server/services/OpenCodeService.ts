@@ -27,6 +27,7 @@ import {
   measureWorkspaceBytes,
   resolveConfinedWorkspacePath,
 } from '../terminal/workspacePathGuard.js';
+import type { OpenCodeRuntimeManager } from './OpenCodeRuntimeManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -74,6 +75,7 @@ export interface OpenCodeServiceOptions {
   fetchFn?: typeof fetch;
   cliRunner?: OpenCodeCliRunner;
   retryDelayMs?: number;
+  runtimeManager?: OpenCodeRuntimeManager;
 }
 
 function sanitizeServerUrlForStatus(rawUrl: string): string | undefined {
@@ -362,6 +364,7 @@ export class OpenCodeService {
   private readonly fetchFn: typeof fetch;
   private readonly cliRunner: OpenCodeCliRunner;
   private readonly retryDelayMs: number;
+  private readonly runtimeManager?: OpenCodeRuntimeManager;
   private cachedHealth: OpenCodeHealthStatus | null = null;
   private cachedAtMs = 0;
 
@@ -377,19 +380,69 @@ export class OpenCodeService {
     this.fetchFn = options.fetchFn ?? fetch;
     this.cliRunner = options.cliRunner ?? defaultCliRunner;
     this.retryDelayMs = options.retryDelayMs ?? 250;
+    this.runtimeManager = options.runtimeManager;
+  }
+
+  public getRuntimeManager(): OpenCodeRuntimeManager | undefined {
+    return this.runtimeManager;
+  }
+
+  private isInternalRuntimePreferred(): boolean {
+    if (this.enabledOverride === false) return false;
+    if ((process.env.OPENCODE_INTERNAL_RUNTIME ?? '').trim().toLowerCase() === 'false') {
+      return false;
+    }
+    const explicitUrl = (this.serverUrlOverride ?? process.env.OPENCODE_SERVER_URL ?? '').trim();
+    return !explicitUrl && Boolean(this.runtimeManager);
   }
 
   private getConfig() {
-    const rawEnabled =
+    const explicitUrl = (this.serverUrlOverride ?? process.env.OPENCODE_SERVER_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    const explicitPassword = (this.passwordOverride ?? process.env.OPENCODE_PASSWORD ?? '').trim();
+    const explicitCli = (this.cliPathOverride ?? process.env.OPENCODE_CLI_PATH ?? '').trim();
+    const defaultModel =
+      (this.defaultModelOverride ?? process.env.OPENCODE_MODEL ?? '').trim() || undefined;
+    const explicitEnabledRaw =
       this.enabledOverride !== undefined
         ? String(this.enabledOverride)
-        : (process.env.OPENCODE_ENABLED ?? 'false');
-    const enabled = rawEnabled.trim().toLowerCase() === 'true';
-    const serverUrl = (this.serverUrlOverride ?? process.env.OPENCODE_SERVER_URL ?? '').trim().replace(/\/+$/, '');
-    const password = (this.passwordOverride ?? process.env.OPENCODE_PASSWORD ?? '').trim();
-    const cliPath = (this.cliPathOverride ?? process.env.OPENCODE_CLI_PATH ?? '').trim();
-    const defaultModel = (this.defaultModelOverride ?? process.env.OPENCODE_MODEL ?? '').trim() || undefined;
-    return { enabled, serverUrl, password, cliPath, defaultModel };
+        : process.env.OPENCODE_ENABLED;
+
+    // When no external server URL is set and internal runtime is attached & not explicitly disabled,
+    // automatically use the internally managed OpenCode runtime.
+    const managed = this.isInternalRuntimePreferred()
+      ? this.runtimeManager!.getManagedConnection()
+      : null;
+
+    if (managed?.active && managed.serverUrl && managed.password) {
+      return {
+        enabled: true,
+        serverUrl: managed.serverUrl,
+        password: managed.password,
+        cliPath: explicitCli || managed.cliPath || '',
+        defaultModel,
+        managedInternally: true,
+        openRouterProviderConnected: managed.openRouterProviderConnected,
+      };
+    }
+
+    const enabled =
+      this.enabledOverride === false
+        ? false
+        : this.isInternalRuntimePreferred()
+          ? true
+          : (explicitEnabledRaw ?? 'false').trim().toLowerCase() === 'true';
+
+    return {
+      enabled,
+      serverUrl: explicitUrl,
+      password: explicitPassword,
+      cliPath: explicitCli || managed?.cliPath || '',
+      defaultModel,
+      managedInternally: this.isInternalRuntimePreferred(),
+      openRouterProviderConnected: false,
+    };
   }
 
   public resetCache(): void {
@@ -410,9 +463,10 @@ export class OpenCodeService {
       mode: cfg.enabled ? 'unavailable' : 'disabled',
       ...(cfg.serverUrl ? { serverUrl: sanitizeServerUrlForStatus(cfg.serverUrl) } : {}),
       ...(cfg.defaultModel ? { model: cfg.defaultModel } : {}),
+      ...(cfg.managedInternally ? { managedInternally: true } : {}),
       reason: cfg.enabled
-        ? 'OpenCode availability has not been probed yet.'
-        : 'OpenCode integration disabled via OPENCODE_ENABLED=false.',
+        ? 'Internal OpenCode runtime is initializing.'
+        : 'OpenCode integration is disabled.',
       aiCommandExecutionEnabled: false,
       autoApplyDisabled: true,
       checkedAt: new Date().toISOString(),
@@ -427,6 +481,14 @@ export class OpenCodeService {
       return this.cachedHealth;
     }
 
+    // Auto-start or await internal runtime if preferred and not yet active
+    if (this.isInternalRuntimePreferred() && this.runtimeManager) {
+      const currentManaged = this.runtimeManager.getManagedConnection();
+      if (!currentManaged.active) {
+        await this.runtimeManager.start().catch(() => null);
+      }
+    }
+
     const cfg = this.getConfig();
     const checkedAt = new Date().toISOString();
     const connectionMode = classifyOpenCodeConnectionMode(cfg.serverUrl);
@@ -438,7 +500,7 @@ export class OpenCodeService {
         enabled: false,
         available: false,
         mode: 'disabled',
-        reason: 'OpenCode integration disabled via OPENCODE_ENABLED=false. Stages 1-5 remain fully active.',
+        reason: 'OpenCode integration is disabled via runtime configuration.',
         aiCommandExecutionEnabled: false,
         autoApplyDisabled: true,
         checkedAt,
@@ -469,6 +531,11 @@ export class OpenCodeService {
             signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
           });
           if (res.ok) {
+            const ctype = (res.headers.get('content-type') ?? '').toLowerCase();
+            // Reject SPA fallback HTML returned by OpenCode v1.19.6 on unknown API paths
+            if (ctype.includes('text/html')) {
+              continue;
+            }
             let version: string | undefined;
             try {
               const json = (await res.json()) as { version?: unknown; healthy?: unknown };
@@ -476,10 +543,11 @@ export class OpenCodeService {
                 version = json.version;
               }
             } catch {
-              // Ignore non-JSON health body when status is 200
+              // Ignore non-JSON health body when status is 200 and not HTML
             }
-            const modeDesc =
-              connectionMode === 'remote'
+            const modeDesc = cfg.managedInternally
+              ? `Connected to internal managed OpenCode server (${safeUrl ?? '127.0.0.1'}).`
+              : connectionMode === 'remote'
                 ? `Connected to remote OpenCode HTTP server (${safeUrl ?? 'configured'}).`
                 : runtimeEnvironment === 'cloud-run'
                   ? `Connected to Cloud Run OpenCode sidecar (${safeUrl ?? 'http://127.0.0.1:4096'}).`
@@ -498,6 +566,9 @@ export class OpenCodeService {
               connectionMode,
               runtimeEnvironment,
               authConfigured,
+              managedInternally: cfg.managedInternally,
+              apiCompatible: true,
+              openRouterProviderConnected: cfg.openRouterProviderConnected,
             };
             this.cachedAtMs = Date.now();
             return this.cachedHealth;
@@ -739,24 +810,27 @@ export class OpenCodeService {
       snippets.push(`--- /workspace/${entry.name} ---\n${safeText}`);
     }
 
+    const isBuildProject = challenge.source === 'B345T 44 Project';
     const promptPrefix = [
-      'You are OpenCode operating as a read-only educational CTF coding assistant.',
+      isBuildProject
+        ? 'You are OpenCode operating as B345T 44’s internal workspace software engineering agent.'
+        : 'You are OpenCode operating as B345T 44’s internal workspace security & CTF analysis agent.',
       'Security invariants:',
-      '- Scope strictly limited to the active challenge workspace.',
+      '- Scope strictly limited to the active isolated workspace.',
       '- Do NOT suggest accessing environment variables, host paths outside /workspace, or external networks.',
-      '- Never assume commands auto-execute. To propose a file creation or edit inside /workspace, output explicit blocks formatted as:',
-      '  FILE: relative/path/file.py',
-      '  ```python',
+      '- To propose a file creation or edit inside /workspace, output explicit blocks formatted as:',
+      '  FILE: relative/path/file.ext',
+      '  ```language',
       '  <full proposed file contents>',
       '  ```',
       '',
-      `Challenge Title: ${redactAllSecrets(challenge.title)}`,
+      `${isBuildProject ? 'Project' : 'Challenge'} Title: ${redactAllSecrets(challenge.title)}`,
       `Category: ${challenge.category} | Difficulty: ${challenge.difficulty}`,
       `Description:\n${redactAllSecrets(challenge.description).slice(0, 2000)}`,
-      challenge.instanceDetection
+      !isBuildProject && challenge.instanceDetection
         ? `Instance Detection: ${challenge.instanceDetection.status}${challenge.instanceDetection.hostname && challenge.instanceDetection.port ? ` (${challenge.instanceDetection.protocol ?? 'tcp'}://${challenge.instanceDetection.hostname}:${challenge.instanceDetection.port}, terminalAllowed=${Boolean(challenge.instance?.allowedInNetworkPolicy)})` : ''}. Never invent remote endpoints or credentials.`
         : '',
-      challenge.notes ? `Operator Notes:\n${redactAllSecrets(challenge.notes).slice(0, 1000)}` : '',
+      challenge.notes ? `Execution Context:\n${redactAllSecrets(challenge.notes).slice(0, 1000)}` : '',
       snippets.length > 0
         ? `Bounded Workspace Files (${snippets.length}):\n${snippets.join('\n\n')}`
         : 'Workspace has no readable text files yet.',
@@ -1071,11 +1145,11 @@ export class OpenCodeService {
           : status.reason
       );
       replyText = [
-        `OpenCode live engine is currently ${status.mode}.`,
-        `Challenge scope: "${challenge.title}" (${challenge.category}).`,
-        `Workspace artifacts scanned (secrets excluded): ${includedFiles.length > 0 ? includedFiles.join(', ') : 'none yet'}.`,
+        `OpenCode internal workspace runtime is currently ${status.mode}.`,
+        `Workspace scope: "${challenge.title}" (${challenge.category}).`,
+        `Workspace files scanned (secrets excluded): ${includedFiles.length > 0 ? includedFiles.join(', ') : 'none yet'}.`,
         '',
-        'You can continue full investigation across Stages 1-5 (Challenge Intelligence, Evidence Notebook, Sandbox Terminal, and Specialist Orchestration), or start `opencode serve` locally with OPENCODE_SERVER_URL configured to generate interactive patch proposals.',
+        'You can inspect Runtime Diagnostics in Settings -> Internal Runtime Status or restart the internal OpenCode runtime from there if a transient issue occurred.',
       ].join('\n');
     }
 

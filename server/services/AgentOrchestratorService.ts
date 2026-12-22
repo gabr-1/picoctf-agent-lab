@@ -234,7 +234,7 @@ export class AgentOrchestratorService {
     const allowPaidTiers =
       input.allowPaidTiers !== undefined
         ? this.registry.isPaidExecutionAllowed(input.allowPaidTiers)
-        : this.registry.isPaidExecutionAllowed(this.defaultAllowPaidTiers);
+        : this.registry.isPaidExecutionAllowed(this.defaultAllowPaidTiers ? true : undefined);
 
     const limits = this.runManager.getDefaultRunLimits({
       allowPaidTiers,

@@ -63,6 +63,7 @@ export interface OpenCodeRuntimeProbeResult {
 
 export interface RuntimeProbesOptions {
   probeOpenCode?: (params: {
+    rootDir?: string;
     env: NodeJS.ProcessEnv;
     existingCliPath?: string;
     existingServerUrl?: string;
@@ -442,6 +443,7 @@ async function checkExecutableAndVersion(
 }
 
 async function defaultProbeOpenCode(params: {
+  rootDir?: string;
   env: NodeJS.ProcessEnv;
   existingCliPath?: string;
   existingServerUrl?: string;
@@ -449,47 +451,61 @@ async function defaultProbeOpenCode(params: {
   probeLocalDaemon?: boolean;
 }): Promise<OpenCodeRuntimeProbeResult> {
   const result: OpenCodeRuntimeProbeResult = {};
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const platformPkgMap: Record<string, string> = {
+    'linux:x64': 'opencode-linux-x64',
+    'linux:arm64': 'opencode-linux-arm64',
+    'darwin:arm64': 'opencode-darwin-arm64',
+    'darwin:x64': 'opencode-darwin-x64',
+    'win32:x64': 'opencode-windows-x64',
+  };
+  const platformPkg = platformPkgMap[`${process.platform}:${process.arch}`];
+  const resolvedRoot = params.rootDir ? path.resolve(params.rootDir) : process.cwd();
 
-  // 1. CLI detection (respect existing path first; never fabricate if missing)
+  // 1. CLI detection (prefer existing valid CLI, then pinned node_modules binary, then PATH/standard locations)
+  const candidates: string[] = [];
   const existingCli = params.existingCliPath?.trim();
   if (existingCli) {
-    result.cliPath = existingCli;
-    const checked = await checkExecutableAndVersion(existingCli);
-    result.cliExecutableValid = checked.valid;
-    if (checked.version) result.cliVersion = checked.version;
-  } else {
-    const candidates: string[] = [];
-    try {
-      const { stdout } = await execFileAsync('which', ['opencode'], {
-        timeout: 1500,
-        shell: false,
-      });
-      const whichPath = String(stdout || '').trim().split('\n')[0]?.trim();
-      if (whichPath) candidates.push(whichPath);
-    } catch {
-      // Not in PATH
-    }
-    const homeDir = params.env.HOME || os.homedir();
-    candidates.push(
-      '/usr/local/bin/opencode',
-      '/usr/bin/opencode',
-      path.join(homeDir, '.opencode', 'bin', 'opencode'),
-      path.join(homeDir, '.local', 'bin', 'opencode'),
-      path.join(homeDir, '.npm-global', 'bin', 'opencode')
-    );
+    candidates.push(existingCli);
+  }
+  if (platformPkg) {
+    candidates.push(path.join(resolvedRoot, 'node_modules', platformPkg, 'bin', `opencode${ext}`));
+  }
+  candidates.push(path.join(resolvedRoot, 'node_modules', '.bin', `opencode${ext}`));
+  try {
+    const { stdout } = await execFileAsync('which', ['opencode'], {
+      timeout: 1500,
+      shell: false,
+    });
+    const whichPath = String(stdout || '').trim().split('\n')[0]?.trim();
+    if (whichPath) candidates.push(whichPath);
+  } catch {
+    // Not in PATH
+  }
+  const homeDir = params.env.HOME || os.homedir();
+  candidates.push(
+    '/usr/local/bin/opencode',
+    '/usr/bin/opencode',
+    path.join(homeDir, '.opencode', 'bin', 'opencode'),
+    path.join(homeDir, '.local', 'bin', 'opencode'),
+    path.join(homeDir, '.npm-global', 'bin', 'opencode')
+  );
 
-    const seen = new Set<string>();
-    for (const candidate of candidates) {
-      if (!candidate || seen.has(candidate)) continue;
-      seen.add(candidate);
-      const checked = await checkExecutableAndVersion(candidate);
-      if (checked.valid) {
-        result.cliPath = candidate;
-        result.cliExecutableValid = true;
-        if (checked.version) result.cliVersion = checked.version;
-        break;
-      }
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const checked = await checkExecutableAndVersion(candidate);
+    if (checked.valid) {
+      result.cliPath = candidate;
+      result.cliExecutableValid = true;
+      if (checked.version) result.cliVersion = checked.version;
+      break;
     }
+  }
+  if (!result.cliPath && existingCli) {
+    result.cliPath = existingCli;
+    result.cliExecutableValid = false;
   }
 
   // 2. HTTP Server detection (respect existing valid URL; only probe localhost daemon in live runtime, never invent URLs)
@@ -672,6 +688,7 @@ export async function initializeEnvironmentConfig(
   // Step 4: Probe OpenCode installation & daemon (preserving existing Basic Auth / connection settings)
   const openCodeProbeFn = options.probes?.probeOpenCode ?? defaultProbeOpenCode;
   const openCodeProbe = await openCodeProbeFn({
+    rootDir,
     env,
     existingCliPath: env.OPENCODE_CLI_PATH,
     existingServerUrl: env.OPENCODE_SERVER_URL,
@@ -693,7 +710,27 @@ export async function initializeEnvironmentConfig(
       (env.OPENCODE_SERVER_URL?.trim() &&
         (openCodeProbe.serverHealthy || openCodeProbe.serverAuthRequired))
   );
-  if (!preExistingNonEmpty.has('OPENCODE_ENABLED')) {
+  const internalRuntimeExplicitlyDisabled =
+    (env.OPENCODE_INTERNAL_RUNTIME ?? '').trim().toLowerCase() === 'false';
+
+  if (
+    !internalRuntimeExplicitlyDisabled &&
+    hasUsableOpenCode &&
+    !env.OPENCODE_SERVER_URL?.trim()
+  ) {
+    if (!preExistingNonEmpty.has('OPENCODE_INTERNAL_RUNTIME')) {
+      env.OPENCODE_INTERNAL_RUNTIME = 'true';
+      autoConfiguredKeys.add('OPENCODE_INTERNAL_RUNTIME');
+    }
+    // Auto-heal legacy .env state where OPENCODE_ENABLED=false remained from external-only setup
+    if (
+      !preExistingNonEmpty.has('OPENCODE_ENABLED') ||
+      env.OPENCODE_ENABLED?.trim().toLowerCase() === 'false'
+    ) {
+      env.OPENCODE_ENABLED = 'true';
+      autoConfiguredKeys.add('OPENCODE_ENABLED');
+    }
+  } else if (!preExistingNonEmpty.has('OPENCODE_ENABLED')) {
     env.OPENCODE_ENABLED = hasUsableOpenCode ? 'true' : 'false';
     autoConfiguredKeys.add('OPENCODE_ENABLED');
   }
@@ -774,7 +811,20 @@ export async function initializeEnvironmentConfig(
       },
       { key: 'TERMINAL_ALLOWED_TARGETS', value: env.TERMINAL_ALLOWED_TARGETS ?? '' },
       { key: 'ALLOWED_WS_ORIGINS', value: env.ALLOWED_WS_ORIGINS ?? computeDefaultAllowedOrigins(env) },
-      { key: 'OPENCODE_ENABLED', value: env.OPENCODE_ENABLED ?? 'false' },
+      {
+        key: 'OPENCODE_ENABLED',
+        value: env.OPENCODE_ENABLED ?? 'false',
+        overwriteIfAuto: autoConfiguredKeys.has('OPENCODE_ENABLED'),
+      },
+      ...(env.OPENCODE_INTERNAL_RUNTIME?.trim()
+        ? [
+            {
+              key: 'OPENCODE_INTERNAL_RUNTIME',
+              value: env.OPENCODE_INTERNAL_RUNTIME.trim(),
+              overwriteIfAuto: autoConfiguredKeys.has('OPENCODE_INTERNAL_RUNTIME'),
+            },
+          ]
+        : []),
       ...(env.OPENCODE_CLI_PATH?.trim()
         ? [{ key: 'OPENCODE_CLI_PATH', value: env.OPENCODE_CLI_PATH.trim() }]
         : []),
@@ -1080,6 +1130,47 @@ async function buildConfigurationReport(params: {
       keys: ['MAX_USD_BUDGET_PER_RUN'],
     });
   }
+
+  // 5b. MAX_MODEL_CALLS_PER_RUN
+  const maxCallsRaw = env.MAX_MODEL_CALLS_PER_RUN?.trim() ?? '8';
+  const maxCallsNum = parsePositiveInt(maxCallsRaw);
+  const maxCallsValid = maxCallsNum !== null && maxCallsNum >= 1 && maxCallsNum <= 50;
+  variables.push({
+    key: 'MAX_MODEL_CALLS_PER_RUN',
+    category: 'ai_models',
+    status: maxCallsValid ? (env.MAX_MODEL_CALLS_PER_RUN?.trim() ? 'detected' : 'automatically_configured') : 'invalid_configuration',
+    required: false,
+    isSecret: false,
+    hasValue: Boolean(maxCallsRaw),
+    displayValue: maxCallsRaw,
+    assignmentPolicy: 'agent_managed',
+    source: env.MAX_MODEL_CALLS_PER_RUN?.trim() ? sourceFor('MAX_MODEL_CALLS_PER_RUN') : 'auto_configured',
+    description: 'Maximum AI model calls allowed per autonomous run (1–50, default 8).',
+    ...(!maxCallsValid ? { diagnostic: 'Must be an integer between 1 and 50.' } : {}),
+  });
+  if (!maxCallsValid) {
+    diagnostics.push({
+      severity: 'error',
+      code: 'INVALID_MAX_MODEL_CALLS',
+      message: 'MAX_MODEL_CALLS_PER_RUN must be an integer between 1 and 50.',
+      keys: ['MAX_MODEL_CALLS_PER_RUN'],
+    });
+  }
+
+  // 5c. OPENROUTER_DEFAULT_MODEL (routing preference)
+  const defaultModelRaw = env.OPENROUTER_DEFAULT_MODEL?.trim() || 'auto';
+  variables.push({
+    key: 'OPENROUTER_DEFAULT_MODEL',
+    category: 'ai_models',
+    status: env.OPENROUTER_DEFAULT_MODEL?.trim() ? 'detected' : 'automatically_configured',
+    required: false,
+    isSecret: false,
+    hasValue: Boolean(defaultModelRaw),
+    displayValue: defaultModelRaw,
+    assignmentPolicy: 'agent_managed',
+    source: env.OPENROUTER_DEFAULT_MODEL?.trim() ? 'existing_env' : 'auto_configured',
+    description: 'Preferred model routing mode ("auto" free-first routing or explicit model ID).',
+  });
 
   // 6. MODEL_PROVIDER_CONFIG (optional, masked if present)
   const providerConfigRaw = env.MODEL_PROVIDER_CONFIG?.trim();
@@ -1485,6 +1576,11 @@ async function buildConfigurationReport(params: {
   const opencodeApiKey = env.OPENCODE_API_KEY?.trim() ?? '';
   const probe = params.openCodeProbe;
 
+  const internalManagedExpected =
+    (env.OPENCODE_INTERNAL_RUNTIME ?? '').trim().toLowerCase() !== 'false' &&
+    !opencodeServerUrl &&
+    Boolean(opencodeCliPath && probe?.cliExecutableValid !== false);
+
   variables.push({
     key: 'OPENCODE_ENABLED',
     category: 'opencode',
@@ -1505,10 +1601,12 @@ async function buildConfigurationReport(params: {
       : opencodeEnabled
         ? 'existing_env'
         : 'optional_disabled',
-    description: 'Enables optional Stage 6 OpenCode coding assistant integration.',
+    description: 'Controls internal OpenCode runtime enablement.',
   });
 
-  let serverUrlStatus: EnvConfigVariableReport['status'] = 'optional_disabled';
+  let serverUrlStatus: EnvConfigVariableReport['status'] = internalManagedExpected
+    ? 'automatically_configured'
+    : 'optional_disabled';
   let serverUrlDiag: string | undefined;
   const isLocalServer = isLocalhostUrl(opencodeServerUrl);
 
@@ -1549,6 +1647,9 @@ async function buildConfigurationReport(params: {
         keys: ['OPENCODE_SERVER_URL'],
       });
     }
+  } else if (internalManagedExpected) {
+    serverUrlDiag =
+      'Managed internally by B345T 44 on an isolated 127.0.0.1 loopback port with auto-generated credentials.';
   } else {
     serverUrlDiag =
       'Not auto-assigned: no live OpenCode HTTP server detected at http://127.0.0.1:4096 in this container (and Cloud Shell localhost is isolated from this container).';
@@ -1567,18 +1668,22 @@ async function buildConfigurationReport(params: {
       ? autoConfiguredKeys.has('OPENCODE_SERVER_URL')
         ? 'auto_configured'
         : 'existing_env'
-      : 'optional_disabled',
-    description: 'URL of a reachable local/remote OpenCode HTTP server (verified before auto-assignment).',
+      : internalManagedExpected
+        ? 'auto_configured'
+        : 'optional_disabled',
+    description: 'Internal loopback URL managed automatically by B345T 44 (or optional remote override).',
     ...(serverUrlDiag ? { diagnostic: serverUrlDiag } : {}),
   });
 
   const passwordStatus: EnvConfigVariableReport['status'] = opencodePassword
     ? 'detected'
-    : opencodeEnabled && opencodeServerUrl && !isLocalServer
-      ? 'requires_user_input'
-      : probe?.serverAuthRequired
+    : internalManagedExpected
+      ? 'automatically_configured'
+      : opencodeEnabled && opencodeServerUrl && !isLocalServer
         ? 'requires_user_input'
-        : 'optional_disabled';
+        : probe?.serverAuthRequired
+          ? 'requires_user_input'
+          : 'optional_disabled';
 
   variables.push({
     key: 'OPENCODE_PASSWORD',
@@ -1588,18 +1693,21 @@ async function buildConfigurationReport(params: {
     isSecret: true,
     hasValue: Boolean(opencodePassword),
     displayValue: opencodePassword ? SECRET_MASK : null,
-    assignmentPolicy: 'user_managed',
+    assignmentPolicy: internalManagedExpected ? 'agent_managed' : 'user_managed',
     source: opencodePassword
       ? 'existing_env'
-      : passwordStatus === 'requires_user_input'
-        ? 'user_input_required'
-        : 'optional_disabled',
+      : internalManagedExpected
+        ? 'generated_local'
+        : passwordStatus === 'requires_user_input'
+          ? 'user_input_required'
+          : 'optional_disabled',
     description:
-      'User-provisioned HTTP Basic Authentication password (username: opencode). Never overwritten or fabricated automatically.',
+      'Internal HTTP Basic Authentication password generated automatically in backend memory at runtime.',
     ...(!opencodePassword
       ? {
-          diagnostic:
-            passwordStatus === 'requires_user_input'
+          diagnostic: internalManagedExpected
+            ? 'Auto-generated internally in backend memory per boot; never stored in browser or .env.'
+            : passwordStatus === 'requires_user_input'
               ? 'Left for user provisioning: required for Basic Auth against the configured OpenCode server.'
               : 'Left for user provisioning when OpenCode Basic Authentication is used.',
         }

@@ -18,17 +18,29 @@ import { AgentRunManager } from './server/services/AgentRunManager.js';
 import { AdaptiveLearningService } from './server/services/AdaptiveLearningService.js';
 import { ChallengeIntelligenceService } from './server/services/ChallengeIntelligenceService.js';
 import { ChallengeInstanceDetectionService } from './server/services/ChallengeInstanceDetectionService.js';
+import { AnalystRouterService } from './server/services/AnalystRouterService.js';
+import { BuildAgentService } from './server/services/BuildAgentService.js';
 import { ChallengeSolveService } from './server/services/ChallengeSolveService.js';
+import { DualAgentOrchestratorService } from './server/services/DualAgentOrchestratorService.js';
 import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
+import { OpenCodeRuntimeManager } from './server/services/OpenCodeRuntimeManager.js';
 import { OpenCodeService } from './server/services/OpenCodeService.js';
+import { ProjectPreviewService } from './server/services/ProjectPreviewService.js';
+import { createAssistantRouter } from './server/routes/assistantRouter.js';
 import { createEvidenceRouter } from './server/routes/evidenceRouter.js';
 import { createIntelligenceRouter } from './server/routes/intelligenceRouter.js';
 import { createLearningRouter } from './server/routes/learningRouter.js';
 import { createOpenCodeRouter } from './server/routes/openCodeRouter.js';
+import { createProjectsRouter } from './server/routes/projectsRouter.js';
 import { createSolveRouter } from './server/routes/solveRouter.js';
+import { createTasksRouter } from './server/routes/tasksRouter.js';
 import { createVerificationRouter } from './server/routes/verificationRouter.js';
+import { AssistantContextService } from './server/services/AssistantContextService.js';
+import { AssistantModelSelector } from './server/services/AssistantModelSelector.js';
+import { AssistantService } from './server/services/AssistantService.js';
+import { AssistantConversationStore } from './server/storage/AssistantConversationStore.js';
 import { JsonFileChallengeStore } from './server/storage/JsonFileChallengeStore.js';
 import { OpenCodeWorkspaceStore } from './server/storage/OpenCodeWorkspaceStore.js';
 import { Stage5WorkspaceStore } from './server/storage/Stage5WorkspaceStore.js';
@@ -60,6 +72,9 @@ async function startServer(): Promise<void> {
     registry: providerRegistry,
   });
   providerManager.syncRegistryFromConfig();
+  if (process.env.NODE_ENV !== 'test') {
+    void providerRegistry.refreshAllProviders(false).catch(() => {});
+  }
 
   const accessController = new TerminalAccessController();
   const analysisService = new AgentAnalysisService(store, providerRegistry);
@@ -80,12 +95,42 @@ async function startServer(): Promise<void> {
   const openCodeStore = new OpenCodeWorkspaceStore(DATA_DIR);
   await openCodeStore.init();
 
+  const openCodeRuntimeManager = new OpenCodeRuntimeManager({
+    rootDir: __dirname,
+    dataDir: DATA_DIR,
+    env: process.env,
+  });
+
   const openCodeService = new OpenCodeService({
     store,
     openCodeStore,
     stage5Store,
+    runtimeManager: openCodeRuntimeManager,
   });
-  void openCodeService.getHealthStatus(true).catch(() => {});
+
+  if (process.env.NODE_ENV !== 'test') {
+    const startPromise = openCodeRuntimeManager
+      .start()
+      .then((rt) => {
+        console.log(
+          `[OpenCodeRuntime] state=${rt.state} installed=${rt.installed} version=${rt.binaryVersion ?? 'none'} url=${rt.serverUrl ?? 'none'}`
+        );
+        openCodeService.resetCache();
+        return openCodeService.getHealthStatus(true);
+      })
+      .catch((err) => {
+        console.warn(
+          '[OpenCodeRuntime] automatic startup issue:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    await Promise.race([
+      startPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+    ]);
+  } else {
+    void openCodeService.getHealthStatus(true).catch(() => {});
+  }
 
   const intelligenceService = new ChallengeIntelligenceService({
     store,
@@ -158,6 +203,35 @@ async function startServer(): Promise<void> {
   });
   await solveService.init();
 
+  const analystRouter = new AnalystRouterService({
+    store,
+    registry: providerRegistry,
+    usageLedger,
+  });
+
+  const buildAgent = new BuildAgentService({
+    store,
+    stage5Store,
+    registry: providerRegistry,
+    openCodeService,
+    terminalService,
+    usageLedger,
+  });
+
+  const previewService = new ProjectPreviewService(store);
+
+  const dualOrchestrator = new DualAgentOrchestratorService({
+    store,
+    analystRouter,
+    buildAgent,
+    solveService,
+    providerRegistry,
+    terminalService,
+    previewService,
+    dataDir: DATA_DIR,
+  });
+  await dualOrchestrator.init();
+
   app.use(
     '/api/challenges',
     createChallengesRouter(store, accessController, {
@@ -170,8 +244,37 @@ async function startServer(): Promise<void> {
       solveService,
     })
   );
+  const assistantStore = new AssistantConversationStore(DATA_DIR);
+  await assistantStore.init();
+  const assistantModelSelector = new AssistantModelSelector(providerRegistry, process.env);
+  const assistantContextService = new AssistantContextService({
+    store,
+    registry: providerRegistry,
+    dualOrchestrator,
+    openCodeService,
+    openCodeRuntimeManager,
+    terminalService,
+    env: process.env,
+  });
+  const assistantService = new AssistantService({
+    store: assistantStore,
+    selector: assistantModelSelector,
+    contextService: assistantContextService,
+    registry: providerRegistry,
+    usageLedger,
+  });
+
+  app.use(
+    '/api/assistant',
+    createAssistantRouter(assistantService, assistantModelSelector, accessController, {
+      rootDir: __dirname,
+      env: process.env,
+    })
+  );
+  app.use('/api/projects', createProjectsRouter(dualOrchestrator, previewService, accessController));
+  app.use('/api/tasks', createTasksRouter(dualOrchestrator, accessController));
   app.use('/api/solve', createSolveRouter(solveService, accessController));
-  app.use('/api/models', createModelsRouter(providerRegistry, accessController));
+  app.use('/api/models', createModelsRouter(providerRegistry, accessController, { rootDir: __dirname }));
   app.use(
     '/api/agents',
     createAgentsRouter(analysisService, accessController, { orchestratorService })
@@ -186,6 +289,8 @@ async function startServer(): Promise<void> {
     '/api/system',
     createSystemRouter(store, providerRegistry, sandboxPolicy, {
       openCodeService,
+      openCodeRuntimeManager,
+      dualOrchestrator,
       terminalService,
       accessController,
       providerManager,
@@ -215,7 +320,11 @@ async function startServer(): Promise<void> {
   }
 
   const handleShutdown = () => {
-    void terminalService.shutdown().finally(() => {
+    void Promise.all([
+      openCodeRuntimeManager.shutdown(),
+      previewService.shutdownAll(),
+      terminalService.shutdown(),
+    ]).finally(() => {
       httpServer.close(() => process.exit(0));
     });
   };
@@ -224,12 +333,12 @@ async function startServer(): Promise<void> {
 
   httpServer.listen(PORT, HOST, () => {
     console.log(
-      `PicoCTF Agent Lab server running on http://${HOST}:${PORT} (terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
+      `B345T 44 server running on http://${HOST}:${PORT} (terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
     );
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start PicoCTF Agent Lab server:', err);
+  console.error('Failed to start B345T 44 server:', err);
   process.exit(1);
 });

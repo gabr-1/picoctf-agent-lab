@@ -1,5 +1,6 @@
 import express, { type Request } from 'express';
 import type { ModelCapability, ModelsRefreshResponse } from '../../shared/types.js';
+import { persistEnvUpdates } from '../config/environmentConfig.js';
 import type { CatalogueQueryOptions } from '../interfaces/models.js';
 import { OpenRouterProvider, redactProviderSecrets } from '../providers/OpenRouterProvider.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
@@ -21,6 +22,8 @@ const PROVIDER_ID_REGEX = /^[a-z0-9_-]{1,40}$/;
 export interface ModelsRouterOptions {
   refreshRateLimitMax?: number;
   refreshRateLimitWindowMs?: number;
+  rootDir?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 function getSingleQueryParam(req: Request, name: string): { ok: true; value?: string } | { ok: false; error: string } {
@@ -138,24 +141,49 @@ export function createModelsRouter(
   router.use(accessController.requireHttpAuth);
 
   router.post('/key', async (req, res) => {
+    const originCheck = accessController.validateHttpOrigin(req);
+    if (!originCheck.ok) {
+      res.status(403).json({ error: originCheck.reason || 'Untrusted request Origin.' });
+      return;
+    }
+
     const apiKey =
       req.body && typeof req.body === 'object' && typeof req.body.apiKey === 'string'
         ? req.body.apiKey.trim()
         : '';
     if (!apiKey) {
-      res.status(400).json({ error: 'API key is required.' });
+      res.status(400).json({ error: 'API key is required. Empty input never overwrites an existing key.' });
       return;
     }
 
+    const targetEnv = options.env ?? process.env;
+
     try {
-      process.env.OPENROUTER_API_KEY = apiKey;
+      targetEnv.OPENROUTER_API_KEY = apiKey;
+      let persistedToEnv = false;
+      if (options.rootDir) {
+        try {
+          await persistEnvUpdates(
+            options.rootDir,
+            [{ key: 'OPENROUTER_API_KEY', value: apiKey }],
+            { allowExplicitSecretOverwrite: true }
+          );
+          persistedToEnv = true;
+        } catch {
+          persistedToEnv = false;
+        }
+      }
       const newProvider = new OpenRouterProvider({ apiKey });
       registry.registerProvider(newProvider);
       const refreshResult = await registry.refreshAllProviders(true);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
         configured: newProvider.isConfigured(),
-        message: 'OpenRouter API key configured successfully.',
+        persistedToEnv,
+        message: persistedToEnv
+          ? 'OpenRouter API key saved securely on backend.'
+          : 'OpenRouter API key active in backend memory (restart persistence requires writable .env or backend env var).',
         modelsCount: newProvider.listModels().length,
         warnings: refreshResult.warnings.map((w) => redactProviderSecrets(w)),
       });
@@ -163,6 +191,47 @@ export function createModelsRouter(
       res.status(502).json({
         error: redactProviderSecrets(
           err instanceof Error ? err.message : 'Failed to configure API key.'
+        ),
+      });
+    }
+  });
+
+  router.delete('/key', async (req, res) => {
+    const originCheck = accessController.validateHttpOrigin(req);
+    if (!originCheck.ok) {
+      res.status(403).json({ error: originCheck.reason || 'Untrusted request Origin.' });
+      return;
+    }
+
+    const targetEnv = options.env ?? process.env;
+    try {
+      delete targetEnv.OPENROUTER_API_KEY;
+      let persistedToEnv = false;
+      if (options.rootDir) {
+        try {
+          await persistEnvUpdates(
+            options.rootDir,
+            [{ key: 'OPENROUTER_API_KEY', value: '' }],
+            { allowExplicitSecretOverwrite: true }
+          );
+          persistedToEnv = true;
+        } catch {
+          persistedToEnv = false;
+        }
+      }
+      const unconfigured = new OpenRouterProvider({ apiKey: '' });
+      registry.registerProvider(unconfigured);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        configured: false,
+        persistedToEnv,
+        message: 'OpenRouter API key cleared from backend.',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to clear API key.'
         ),
       });
     }

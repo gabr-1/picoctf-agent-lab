@@ -65,14 +65,13 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
     const html = renderToStaticMarkup(React.createElement(App));
 
     assert.doesNotMatch(html, /New Challenge/);
-    assert.match(html, />Solve</);
+    assert.match(html, />Home</);
+    assert.match(html, />Projects</);
     assert.match(html, />History</);
+    assert.match(html, />Settings</);
     assert.match(html, />Technical Details</);
-    assert.match(html, />New Solve</);
-    assert.match(
-      html,
-      /Paste the PicoCTF challenge description, hints, ciphertext, or nc\/URL details\.\.\./
-    );
+    assert.match(html, />New Task</);
+    assert.match(html, /What do you want to build today\?/);
   });
 
   it('renders simplified HeroComposer with description input, file attach, Solve button, and validation states without manual selectors', () => {
@@ -128,9 +127,9 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
       })
     );
 
-    assert.match(idleHtml, /aria-label="Challenge description"/);
+    assert.match(idleHtml, /aria-label="Describe what you want to build, fix, or analyze"/);
     assert.match(idleHtml, /Attach Files/);
-    assert.match(idleHtml, />Solve</);
+    assert.match(idleHtml, />Run Agent</);
     assert.doesNotMatch(idleHtml, /Guided Mode/);
     assert.doesNotMatch(idleHtml, /Agent Mode \(Approval Gated\)/);
     assert.doesNotMatch(idleHtml, /Auto-Detect \(Free-First\)/);
@@ -146,7 +145,7 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
       })
     );
 
-    assert.match(submittingHtml, /Solving\.\.\./);
+    assert.match(submittingHtml, /Starting\.\.\./);
     assert.match(
       submittingHtml,
       /Launching autonomous investigation &amp; verification\.\.\./

@@ -199,6 +199,10 @@ describe('Stage 6 — AI Studio Preview & Cloud Run Deployment Environment Archi
         rootDir: tmpDir,
         env: {},
         writeEnvFile: false,
+        probes: {
+          probeOpenCode: async () => ({}),
+          probeExecutionService: async () => ({}),
+        },
       });
 
       const opencodeEnabled = report.variables.find((v) => v.key === 'OPENCODE_ENABLED');

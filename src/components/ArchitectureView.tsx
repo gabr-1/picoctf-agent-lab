@@ -1,7 +1,10 @@
-import { useState } from 'react';
-import { KeyRound, RefreshCw, Search } from 'lucide-react';
-import type { ArchitectureOverviewResponse, ModelsCatalogueResponse } from '@shared/types';
-import { configureOpenRouterApiKey } from '@/api/client';
+import { RefreshCw, Search } from 'lucide-react';
+import type {
+  ArchitectureOverviewResponse,
+  IntegrationStatusDashboard,
+  ModelsCatalogueResponse,
+} from '@shared/types';
+import { IntegrationStatusCard } from './IntegrationStatusCard';
 
 interface ArchitectureViewProps {
   overview: ArchitectureOverviewResponse | null;
@@ -17,6 +20,7 @@ interface ArchitectureViewProps {
   onFreeOnlyChange: (value: boolean) => void;
   onModelSearchChange: (value: string) => void;
   onRefreshModels: () => void;
+  initialIntegrationStatus?: IntegrationStatusDashboard | null;
 }
 
 function formatContextLength(tokens?: number): string {
@@ -51,30 +55,8 @@ export function ArchitectureView({
   onFreeOnlyChange,
   onModelSearchChange,
   onRefreshModels,
+  initialIntegrationStatus = null,
 }: ArchitectureViewProps) {
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [configuringKey, setConfiguringKey] = useState(false);
-  const [keyConfigSuccess, setKeyConfigSuccess] = useState<string | null>(null);
-  const [keyConfigError, setKeyConfigError] = useState<string | null>(null);
-
-  const handleSaveKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!apiKeyInput.trim()) return;
-    setConfiguringKey(true);
-    setKeyConfigSuccess(null);
-    setKeyConfigError(null);
-    try {
-      const res = await configureOpenRouterApiKey(apiKeyInput.trim());
-      setKeyConfigSuccess(res.message || 'API key configured successfully.');
-      setApiKeyInput('');
-      onRefreshModels();
-    } catch (err) {
-      setKeyConfigError(err instanceof Error ? err.message : 'Failed to configure API key.');
-    } finally {
-      setConfiguringKey(false);
-    }
-  };
-
   if (loading) {
     return (
       <div className="space-y-4">
@@ -106,7 +88,7 @@ export function ArchitectureView({
     <div className="space-y-6">
       <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
         <h1 className="font-display text-xl font-semibold text-white">
-          Platform Architecture & Provider Registry
+          Platform Architecture &amp; Runtime Diagnostics
         </h1>
         <p className="mt-1 text-sm text-slate-400">{overview.stage}</p>
 
@@ -137,67 +119,15 @@ export function ArchitectureView({
             <div className="text-xs text-slate-400">AI Approval Policy</div>
             <div className="mt-1 text-sm font-medium text-slate-100">
               {overview.sandboxPolicy.requireUserApprovalForAI
-                ? 'Explicit User Approval Required'
+                ? 'Workspace-Confined · No Secret Access'
                 : 'Unrestricted'}
             </div>
           </div>
         </div>
       </section>
 
-      {/* API Key Configuration Menu */}
-      <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
-        <div className="flex items-center gap-2 border-b border-white/10 pb-4">
-          <KeyRound className="h-4 w-4 text-cyan-300" />
-          <h2 className="font-display text-base font-semibold text-white">
-            API Key Configuration Menu
-          </h2>
-        </div>
-        <p className="mt-2 text-xs text-slate-400">
-          Configure or update your <span className="font-mono text-cyan-300">OPENROUTER_API_KEY</span> securely on the backend without exposing secrets to client bundles or localStorage.
-        </p>
-
-        <form onSubmit={handleSaveKey} className="mt-4 space-y-3">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              OpenRouter API Key
-            </label>
-            <input
-              type="password"
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder="sk-or-v1-..."
-              maxLength={300}
-              aria-label="OpenRouter API Key input"
-              className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400/60 focus:outline-none"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <span className="text-[11px] text-slate-500">
-              Keys are stored securely in backend server memory/env and never logged.
-            </span>
-            <button
-              type="submit"
-              disabled={configuringKey || !apiKeyInput.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-all hover:brightness-110 disabled:opacity-60 whitespace-nowrap shrink-0"
-            >
-              {configuringKey ? 'Configuring...' : 'Save & Configure Key'}
-            </button>
-          </div>
-        </form>
-
-        {keyConfigSuccess ? (
-          <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-950/35 px-3 py-2.5 text-xs text-emerald-200">
-            {keyConfigSuccess}
-          </div>
-        ) : null}
-
-        {keyConfigError ? (
-          <div className="mt-3 rounded-lg border border-red-500/30 bg-red-950/35 px-3 py-2.5 text-xs text-red-200">
-            {keyConfigError}
-          </div>
-        ) : null}
-      </section>
+      {/* Live Internal Runtime & Integration Diagnostics */}
+      <IntegrationStatusCard initialStatus={initialIntegrationStatus} />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
@@ -207,7 +137,7 @@ export function ArchitectureView({
                 Dynamic Model Provider Registry
               </h2>
               <p className="mt-1 text-xs text-slate-400">
-                Free-first discovery catalogue. API keys remain exclusively on the backend.
+                Free-first discovery catalogue. Manage your OpenRouter API key in Settings → A. OpenRouter.
               </p>
             </div>
 
@@ -310,8 +240,8 @@ export function ArchitectureView({
             </div>
           ) : catalogueModels.length === 0 ? (
             <div className="mt-4 rounded-lg border border-white/10 bg-slate-950/70 p-3 text-xs text-slate-400">
-              No matching models loaded. Set <code className="text-cyan-300">OPENROUTER_API_KEY</code>{' '}
-              or use the API key configuration menu above to configure your key.
+              No matching models loaded. Configure <code className="text-cyan-300">OPENROUTER_API_KEY</code>{' '}
+              in Settings → A. OpenRouter to populate the model catalogue.
             </div>
           ) : (
             <div className="mt-4 max-h-80 divide-y divide-white/5 overflow-y-auto border-t border-white/10">
@@ -345,23 +275,23 @@ export function ArchitectureView({
 
         <section className="rounded-xl border border-white/10 bg-[#0b1120]/85 p-6 backdrop-blur-md">
           <h2 className="font-display text-base font-semibold text-white">
-            Multi-Agent Roles, Sandbox Policy &amp; OpenCode Integration
+            Autonomous Agent Roles, Sandbox Policy &amp; Internal OpenCode Runtime
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            Interfaces defined for authorized CTF workflows across Stages 2–6.
+            Live component readiness and autonomous coordination boundaries across Build, CTF Solve, and Assistant workflows.
           </p>
 
           {overview.openCode ? (
             <div className="mt-4 rounded-lg border border-white/10 bg-slate-950/70 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-white">Stage 6 · OpenCode Local Assistant</span>
+                <span className="font-medium text-white">Internal OpenCode Runtime</span>
                 <span
                   className={`font-mono font-medium ${
                     overview.openCode.available ? 'text-emerald-400' : 'text-amber-300'
                   }`}
                 >
                   {overview.openCode.available
-                    ? `Active (${overview.openCode.mode})`
+                    ? `Running (${overview.openCode.mode}${overview.openCode.version ? ` v${overview.openCode.version}` : ''})`
                     : overview.openCode.mode}
                 </span>
               </div>
@@ -374,7 +304,17 @@ export function ArchitectureView({
               <div key={agent.role} className="py-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-medium text-slate-100">{agent.role}</span>
-                  <span className="text-xs capitalize text-cyan-300/80">{agent.status}</span>
+                  <span
+                    className={`font-mono text-xs capitalize ${
+                      agent.status === 'active'
+                        ? 'text-emerald-300'
+                        : agent.status === 'idle'
+                          ? 'text-cyan-300'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {agent.status}
+                  </span>
                 </div>
                 <p className="mt-1 text-xs text-slate-400">{agent.purpose}</p>
               </div>

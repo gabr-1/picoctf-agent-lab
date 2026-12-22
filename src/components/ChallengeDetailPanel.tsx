@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -146,7 +146,7 @@ export function ChallengeDetailPanel({
   const [terminalStatus, setTerminalStatus] = useState<TerminalStatusResponse | null>(null);
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryEntry[]>([]);
 
-  const [analysisModelChoice, setAnalysisModelChoice] = useState<string>(selectedModelId || 'auto');
+  const [analysisModelChoice] = useState<string>(selectedModelId || 'auto');
   const [analysisFocusPrompt, setAnalysisFocusPrompt] = useState<string>('');
   const [includeFiles, setIncludeFiles] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(
@@ -160,20 +160,6 @@ export function ChallengeDetailPanel({
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const selectableModels = useMemo(() => {
-    const base = availableModels ?? architecture?.models ?? [];
-    const enabled = base.filter((m) => m.enabled);
-    if (
-      analysisModelChoice !== 'auto' &&
-      !enabled.some((m) => m.id === analysisModelChoice) &&
-      selectedModelDescriptor &&
-      selectedModelDescriptor.id === analysisModelChoice
-    ) {
-      return [selectedModelDescriptor, ...enabled];
-    }
-    return enabled;
-  }, [availableModels, architecture?.models, analysisModelChoice, selectedModelDescriptor]);
 
   const handleMetadataSync = useCallback(
     (status: TerminalStatusResponse | null, history: TerminalHistoryEntry[]) => {
@@ -732,22 +718,9 @@ export function ChallengeDetailPanel({
             onSubmit={(e) => void triggerAnalysis(e)}
             className="flex flex-wrap items-center gap-2"
           >
-            <select
-              value={analysisModelChoice}
-              onChange={(e) => setAnalysisModelChoice(e.target.value)}
-              disabled={analyzing}
-              aria-label="Select AI analysis model"
-              className="max-w-[260px] rounded-lg border border-white/10 bg-slate-950/80 px-3 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none disabled:opacity-60"
-            >
-              <option value="auto" className="bg-slate-900">
-                Auto (Free-First Policy)
-              </option>
-              {selectableModels.map((model) => (
-                <option key={`${model.providerId}:${model.id}`} value={model.id} className="bg-slate-900">
-                  {model.displayName} [{model.isFree ? 'free' : model.tier}]
-                </option>
-              ))}
-            </select>
+            <span className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5 text-xs text-slate-400">
+              Automatic model selection (Free-First)
+            </span>
 
             <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5 text-xs text-slate-300">
               <input

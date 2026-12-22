@@ -174,6 +174,8 @@ export function normalizeOpenRouterModel(
     ...(outputModalities !== undefined ? { outputModalities } : {}),
     supportsTools,
     supportsReasoning,
+    supportsStreaming: true,
+    supportedParameters: supportedParams,
     providerConfigured,
   };
 }
@@ -480,7 +482,7 @@ export class OpenRouterProvider implements ModelProvider {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${key}`,
           'HTTP-Referer': 'https://picoctf-agent-lab.local',
-          'X-Title': 'PicoCTF Agent Lab',
+          'X-Title': 'B345T 44',
         },
         body: JSON.stringify({
           model: request.modelId,
@@ -583,6 +585,245 @@ export class OpenRouterProvider implements ModelProvider {
         throw new ProviderExecutionError('OpenRouter request was cancelled.', 499, 'cancelled', false);
       }
       const msg = err instanceof Error ? err.message : 'OpenRouter request failed';
+      throw new ProviderExecutionError(redactProviderSecrets(msg, [key]), 502, 'transient', true);
+    } finally {
+      clearTimeout(timer);
+      if (request.signal) {
+        request.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
+  public async generateStreamingCompletion(
+    request: ModelCompletionRequest,
+    onDelta: (chunk: string) => void
+  ): Promise<ModelCompletionResponse> {
+    const key = this.getEffectiveKey();
+    if (!key) {
+      throw new ProviderExecutionError('OpenRouter API key is not configured.', 503, 'auth', false);
+    }
+    if (!request.messages || request.messages.length === 0) {
+      throw new ProviderExecutionError(
+        'Completion request requires at least one message.',
+        400,
+        'validation',
+        false
+      );
+    }
+    if (request.messages.length > MAX_COMPLETION_MESSAGES) {
+      throw new ProviderExecutionError(
+        `Completion request exceeds maximum of ${MAX_COMPLETION_MESSAGES} messages.`,
+        400,
+        'validation',
+        false
+      );
+    }
+    let totalChars = 0;
+    for (const msg of request.messages) {
+      totalChars += typeof msg.content === 'string' ? msg.content.length : 0;
+    }
+    if (totalChars > MAX_COMPLETION_INPUT_CHARS) {
+      throw new ProviderExecutionError(
+        `Completion input exceeds maximum of ${MAX_COMPLETION_INPUT_CHARS} characters.`,
+        400,
+        'validation',
+        false
+      );
+    }
+
+    const controller = new AbortController();
+    let timedOutInternally = false;
+    const timer = setTimeout(() => {
+      timedOutInternally = true;
+      controller.abort();
+    }, this.timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    if (request.signal) {
+      if (request.signal.aborted) {
+        controller.abort();
+      } else {
+        request.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const res = await this.fetchFn(`${OPENROUTER_API_BASE_URL}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${key}`,
+          'HTTP-Referer': 'https://b345t44.local',
+          'X-Title': 'B345T 44',
+        },
+        body: JSON.stringify({
+          model: request.modelId,
+          messages: request.messages,
+          stream: true,
+          temperature: request.temperature ?? 0.35,
+          max_tokens: Math.min(
+            MAX_ALLOWED_OUTPUT_TOKENS,
+            request.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
+          ),
+        }),
+        signal: controller.signal,
+      });
+
+      const httpRes = res as Response;
+      if (!httpRes.ok) {
+        const errText = await httpRes.text().catch(() => '');
+        const safeErr = redactProviderSecrets(errText.slice(0, 300), [key]);
+        const cat =
+          httpRes.status === 401 || httpRes.status === 403
+            ? 'auth'
+            : httpRes.status === 400
+              ? 'validation'
+              : 'transient';
+        throw new ProviderExecutionError(
+          `OpenRouter returned HTTP ${httpRes.status}: ${safeErr}`,
+          httpRes.status,
+          cat,
+          httpRes.status >= 500 || httpRes.status === 429 || httpRes.status === 404
+        );
+      }
+
+      const contentType = (httpRes.headers.get('content-type') ?? '').toLowerCase();
+      // Fallback if upstream responded with standard JSON instead of SSE
+      if (contentType.includes('application/json') || !httpRes.body) {
+        const data = (await httpRes.json()) as {
+          error?: { code?: number; message?: string } | string;
+          choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cost?: number };
+          model?: string;
+        };
+        if (data?.error) {
+          const errCode = typeof data.error === 'object' && typeof data.error.code === 'number' ? data.error.code : 502;
+          const errMsg = typeof data.error === 'string' ? data.error : data.error.message || 'OpenRouter error payload';
+          throw new ProviderExecutionError(`OpenRouter returned error: ${redactProviderSecrets(errMsg, [key])}`, errCode, errCode === 401 || errCode === 403 ? 'auth' : 'transient', true);
+        }
+        const text = data.choices?.[0]?.message?.content ?? '';
+        if (!text.trim()) {
+          throw new ProviderExecutionError('OpenRouter returned an empty response.', 502, 'malformed', true);
+        }
+        onDelta(text);
+        return {
+          modelId: request.modelId,
+          providerId: this.id,
+          text,
+          finishReason: data.choices?.[0]?.finish_reason ?? 'stop',
+          rawModelId: data.model,
+          usage: {
+            promptTokens: data.usage?.prompt_tokens,
+            completionTokens: data.usage?.completion_tokens,
+            totalTokens: data.usage?.total_tokens,
+            ...(typeof data.usage?.cost === 'number' && Number.isFinite(data.usage.cost)
+              ? { costUsd: data.usage.cost }
+              : {}),
+          },
+        };
+      }
+
+      const reader = httpRes.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let fullText = '';
+      let finishReason = 'stop';
+      let rawModelId: string | undefined;
+      let usage: ModelCompletionResponse['usage'];
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          try {
+            const parsed = JSON.parse(payload) as {
+              error?: { code?: number; message?: string } | string;
+              model?: string;
+              choices?: Array<{
+                delta?: { content?: string };
+                message?: { content?: string };
+                finish_reason?: string | null;
+              }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cost?: number };
+            };
+            if (parsed.error) {
+              const errMsg = typeof parsed.error === 'string' ? parsed.error : parsed.error.message || 'Streaming error';
+              throw new ProviderExecutionError(`OpenRouter stream error: ${redactProviderSecrets(errMsg, [key])}`, 502, 'transient', true);
+            }
+            if (typeof parsed.model === 'string' && parsed.model.trim()) {
+              rawModelId = parsed.model.trim();
+            }
+            if (parsed.usage) {
+              usage = {
+                promptTokens: parsed.usage.prompt_tokens,
+                completionTokens: parsed.usage.completion_tokens,
+                totalTokens: parsed.usage.total_tokens,
+                ...(typeof parsed.usage.cost === 'number' && Number.isFinite(parsed.usage.cost)
+                  ? { costUsd: parsed.usage.cost }
+                  : {}),
+              };
+            }
+            const choice = parsed.choices?.[0];
+            const delta = choice?.delta?.content ?? '';
+            if (delta) {
+              fullText += delta;
+              onDelta(delta);
+            }
+            if (choice?.finish_reason) {
+              finishReason = choice.finish_reason;
+            }
+          } catch (err) {
+            if (err instanceof ProviderExecutionError) {
+              throw err;
+            }
+            // Skip partial/keepalive JSON lines
+          }
+        }
+      }
+
+      if (!fullText.trim()) {
+        throw new ProviderExecutionError(
+          'OpenRouter returned an empty streaming response.',
+          502,
+          'malformed',
+          true
+        );
+      }
+
+      return {
+        modelId: request.modelId,
+        providerId: this.id,
+        text: fullText,
+        finishReason,
+        rawModelId,
+        usage,
+      };
+    } catch (err) {
+      if (err instanceof ProviderExecutionError) {
+        throw err;
+      }
+      if (timedOutInternally) {
+        throw new ProviderExecutionError(
+          `OpenRouter streaming request timed out after ${this.timeoutMs}ms.`,
+          504,
+          'transient',
+          true
+        );
+      }
+      if (request.signal?.aborted) {
+        throw new ProviderExecutionError('OpenRouter request was cancelled.', 499, 'cancelled', false);
+      }
+      const msg = err instanceof Error ? err.message : 'OpenRouter streaming request failed';
       throw new ProviderExecutionError(redactProviderSecrets(msg, [key]), 502, 'transient', true);
     } finally {
       clearTimeout(timer);

@@ -549,7 +549,11 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
     const sanitizedEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
-      if (SENSITIVE_ENV_KEYS.has(k) || k.startsWith('PROVIDER_API_KEY_')) {
+      if (
+        SENSITIVE_ENV_KEYS.has(k) ||
+        k.startsWith('PROVIDER_API_KEY_') ||
+        k === 'NODE_TEST_CONTEXT'
+      ) {
         continue;
       }
       sanitizedEnv[k] = v;
@@ -651,9 +655,20 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
       '-k',
       '-A',
       '-B',
+      '-H',
+      '-X',
+      '-b',
+      '-u',
       '--lines',
       '--bytes',
       '--name',
+      '--max-time',
+      '--connect-timeout',
+      '--header',
+      '--request',
+      '--data',
+      '--cookie',
+      '--user-agent',
     ]);
     const FLAGS_TAKING_PATH = new Set(['-f', '-o', '-d', '-C']);
 
@@ -665,10 +680,17 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
       if (arg.startsWith('-') && arg !== '-') {
         resolvedArgs.push(arg);
 
+        // curl/wget use -s / -k / -L as boolean flags; -d in curl is request data, not directory
+        const flagConsumesValue =
+          FLAGS_TAKING_VALUE.has(arg) &&
+          !((cmd === 'curl' || cmd === 'wget') && (arg === '-s' || arg === '-k' || arg === '-L'));
+        const flagConsumesPath =
+          FLAGS_TAKING_PATH.has(arg) && !((cmd === 'curl' || cmd === 'wget') && arg === '-d');
+
         // If flag consumes next token as value
-        if (FLAGS_TAKING_VALUE.has(arg) && i + 1 < args.length) {
+        if (flagConsumesValue && i + 1 < args.length) {
           const val = args[i + 1];
-          if (FLAGS_TAKING_PATH.has(arg)) {
+          if (flagConsumesPath) {
             const conf = await resolveConfinedWorkspacePath(
               session.workspacePath,
               session.virtualCwd,
@@ -794,7 +816,7 @@ export class LinuxProcessSandboxDriver implements ExecutionRunner, SandboxDriver
         return {
           exitCode: 0,
           stdout: [
-            `PicoCTF Agent Lab — ${this.displayName}`,
+            `B345T 44 — ${this.displayName}`,
             'Confined Linux execution (direct spawn with shell interpolation disabled):',
             '  Builtins:       cd, pwd, echo, env, clear, help',
             '  File Analysis:  file, strings, xxd, hexdump, od',

@@ -14,6 +14,7 @@ import type { PublicSolveResult, SolveProgressStage } from '@shared/types';
 interface SolveResultPanelProps {
   solveRun: PublicSolveResult;
   retrying?: boolean;
+  defaultDetailsOpen?: boolean;
   onCopyFlag?: (flag: string) => void;
   onCancel?: (solveId: string) => void;
   onRetry?: (solveId: string) => void;
@@ -77,6 +78,7 @@ function formatDriverLabel(driver: string, connected: boolean): string {
 export function SolveResultPanel({
   solveRun,
   retrying = false,
+  defaultDetailsOpen = false,
   onCopyFlag,
   onCancel,
   onRetry,
@@ -84,7 +86,8 @@ export function SolveResultPanel({
   onReset,
 }: SolveResultPanelProps) {
   const [copied, setCopied] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsOverride, setDetailsOverride] = useState<boolean | null>(null);
+  const detailsOpen = detailsOverride ?? defaultDetailsOpen;
 
   const isRunning = solveRun.status === 'running';
   const isVerifiedFlag =
@@ -321,7 +324,7 @@ export function SolveResultPanel({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
-              onClick={() => setDetailsOpen((prev) => !prev)}
+              onClick={() => setDetailsOverride(!detailsOpen)}
               aria-expanded={detailsOpen}
               className="inline-flex items-center gap-1.5 rounded-md px-1 py-1 text-xs font-medium text-slate-300 transition-colors hover:text-white whitespace-nowrap shrink-0"
             >

@@ -53,8 +53,10 @@ import type {
   TerminalStatusResponse,
   VerificationAndReportsResponse,
   VerificationAssessment,
+  PublicDualTaskResult,
   PublicSolveResult,
   StartSolveRequest,
+  SubmitDualTaskRequest,
 } from '@shared/types';
 
 export interface ModelsCatalogueQuery {
@@ -979,22 +981,44 @@ export async function downloadReportMarkdown(
 export async function configureOpenRouterApiKey(apiKey: string): Promise<{
   ok: boolean;
   configured: boolean;
+  persistedToEnv?: boolean;
   message: string;
   modelsCount: number;
   warnings: string[];
+  report?: SystemConfigurationReport;
 }> {
-  const res = await authorizedFetch('/api/models/key', {
+  const res = await authorizedFetch('/api/system/config/openrouter/key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apiKey }),
   });
-  return parseJsonResponse<{
-    ok: boolean;
-    configured: boolean;
-    message: string;
-    modelsCount: number;
-    warnings: string[];
-  }>(res);
+  return parseJsonResponse(res);
+}
+
+export async function clearOpenRouterApiKey(): Promise<{
+  ok: boolean;
+  configured: boolean;
+  persistedToEnv?: boolean;
+  message: string;
+  report: SystemConfigurationReport;
+}> {
+  const res = await authorizedFetch('/api/system/config/openrouter/key', {
+    method: 'DELETE',
+  });
+  return parseJsonResponse(res);
+}
+
+export async function testOpenRouterConnection(apiKey?: string): Promise<{
+  ok: boolean;
+  result: ProviderTestResult;
+  state?: ModelProvidersSettingsResponse;
+}> {
+  const res = await authorizedFetch('/api/system/config/openrouter/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(apiKey ? { apiKey } : {}),
+  });
+  return parseJsonResponse(res);
 }
 
 export async function saveOpenCodeSettings(payload: {
@@ -1004,13 +1028,44 @@ export async function saveOpenCodeSettings(payload: {
   clearPassword?: boolean;
   cliPath?: string;
   model?: string;
-}): Promise<{ ok: boolean; report: SystemConfigurationReport }> {
+}): Promise<{ ok: boolean; persistedToEnv?: boolean; report: SystemConfigurationReport }> {
   const res = await authorizedFetch('/api/system/config/opencode', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<{ ok: boolean; report: SystemConfigurationReport }>(res);
+  return parseJsonResponse(res);
+}
+
+export async function testOpenCodeConnection(payload: {
+  serverUrl?: string;
+  password?: string;
+} = {}): Promise<{ ok: boolean; status: OpenCodeHealthStatus; message: string }> {
+  const res = await authorizedFetch('/api/system/config/opencode/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(res);
+}
+
+export async function saveModelsBudgetSettings(payload: {
+  freeOnly?: boolean;
+  maxUsdBudgetPerRun?: number;
+  maxModelCallsPerRun?: number;
+  defaultModel?: string;
+}): Promise<{
+  ok: boolean;
+  persistedToEnv?: boolean;
+  message: string;
+  report: SystemConfigurationReport;
+}> {
+  const res = await authorizedFetch('/api/system/config/models-budget', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(res);
 }
 
 // ===== STAGE 6: OPENCODE CLIENT APIS =====
@@ -1225,3 +1280,397 @@ export async function cancelSolve(solveId: string): Promise<PublicSolveResult> {
   const data = await parseJsonResponse<{ solveRun: PublicSolveResult }>(res);
   return data.solveRun;
 }
+
+// ===== DUAL-MODE AUTONOMOUS AGENT PLATFORM (/api/tasks) =====
+
+export async function submitDualTask(
+  payload: SubmitDualTaskRequest
+): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch('/api/tasks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function fetchDualTasks(limit = 30): Promise<PublicDualTaskResult[]> {
+  const res = await authorizedFetch(`/api/tasks?limit=${encodeURIComponent(String(limit))}`);
+  const data = await parseJsonResponse<{ tasks: PublicDualTaskResult[] }>(res);
+  return data.tasks;
+}
+
+export async function fetchDualTask(taskId: string): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function clarifyDualTask(
+  taskId: string,
+  answer: string
+): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}/clarify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answer }),
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function retryDualTask(taskId: string): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}/retry`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function cancelDualTask(taskId: string): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function fetchTaskArtifactContent(
+  taskId: string,
+  relPath: string
+): Promise<{ path: string; content: string; sizeBytes: number }> {
+  const res = await authorizedFetch(
+    `/api/tasks/${encodeURIComponent(taskId)}/artifact?path=${encodeURIComponent(relPath)}`
+  );
+  const data = await parseJsonResponse<{
+    artifact: { path: string; content: string; sizeBytes: number };
+  }>(res);
+  return data.artifact;
+}
+
+export async function iterateDualTask(
+  taskId: string,
+  instruction: string
+): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}/iterate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ instruction }),
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+// ===== GENERAL-PURPOSE PROJECTS & LIVE PREVIEW (/api/projects) =====
+
+export async function fetchProjects(): Promise<
+  import('@shared/types').ProjectWorkspaceSummary[]
+> {
+  const res = await authorizedFetch('/api/projects');
+  const data = await parseJsonResponse<{
+    projects: import('@shared/types').ProjectWorkspaceSummary[];
+  }>(res);
+  return data.projects;
+}
+
+export interface ProjectDetailResponse {
+  summary: import('@shared/types').ProjectWorkspaceSummary;
+  files: import('@shared/types').ProjectFileTreeNode[];
+  tasks: PublicDualTaskResult[];
+  preview: import('@shared/types').ProjectPreviewState;
+  conversationTurns: import('@shared/types').ProjectConversationTurn[];
+}
+
+export async function fetchProjectDetail(workspaceId: string): Promise<ProjectDetailResponse> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}`);
+  const data = await parseJsonResponse<{ project: ProjectDetailResponse }>(res);
+  return data.project;
+}
+
+export async function fetchProjectFileContent(
+  workspaceId: string,
+  relPath: string
+): Promise<{ path: string; content: string; sizeBytes: number }> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/file?path=${encodeURIComponent(relPath)}`
+  );
+  const data = await parseJsonResponse<{
+    file: { path: string; content: string; sizeBytes: number };
+  }>(res);
+  return data.file;
+}
+
+export async function iterateProjectWorkspace(
+  workspaceId: string,
+  instruction: string
+): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/iterate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ instruction }),
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
+}
+
+export async function fetchProjectPreviewStatus(
+  workspaceId: string
+): Promise<import('@shared/types').ProjectPreviewState> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/preview/status`
+  );
+  const data = await parseJsonResponse<{
+    preview: import('@shared/types').ProjectPreviewState;
+  }>(res);
+  return data.preview;
+}
+
+export async function startProjectPreview(
+  workspaceId: string
+): Promise<import('@shared/types').ProjectPreviewState> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/preview/start`,
+    { method: 'POST' }
+  );
+  const data = await parseJsonResponse<{
+    preview: import('@shared/types').ProjectPreviewState;
+  }>(res);
+  return data.preview;
+}
+
+export async function stopProjectPreview(
+  workspaceId: string
+): Promise<import('@shared/types').ProjectPreviewState> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/preview/stop`,
+    { method: 'POST' }
+  );
+  const data = await parseJsonResponse<{
+    preview: import('@shared/types').ProjectPreviewState;
+  }>(res);
+  return data.preview;
+}
+
+export async function deleteProjectWorkspace(workspaceId: string): Promise<void> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+// ===== INTERNAL OPENCODE RUNTIME & INTEGRATION STATUS (/api/system/integrations) =====
+
+export async function fetchIntegrationStatus(
+  refresh = false
+): Promise<import('@shared/types').IntegrationStatusDashboard> {
+  const res = await authorizedFetch(
+    `/api/system/integrations/status${refresh ? '?refresh=true' : ''}`
+  );
+  return parseJsonResponse<import('@shared/types').IntegrationStatusDashboard>(res);
+}
+
+export async function restartInternalOpenCode(): Promise<{
+  ok: boolean;
+  runtime: import('@shared/types').OpenCodeRuntimeStatus;
+}> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/restart', {
+    method: 'POST',
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    runtime: import('@shared/types').OpenCodeRuntimeStatus;
+  }>(res);
+}
+
+export async function rotateInternalOpenCodeCredentials(): Promise<{
+  ok: boolean;
+  message: string;
+  runtime: import('@shared/types').OpenCodeRuntimeStatus;
+}> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/rotate-credentials', {
+    method: 'POST',
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    message: string;
+    runtime: import('@shared/types').OpenCodeRuntimeStatus;
+  }>(res);
+}
+
+export async function fetchOrchestrationArchitecture(
+  refresh = false
+): Promise<import('@shared/types').OrchestratorArchitectureTelemetry> {
+  const res = await authorizedFetch(
+    `/api/system/orchestration${refresh ? '?refresh=true' : ''}`
+  );
+  return parseJsonResponse<import('@shared/types').OrchestratorArchitectureTelemetry>(res);
+}
+
+// ===== B345T 44 ASSISTANT (/api/assistant) =====
+
+export async function fetchAssistantStatus(
+  refresh = false
+): Promise<import('@shared/types').AssistantStatusSummary> {
+  const res = await authorizedFetch(`/api/assistant/status${refresh ? '?refresh=true' : ''}`);
+  return parseJsonResponse<import('@shared/types').AssistantStatusSummary>(res);
+}
+
+export async function fetchAssistantModels(refresh = false): Promise<{
+  models: import('@shared/types').AssistantModelCandidate[];
+  selected: import('@shared/types').AssistantModelCandidate | null;
+  reason: string;
+}> {
+  const res = await authorizedFetch(`/api/assistant/models${refresh ? '?refresh=true' : ''}`);
+  return parseJsonResponse<{
+    models: import('@shared/types').AssistantModelCandidate[];
+    selected: import('@shared/types').AssistantModelCandidate | null;
+    reason: string;
+  }>(res);
+}
+
+export async function saveAssistantConfig(selectedModelId: string): Promise<{
+  ok: boolean;
+  status: import('@shared/types').AssistantStatusSummary;
+}> {
+  const res = await authorizedFetch('/api/assistant/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ selectedModelId }),
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    status: import('@shared/types').AssistantStatusSummary;
+  }>(res);
+}
+
+export async function fetchAssistantConversations(): Promise<
+  import('@shared/types').AssistantConversationSummary[]
+> {
+  const res = await authorizedFetch('/api/assistant/conversations');
+  const data = await parseJsonResponse<{
+    conversations: import('@shared/types').AssistantConversationSummary[];
+  }>(res);
+  return data.conversations;
+}
+
+export async function createAssistantConversation(
+  title?: string
+): Promise<import('@shared/types').AssistantConversation> {
+  const res = await authorizedFetch('/api/assistant/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(title ? { title } : {}),
+  });
+  const data = await parseJsonResponse<{
+    conversation: import('@shared/types').AssistantConversation;
+  }>(res);
+  return data.conversation;
+}
+
+export async function fetchAssistantConversation(
+  conversationId: string
+): Promise<import('@shared/types').AssistantConversation> {
+  const res = await authorizedFetch(
+    `/api/assistant/conversations/${encodeURIComponent(conversationId)}`
+  );
+  const data = await parseJsonResponse<{
+    conversation: import('@shared/types').AssistantConversation;
+  }>(res);
+  return data.conversation;
+}
+
+export async function deleteAssistantConversation(conversationId: string): Promise<void> {
+  const res = await authorizedFetch(
+    `/api/assistant/conversations/${encodeURIComponent(conversationId)}`,
+    { method: 'DELETE' }
+  );
+  await parseJsonResponse<{ ok: boolean }>(res);
+}
+
+export async function streamAssistantMessage(options: {
+  conversationId: string;
+  content: string;
+  signal?: AbortSignal;
+  onEvent: (event: import('@shared/types').AssistantStreamEvent) => void;
+}): Promise<void> {
+  const res = await authorizedFetch(
+    `/api/assistant/conversations/${encodeURIComponent(options.conversationId)}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ content: options.content, stream: true }),
+      signal: options.signal,
+    }
+  );
+
+  if (!res.ok) {
+    let errText = `Assistant request failed (HTTP ${res.status}).`;
+    try {
+      const json = (await res.json()) as { error?: string };
+      if (json.error) errText = json.error;
+    } catch {
+      // keep fallback message
+    }
+    throw new Error(errText);
+  }
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('application/json') || !res.body) {
+    const data = (await res.json()) as {
+      userMessage: import('@shared/types').AssistantMessage;
+      assistantMessage: import('@shared/types').AssistantMessage;
+      conversation: import('@shared/types').AssistantConversationSummary;
+    };
+    options.onEvent({
+      type: 'meta',
+      conversationId: options.conversationId,
+      userMessage: data.userMessage,
+      assistantMessageId: data.assistantMessage.id,
+      modelLabel: data.assistantMessage.modelLabel ?? 'Assistant',
+      modelId: data.assistantMessage.modelId ?? '',
+      providerId: data.assistantMessage.providerId ?? 'openrouter',
+      fallbackUsed: Boolean(data.assistantMessage.fallbackUsed),
+    });
+    options.onEvent({ type: 'delta', text: data.assistantMessage.content });
+    options.onEvent({
+      type: 'done',
+      message: data.assistantMessage,
+      conversation: data.conversation,
+    });
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split(/\r?\n\r?\n/);
+    buffer = chunks.pop() ?? '';
+
+    for (const chunk of chunks) {
+      const dataLines = chunk
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim());
+      if (dataLines.length === 0) continue;
+      try {
+        const parsed = JSON.parse(
+          dataLines.join('\n')
+        ) as import('@shared/types').AssistantStreamEvent;
+        options.onEvent(parsed);
+      } catch {
+        // Ignore malformed partial frame
+      }
+    }
+  }
+}
+

@@ -74,7 +74,7 @@ const CONNECTION_CLASSES: Record<ConnectionState, string> = {
 };
 
 function formatPrompt(cwd: string): string {
-  return `\x1b[1;36mpicoctf\x1b[0m:\x1b[1;34m${cwd}\x1b[0m$ `;
+  return `\x1b[1;36mb345t\x1b[0m:\x1b[1;34m${cwd}\x1b[0m$ `;
 }
 
 function normalizeTerminalText(text: string): string {
@@ -304,7 +304,7 @@ export function WorkspaceTerminalPanel({
           historyRef.current = msg.historyCommands ?? [];
           historyIdxRef.current = -1;
 
-          activeTerm.writeln(`\x1b[1;34mPicoCTF Agent Lab\x1b[0m · ${msg.driverName}`);
+          activeTerm.writeln(`\x1b[1;34mB345T 44\x1b[0m · ${msg.driverName}`);
           activeTerm.writeln(
             `Workspace: \x1b[36m${msg.challengeId}\x1b[0m (${msg.virtualCwd}) · Type \x1b[33mhelp\x1b[0m for commands.`
           );

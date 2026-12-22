@@ -276,11 +276,11 @@ describe('Stage 6 — Optional OpenCode Integration, Confinement, Approval & Cas
       assert.ok(wsDir);
       await fs.writeFile(path.join(wsDir, 'cipher.txt'), '48656c6c6f', 'utf-8');
 
-      // 3. System architecture includes Stage 6 status without secrets
+      // 3. System architecture includes OpenCode status without secrets
       const archRes = await fetch(`${base}/api/system/architecture`);
       assert.equal(archRes.status, 200);
       const archJson = (await archRes.json()) as ArchitectureOverviewResponse;
-      assert.match(archJson.stage, /Stage 6/);
+      assert.match(archJson.stage, /B345T 44/);
       assert.equal(archJson.sandboxPolicy.commandExecutionEnabled, false);
       assert.equal(archJson.openCode?.available, true);
       assert.equal(archJson.openCode?.mode, 'http-server');

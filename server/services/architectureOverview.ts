@@ -1,6 +1,7 @@
 import type {
   ArchitectureOverviewResponse,
   OpenCodeHealthStatus,
+  OrchestratorArchitectureTelemetry,
   SystemConfigurationReport,
   TerminalDriverKind,
 } from '../../shared/types.js';
@@ -42,10 +43,15 @@ export function getArchitectureOverview(
   sandboxPolicy: SandboxPolicy,
   openCodeStatus?: OpenCodeHealthStatus,
   configuration?: SystemConfigurationReport,
-  executionHost?: import('../../shared/types.js').ExecutionHostReport
+  executionHost?: import('../../shared/types.js').ExecutionHostReport,
+  orchestratorTelemetry?: OrchestratorArchitectureTelemetry
 ): ArchitectureOverviewResponse {
+  const openRouterConfigured = registry.listProviderSummaries().some((p) => p.configured);
+  const openCodeAvailable = Boolean(openCodeStatus?.available);
+  const isOrchestratorActive = orchestratorTelemetry?.orchestratorState === 'active';
+
   return {
-    stage: 'Stage 6 — Complete AI-Assisted CTF Analysis, Verification & Optional OpenCode Integration',
+    stage: 'B345T 44 — Autonomous AI Builder, Internal OpenCode Runtime & Optional CTF Solver',
     persistence: {
       driver: store.driverName,
       durableAcrossRestarts: true,
@@ -54,34 +60,40 @@ export function getArchitectureOverview(
     models: registry.listPublicModels(),
     agentRoles: [
       {
-        role: 'Intelligent Model Router',
-        purpose: 'Selects an appropriate free-first model based on challenge category, capabilities, and context estimate.',
-        status: 'active',
+        role: 'Analyst & Planning Router',
+        purpose:
+          'Automatically classifies natural-language requests into Build, Security/CTF Solve, or Clarification without manual mode switches.',
+        status: isOrchestratorActive ? 'active' : 'idle',
       },
       {
-        role: 'Coordinator & Specialist Grid',
-        purpose: 'Dispatches Challenge, Forensics, Reverse Engineering, Crypto, and Web analysts with bounded concurrency.',
-        status: 'active',
+        role: 'Autonomous Engineering Grid',
+        purpose:
+          'Coordinates Architect, Frontend, Backend, Database, UI/UX, and OpenCode workspace specialists across multi-round build loops.',
+        status: isOrchestratorActive ? 'active' : openRouterConfigured || openCodeAvailable ? 'idle' : 'unavailable',
       },
       {
-        role: 'Challenge Intelligence & Adaptive Planner',
-        purpose: 'Classifies challenges, separates known facts from hypotheses, and adapts step-by-step plans from observations.',
-        status: 'active',
+        role: 'OpenRouter Model Routing Engine',
+        purpose:
+          'Selects verified-free models by default with strict spending caps, context budgeting, and automatic fallback.',
+        status: openRouterConfigured ? 'active' : 'unavailable',
       },
       {
-        role: 'Evidence Notebook & Verification Engine',
-        purpose: 'Tracks provenance-backed findings, detects contradictions, rejects AI-only consensus, and exports 10-section reports.',
-        status: 'active',
+        role: 'Internal OpenCode Workspace Runtime',
+        purpose:
+          'Runs isolated on loopback inside backend-managed workspace directories with automatic health monitoring and credential rotation.',
+        status: openCodeAvailable ? 'active' : 'unavailable',
       },
       {
-        role: 'Adaptive Educational Tutor',
-        purpose: 'Delivers 4-level progressive hints and conceptual explanations without fake numeric mastery scores.',
-        status: 'active',
+        role: 'Automated QA, Security & Verification Gate',
+        purpose:
+          'Executes real terminal build/test checks, scans for leaked secrets or unsafe sinks, and rejects unverified text-only claims.',
+        status: isOrchestratorActive ? 'active' : 'idle',
       },
       {
-        role: 'OpenCode Local Workspace Assistant (Optional)',
-        purpose: 'Connects to a local OpenCode server/CLI strictly inside challenge /workspace with secret exclusion and explicit patch approval.',
-        status: 'active',
+        role: 'Optional CTF Solver & B345T 44 Assistant',
+        purpose:
+          'Supports dedicated evidence-backed CTF challenge analysis alongside the conversational Assistant.',
+        status: openRouterConfigured ? 'idle' : 'unavailable',
       },
     ],
     sandboxPolicy: {

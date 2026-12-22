@@ -533,7 +533,7 @@ export class PreviewSandboxDriver implements SandboxDriver {
         return {
           exitCode: 0,
           stdout: [
-            'PicoCTF Agent Lab — Preview Workspace Sandbox (No Host Shell)',
+            'B345T 44 — Preview Workspace Sandbox (No Host Shell)',
             'Workspace-confined commands:',
             '  ls [-l] [path]         List files in /workspace',
             '  pwd                    Print current virtual directory',

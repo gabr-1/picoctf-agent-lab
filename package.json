@@ -8,7 +8,7 @@
     "start": "tsx server.ts",
     "build": "tsc --noEmit && vite build",
     "lint": "tsc --noEmit && eslint src server shared server.ts",
-    "test": "tsx --test server/terminal/terminal.test.ts server/providers/models.test.ts server/services/routing.test.ts server/services/orchestration.test.ts server/services/stage4f.acceptance.test.ts server/services/stage5a.intelligence.test.ts server/services/stage5b.evidence.test.ts server/services/stage5c.learning.test.ts server/services/stage5d.verification.test.ts server/services/stage5e.ui.test.ts server/services/stage6.opencode.test.ts server/services/stage6.deployment.test.ts server/services/composer.navbar.acceptance.test.ts server/services/instanceDetection.test.ts server/config/environmentConfig.test.ts server/config/settingsExtension.test.ts server/services/executionService.test.ts server/services/autonomousSolve.test.ts"
+    "test": "tsx --test server/terminal/terminal.test.ts server/providers/models.test.ts server/services/routing.test.ts server/services/orchestration.test.ts server/services/stage4f.acceptance.test.ts server/services/stage5a.intelligence.test.ts server/services/stage5b.evidence.test.ts server/services/stage5c.learning.test.ts server/services/stage5d.verification.test.ts server/services/stage5e.ui.test.ts server/services/stage6.opencode.test.ts server/services/stage6.deployment.test.ts server/services/composer.navbar.acceptance.test.ts server/services/instanceDetection.test.ts server/config/environmentConfig.test.ts server/config/settingsExtension.test.ts server/services/executionService.test.ts server/services/autonomousSolve.test.ts server/services/settingsDashboard.test.ts server/services/dualAgent.test.ts server/services/generalAgent.test.ts server/services/internalOpenCode.test.ts server/services/assistant.test.ts server/services/runtimeAndOrchestration.test.ts server/services/remoteAccess.test.ts"
   },
   "dependencies": {
     "@eslint/js": "^10.0.1",
@@ -28,6 +28,7 @@
     "express": "^4.21.2",
     "lucide-react": "^1.89.0",
     "multer": "^2.5.0",
+    "opencode-ai": "1.19.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "supertest": "^7.3.2",

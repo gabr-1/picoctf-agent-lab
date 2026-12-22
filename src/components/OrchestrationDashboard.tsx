@@ -24,12 +24,13 @@ import {
   type EvidenceKind,
   type ModelsCatalogueResponse,
   type OrchestrationRunStatus,
+  type OrchestratorArchitectureTelemetry,
   type PublicAgentRun,
-  type PublicModelDescriptor,
   type SpecialistRoleId,
 } from '@shared/types';
 import {
   cancelAgentRun,
+  fetchOrchestrationArchitecture,
   getAgentRun,
   listAgentRuns,
   startAgentRun,
@@ -48,6 +49,7 @@ interface OrchestrationDashboardProps {
   initialSelectedRun?: PublicAgentRun | null;
   initialLoading?: boolean;
   initialError?: string | null;
+  initialOrchestration?: OrchestratorArchitectureTelemetry | null;
 }
 
 const ROLE_LABELS: Record<SpecialistRoleId, string> = {
@@ -121,14 +123,23 @@ export function OrchestrationDashboard({
   initialSelectedRun,
   initialLoading,
   initialError = null,
+  initialOrchestration,
 }: OrchestrationDashboardProps) {
   const [targetChallengeId, setTargetChallengeId] = useState<string>(
     fixedChallengeId || challenges[0]?.id || ''
   );
-  const [modelChoice, setModelChoice] = useState<string>(defaultModelChoice || 'auto');
+  const [modelChoice] = useState<string>(defaultModelChoice || 'auto');
   const [focusPrompt, setFocusPrompt] = useState<string>('');
   const [includeFiles, setIncludeFiles] = useState<boolean>(true);
   const [allowDuplicate, setAllowDuplicate] = useState<boolean>(false);
+
+  const [orchestration, setOrchestration] = useState<OrchestratorArchitectureTelemetry | null>(
+    initialOrchestration ?? null
+  );
+  const [loadingOrchestration, setLoadingOrchestration] = useState<boolean>(
+    !fixedChallengeId && initialOrchestration === undefined && initialRuns === undefined
+  );
+  const [orchestrationError, setOrchestrationError] = useState<string | null>(null);
 
   const [runs, setRuns] = useState<PublicAgentRun[]>(initialRuns ?? []);
   const [totalRunsCount, setTotalRunsCount] = useState<number>(
@@ -161,13 +172,6 @@ export function OrchestrationDashboard({
       ? targetChallengeId
       : challenges[0]?.id || '');
   const historyPageSize = 8;
-
-  const catalogueModels = modelsCatalogue?.models;
-  const architectureModels = architecture?.models;
-  const selectableModels = useMemo<PublicModelDescriptor[]>(() => {
-    const list = catalogueModels ?? architectureModels ?? [];
-    return list.filter((m) => m.enabled);
-  }, [catalogueModels, architectureModels]);
 
   const catalogueProviders = modelsCatalogue?.providers;
   const architectureProviders = architecture?.providers;
@@ -226,6 +230,58 @@ export function OrchestrationDashboard({
     },
     [fixedChallengeId]
   );
+
+  const loadOrchestration = useCallback(async (refresh = false) => {
+    setLoadingOrchestration(true);
+    try {
+      const data = await fetchOrchestrationArchitecture(refresh);
+      setOrchestration(data);
+      setOrchestrationError(null);
+    } catch (err) {
+      setOrchestrationError(
+        err instanceof Error ? err.message : 'Unable to load autonomous orchestration status.'
+      );
+    } finally {
+      setLoadingOrchestration(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (fixedChallengeId || initialOrchestration !== undefined || initialRuns !== undefined) {
+      return;
+    }
+    let active = true;
+    const timer = setTimeout(() => {
+      if (!active) return;
+      void loadOrchestration(false);
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [fixedChallengeId, initialOrchestration, initialRuns, loadOrchestration]);
+
+  useEffect(() => {
+    if (
+      fixedChallengeId ||
+      initialOrchestration !== undefined ||
+      orchestration?.orchestratorState !== 'active'
+    ) {
+      return;
+    }
+    let active = true;
+    const interval = setInterval(() => {
+      void fetchOrchestrationArchitecture(false)
+        .then((next) => {
+          if (active) setOrchestration(next);
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [fixedChallengeId, initialOrchestration, orchestration?.orchestratorState]);
 
   // Initial load via timer callback (react-hooks lint clean)
   useEffect(() => {
@@ -340,8 +396,233 @@ export function OrchestrationDashboard({
     return activeRunDetail.tasks.filter((t) => t.status === 'completed').length;
   }, [activeRunDetail]);
 
+  const activeSpecialists = orchestration?.activeRun?.specialists ?? orchestration?.idleRoster ?? [];
+  const showAutonomousPanel = !fixedChallengeId && (orchestration !== null || loadingOrchestration || orchestrationError !== null);
+  const showLegacyTriageExpanded = Boolean(fixedChallengeId || initialRuns !== undefined || activeRunDetail);
+
   return (
     <div className="space-y-6">
+      {showAutonomousPanel ? (
+        <section
+          aria-label="Autonomous Multi-Agent Orchestration Architecture"
+          className="rounded-xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-md space-y-5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <Bot className="h-4 w-4 text-cyan-300" />
+                <h2 className="font-display text-base font-semibold text-white">
+                  Autonomous Multi-Agent Orchestration
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-slate-400">
+                Fully autonomous collaboration across Analyst, Planner, Architect, Engineers, Internal OpenCode Runtime, QA, Security, and Verification — no manual engagement required.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {orchestration ? (
+                <span
+                  className={`rounded-md border px-2.5 py-1 font-mono text-xs font-semibold uppercase ${
+                    orchestration.orchestratorState === 'active'
+                      ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200'
+                      : orchestration.orchestratorState === 'degraded'
+                        ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                        : 'border-emerald-400/35 bg-emerald-500/10 text-emerald-300'
+                  }`}
+                >
+                  {orchestration.orchestratorState}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                disabled={loadingOrchestration}
+                onClick={() => void loadOrchestration(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingOrchestration ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {orchestrationError ? (
+            <div className="rounded-lg border border-red-500/30 bg-red-950/35 px-3.5 py-2.5 text-xs text-red-200">
+              {orchestrationError}
+            </div>
+          ) : null}
+
+          {orchestration ? (
+            <>
+              <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+                <div className="rounded-lg border border-white/10 bg-slate-950/70 p-3">
+                  <div className="text-[11px] text-slate-400">Orchestrator Mode</div>
+                  <div className="mt-1 font-medium text-emerald-300">
+                    Autonomous · Zero Manual Steps
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-950/70 p-3">
+                  <div className="text-[11px] text-slate-400">Active / Total Tasks</div>
+                  <div className="mt-1 font-mono tabular-nums font-medium text-white">
+                    {orchestration.activeTasksCount} active / {orchestration.totalTasksCount} total
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-950/70 p-3">
+                  <div className="text-[11px] text-slate-400">Internal OpenCode Runtime</div>
+                  <div
+                    className={`mt-1 font-mono font-medium ${
+                      orchestration.openCodeRuntime.state === 'running' ||
+                      orchestration.openCodeRuntime.state === 'external'
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {orchestration.openCodeRuntime.state}
+                    {orchestration.openCodeRuntime.version
+                      ? ` v${orchestration.openCodeRuntime.version}`
+                      : ''}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-950/70 p-3">
+                  <div className="text-[11px] text-slate-400">OpenRouter Catalogue</div>
+                  <div
+                    className={`mt-1 font-mono font-medium ${
+                      orchestration.openRouter.configured ? 'text-cyan-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {orchestration.openRouter.configured
+                      ? `Configured (${orchestration.openRouter.modelsCount} models)`
+                      : 'Not configured'}
+                  </div>
+                </div>
+              </div>
+
+              {orchestration.activeRun ? (
+                <div className="rounded-lg border border-white/10 bg-slate-950/65 p-4 text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                    <div>
+                      <span className="font-mono text-cyan-300">{orchestration.activeRun.mode}</span>
+                      <span className="mx-2 text-slate-600">·</span>
+                      <span className="font-semibold text-white">{orchestration.activeRun.title}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                      <span className="text-slate-400">
+                        Stage: <strong className="text-slate-200">{orchestration.activeRun.stage}</strong>
+                      </span>
+                      <span className="text-slate-400">
+                        Status: <strong className="text-cyan-300">{orchestration.activeRun.status}</strong>
+                      </span>
+                      {orchestration.activeRun.buildStatus ? (
+                        <span
+                          className={
+                            orchestration.activeRun.verificationPassed
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }
+                        >
+                          Verify: {orchestration.activeRun.buildStatus}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 font-mono text-[11px] text-slate-400 tabular-nums">
+                    <span>
+                      Models: {orchestration.activeRun.modelsUsed.join(', ') || 'None yet'}
+                    </span>
+                    <span>Calls: {orchestration.activeRun.totalModelCalls}</span>
+                    <span>Tokens: {orchestration.activeRun.actualTotalTokens.toLocaleString()}</span>
+                    <span>Cost: {formatUsd(orchestration.activeRun.estimatedCostUsd)}</span>
+                    <span>OpenCode: {orchestration.activeRun.openCodeStatusReason}</span>
+                  </div>
+
+                  {orchestration.activeRun.unresolvedIssues.length > 0 ? (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+                      {orchestration.activeRun.unresolvedIssues.join(' | ')}
+                    </div>
+                  ) : null}
+
+                  {orchestration.activeRun.collaborationLog.length > 0 ? (
+                    <div className="max-h-40 space-y-1 overflow-y-auto border-t border-white/5 pt-2">
+                      {orchestration.activeRun.collaborationLog.slice(-6).map((ex, i) => (
+                        <div key={`${ex.actor}-${ex.round}-${i}`} className="text-[11px] text-slate-300">
+                          <span className="font-mono text-cyan-300">
+                            [R{ex.round} {ex.actor}/{ex.phase}]
+                          </span>{' '}
+                          <span>{ex.summary}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-white/10 bg-slate-950/50 px-4 py-3 text-xs text-slate-400">
+                  Orchestrator is standing by cleanly (0 active tasks). Submit any prompt from Home to watch autonomous specialists coordinate in real time.
+                </div>
+              )}
+
+              <div>
+                <h3 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  Specialist Coordination Roster ({activeSpecialists.length} Roles)
+                </h3>
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                  {activeSpecialists.map((spec) => (
+                    <div
+                      key={spec.role}
+                      className="rounded-lg border border-white/10 bg-slate-950/70 p-3 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-slate-100">{spec.displayName}</div>
+                          <div className="font-mono text-[10px] uppercase text-slate-500">
+                            {spec.category}
+                            {spec.dependencies.length > 0
+                              ? ` · deps: ${spec.dependencies.join(', ')}`
+                              : ' · entry point'}
+                          </div>
+                        </div>
+                        <span
+                          className={`font-mono text-[11px] font-semibold uppercase ${taskStatusColor(spec.status)}`}
+                        >
+                          {spec.status}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-slate-400">
+                        {spec.outputSummary ?? spec.responsibility}
+                      </p>
+                      {spec.modelUsed ? (
+                        <div className="mt-1 font-mono text-[10px] text-cyan-300/90">
+                          Model: {spec.modelUsed}
+                        </div>
+                      ) : null}
+                      {spec.artifacts && spec.artifacts.length > 0 ? (
+                        <div className="mt-1 truncate font-mono text-[10px] text-slate-400">
+                          Artifacts: {spec.artifacts.slice(0, 4).join(', ')}
+                          {spec.artifacts.length > 4 ? ` (+${spec.artifacts.length - 4})` : ''}
+                        </div>
+                      ) : null}
+                      {spec.error ? (
+                        <div className="mt-1 text-[11px] text-red-300">{spec.error}</div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-slate-400">Loading autonomous orchestrator telemetry...</p>
+          )}
+        </section>
+      ) : null}
+
+      <details
+        open={showLegacyTriageExpanded}
+        className="rounded-xl border border-white/10 bg-[#080e1c]/60 p-4"
+      >
+        <summary className="cursor-pointer select-none text-xs font-semibold uppercase tracking-wider text-slate-300 hover:text-white">
+          Optional CTF Workspace Triage (Advanced)
+        </summary>
+        <div className="mt-4 space-y-6">
       {/* 1. Agent Coordinator Panel */}
       <section className="rounded-xl border border-cyan-400/20 bg-[#080e1c]/90 p-5 backdrop-blur-md">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
@@ -401,24 +682,12 @@ export function OrchestrationDashboard({
             ) : null}
 
             <div className={fixedChallengeId ? 'md:col-span-5' : 'md:col-span-4'}>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                Model Policy
-              </label>
-              <select
-                value={modelChoice}
-                onChange={(e) => setModelChoice(e.target.value)}
-                disabled={startingRun}
-                className="w-full rounded-lg border border-white/10 bg-slate-950/80 px-3 py-2 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none"
-              >
-                <option value="auto" className="bg-slate-900">
-                  Auto (Free-First Intelligent Router)
-                </option>
-                {selectableModels.map((m) => (
-                  <option key={`${m.providerId}:${m.id}`} value={m.id} className="bg-slate-900">
-                    {m.displayName} [{m.isFree ? 'free' : m.tier}]
-                  </option>
-                ))}
-              </select>
+              <span className="mb-1 block text-[11px] font-medium text-slate-400">
+                Model Selection
+              </span>
+              <div className="rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+                Automatic free-first routing (managed in Settings)
+              </div>
             </div>
 
             <div className={fixedChallengeId ? 'md:col-span-7' : 'md:col-span-4'}>
@@ -1244,6 +1513,8 @@ export function OrchestrationDashboard({
           </>
         )}
       </section>
+        </div>
+      </details>
     </div>
   );
 }
