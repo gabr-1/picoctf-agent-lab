@@ -375,75 +375,6 @@ export function App() {
     }
   }, [modelSearch, freeOnlyModels]);
 
-  const navigateTo = useCallback(
-    (
-      nav: PrimaryNav,
-      ids?: {
-        projectId?: string | null;
-        challengeId?: string | null;
-        conversationId?: string | null;
-        detailsTab?: DetailsTab;
-      },
-      opts?: { replace?: boolean }
-    ) => {
-      setPrimaryNav(nav);
-      if (ids?.detailsTab) setDetailsTab(ids.detailsTab);
-      if (typeof window !== 'undefined') {
-        const nextUrl = buildNavRoute(nav, {
-          projectId: ids?.projectId !== undefined ? ids.projectId : activeProjectId,
-          challengeId: ids?.challengeId !== undefined ? ids.challengeId : activeLabChallengeId,
-          conversationId:
-            ids?.conversationId !== undefined ? ids.conversationId : activeConversationId,
-          detailsTab: ids?.detailsTab ?? detailsTab,
-        });
-        if (window.location.pathname !== nextUrl) {
-          if (opts?.replace) {
-            window.history.replaceState(null, '', nextUrl);
-          } else {
-            window.history.pushState(null, '', nextUrl);
-          }
-        }
-      }
-    },
-    [activeProjectId, activeLabChallengeId, activeConversationId, detailsTab]
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onPopState = () => {
-      const parsed = parseAppRoute(window.location.pathname);
-      setPrimaryNav(parsed.nav);
-      if (parsed.detailsTab) setDetailsTab(parsed.detailsTab);
-      if (parsed.projectId) {
-        setActiveProjectId(parsed.projectId);
-        writeStorageKey(LAST_PROJECT_STORAGE_KEY, parsed.projectId);
-      }
-      if (parsed.challengeId) {
-        setActiveLabChallengeId(parsed.challengeId);
-        writeStorageKey(LAST_CHALLENGE_STORAGE_KEY, parsed.challengeId);
-      }
-      if (parsed.conversationId) {
-        setActiveConversationId(parsed.conversationId);
-        writeStorageKey(LAST_CONVERSATION_STORAGE_KEY, parsed.conversationId);
-      }
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
-
-  const handleTaskUpdated = useCallback(
-    (updated: PublicDualTaskResult) => {
-      setActiveTask((cur) => (cur?.taskId === updated.taskId ? updated : cur));
-      setBackgroundTask((cur) => (cur?.taskId === updated.taskId ? updated : cur));
-      setTaskHistory((prev) => [updated, ...prev.filter((t) => t.taskId !== updated.taskId)]);
-      if (updated.status !== 'running') {
-        void loadProjects();
-        void loadChallenges();
-      }
-    },
-    [loadProjects, loadChallenges]
-  );
-
   useEffect(() => {
     return subscribeAuthState((next) => {
       setAuthRequired(next.authRequired);
@@ -486,34 +417,6 @@ export function App() {
       clearInterval(interval);
     };
   }, [activeTask, loadChallenges, loadProjects, loadSolveHistory, uiPreferences.notifyOnComplete]);
-
-  // Also keep polling a detached background task when the user started a new task
-  useEffect(() => {
-    if (!backgroundTask || backgroundTask.status !== 'running') return;
-    if (activeTask?.taskId === backgroundTask.taskId) return;
-    let active = true;
-    const interval = setInterval(async () => {
-      try {
-        const updated = await fetchDualTask(backgroundTask.taskId);
-        if (active && updated) {
-          setBackgroundTask(updated);
-          setTaskHistory((prev) => [updated, ...prev.filter((t) => t.taskId !== updated.taskId)]);
-          if (updated.status !== 'running') {
-            void loadSolveHistory();
-            void loadChallenges();
-            void loadProjects();
-          }
-        }
-      } catch {
-        // Ignore transient polling errors
-      }
-    }, 1500);
-
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, [backgroundTask, activeTask?.taskId, loadChallenges, loadProjects, loadSolveHistory]);
 
   // Persist last dual task id across page refreshes
   useEffect(() => {
