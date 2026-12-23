@@ -39,6 +39,10 @@ export class AssistantService {
     }
   ) {}
 
+  public async ensureHydrated(): Promise<void> {
+    await this.deps.store.ensureHydrated();
+  }
+
   public listConversations(): AssistantConversationSummary[] {
     return this.deps.store.list();
   }
@@ -120,6 +124,7 @@ export class AssistantService {
       throw new ProviderExecutionError('Messages must be 4,000 characters or fewer.', 400, 'validation', false);
     }
 
+    await this.deps.store.ensureHydrated();
     const existingConv = this.deps.store.get(options.conversationId);
     if (!existingConv) {
       throw new ProviderExecutionError('Conversation not found.', 404, 'validation', false);

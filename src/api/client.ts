@@ -108,6 +108,12 @@ export function subscribeAuthState(
   };
 }
 
+let asyncTokenProvider: (() => Promise<string | null>) | null = null;
+
+export function setApiAsyncTokenProvider(provider: (() => Promise<string | null>) | null): void {
+  asyncTokenProvider = provider;
+}
+
 function resolveBearerToken(explicitToken?: string): string {
   return (explicitToken ?? inMemoryAuthToken).trim();
 }
@@ -117,7 +123,14 @@ async function authorizedFetch(
   init: RequestInit = {},
   explicitToken?: string
 ): Promise<Response> {
-  const token = resolveBearerToken(explicitToken);
+  let token = resolveBearerToken(explicitToken);
+  if (!token && asyncTokenProvider) {
+    try {
+      token = ((await asyncTokenProvider()) ?? '').trim();
+    } catch {
+      token = '';
+    }
+  }
   const headers = new Headers(init.headers);
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
@@ -1295,10 +1308,26 @@ export async function submitDualTask(
   return data.task;
 }
 
-export async function fetchDualTasks(limit = 30): Promise<PublicDualTaskResult[]> {
-  const res = await authorizedFetch(`/api/tasks?limit=${encodeURIComponent(String(limit))}`);
+export async function fetchDualTasks(
+  limit = 30,
+  workspaceId?: string
+): Promise<PublicDualTaskResult[]> {
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  if (workspaceId) {
+    params.set('workspaceId', workspaceId);
+  }
+  const res = await authorizedFetch(`/api/tasks?${params.toString()}`);
   const data = await parseJsonResponse<{ tasks: PublicDualTaskResult[] }>(res);
   return data.tasks;
+}
+
+export async function startDualTask(taskId: string): Promise<PublicDualTaskResult> {
+  const res = await authorizedFetch(`/api/tasks/${encodeURIComponent(taskId)}/start`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ task: PublicDualTaskResult }>(res);
+  return data.task;
 }
 
 export async function fetchDualTask(taskId: string): Promise<PublicDualTaskResult> {
@@ -1674,3 +1703,248 @@ export async function streamAssistantMessage(options: {
   }
 }
 
+// ===== DUAL-PLATFORM APIs: BUILDER IDE + CTF CHALLENGE LAB + TELEMETRY =====
+
+export async function createBuilderProject(input: {
+  title: string;
+  description?: string;
+  template?: import('@shared/types').BuilderProjectTemplate;
+  seedTemplateFiles?: boolean;
+}): Promise<import('@shared/types').BuilderProjectRecord> {
+  const res = await authorizedFetch('/api/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const data = await parseJsonResponse<{
+    project: import('@shared/types').BuilderProjectRecord;
+  }>(res);
+  return data.project;
+}
+
+export async function updateBuilderProject(
+  workspaceId: string,
+  patch: { title?: string; description?: string; notes?: string }
+): Promise<import('@shared/types').BuilderProjectRecord> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonResponse<{
+    project: import('@shared/types').BuilderProjectRecord;
+  }>(res);
+  return data.project;
+}
+
+export async function fetchProjectWorkspace(workspaceId: string): Promise<ProjectDetailResponse> {
+  return fetchProjectDetail(workspaceId);
+}
+
+export async function readProjectFile(
+  workspaceId: string,
+  relPath: string
+): Promise<{ path: string; content: string; sizeBytes: number }> {
+  return fetchProjectFileContent(workspaceId, relPath);
+}
+
+export async function writeProjectFile(
+  workspaceId: string,
+  filePath: string,
+  content: string
+): Promise<{ path: string; sizeBytes: number }> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/files`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: filePath, content }),
+  });
+  const data = await parseJsonResponse<{ file: { path: string; sizeBytes: number } }>(res);
+  return data.file;
+}
+
+export async function fetchBuilderTree(
+  workspaceId: string
+): Promise<import('@shared/types').BuilderFileEntry[]> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/tree`);
+  const data = await parseJsonResponse<{
+    tree: import('@shared/types').BuilderFileEntry[];
+  }>(res);
+  return data.tree;
+}
+
+export async function createBuilderFolder(workspaceId: string, folderPath: string): Promise<void> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/folders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: folderPath }),
+  });
+  await parseJsonResponse<{ folder: { path: string } }>(res);
+}
+
+export async function renameBuilderEntry(
+  workspaceId: string,
+  from: string,
+  to: string
+): Promise<{ from: string; to: string }> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/rename`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from, to }),
+  });
+  const data = await parseJsonResponse<{ renamed: { from: string; to: string } }>(res);
+  return data.renamed;
+}
+
+export async function deleteBuilderEntry(workspaceId: string, filePath: string): Promise<void> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/file?path=${encodeURIComponent(filePath)}`,
+    { method: 'DELETE' }
+  );
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function searchBuilderFiles(
+  workspaceId: string,
+  query: string
+): Promise<import('@shared/types').BuilderSearchMatch[]> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/search?q=${encodeURIComponent(query)}`
+  );
+  const data = await parseJsonResponse<{
+    matches: import('@shared/types').BuilderSearchMatch[];
+  }>(res);
+  return data.matches;
+}
+
+export async function uploadBuilderFile(
+  workspaceId: string,
+  file: File,
+  dir = ''
+): Promise<{ path: string; sizeBytes: number }> {
+  const form = new FormData();
+  form.append('file', file);
+  if (dir) form.append('dir', dir);
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/upload`, {
+    method: 'POST',
+    body: form,
+  });
+  const data = await parseJsonResponse<{ file: { path: string; sizeBytes: number } }>(res);
+  return data.file;
+}
+
+export function getBuilderFileDownloadUrl(workspaceId: string, filePath: string): string {
+  return `/api/projects/${encodeURIComponent(workspaceId)}/download?path=${encodeURIComponent(filePath)}`;
+}
+
+export function getBuilderExportUrl(workspaceId: string): string {
+  return `/api/projects/${encodeURIComponent(workspaceId)}/export`;
+}
+
+export async function fetchBuilderDiagnostics(
+  workspaceId: string
+): Promise<import('@shared/types').BuilderDiagnosticItem[]> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/diagnostics`);
+  const data = await parseJsonResponse<{
+    diagnostics: import('@shared/types').BuilderDiagnosticItem[];
+  }>(res);
+  return data.diagnostics;
+}
+
+export async function fetchBuilderMeta(
+  workspaceId: string
+): Promise<import('@shared/types').BuilderProjectMeta> {
+  const res = await authorizedFetch(`/api/projects/${encodeURIComponent(workspaceId)}/meta`);
+  const data = await parseJsonResponse<{
+    meta: import('@shared/types').BuilderProjectMeta;
+  }>(res);
+  return data.meta;
+}
+
+export async function execBuilderCommand(
+  workspaceId: string,
+  command: string
+): Promise<import('@shared/types').BuilderCommandResult> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/terminal/exec`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command }),
+    }
+  );
+  const data = await parseJsonResponse<{
+    result: import('@shared/types').BuilderCommandResult;
+  }>(res);
+  return data.result;
+}
+
+export async function fetchBuilderCommandHistory(
+  workspaceId: string
+): Promise<import('@shared/types').BuilderCommandHistoryEntry[]> {
+  const res = await authorizedFetch(
+    `/api/projects/${encodeURIComponent(workspaceId)}/terminal/history`
+  );
+  const data = await parseJsonResponse<{
+    history: import('@shared/types').BuilderCommandHistoryEntry[];
+  }>(res);
+  return data.history;
+}
+
+export async function triggerCtfResourceAcquisition(
+  challengeId: string,
+  officialLinks?: string[]
+): Promise<import('@shared/types').CtfAcquisitionSummary> {
+  const res = await authorizedFetch(`/api/challenges/${encodeURIComponent(challengeId)}/acquire`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(officialLinks ? { officialLinks } : {}),
+  });
+  const data = await parseJsonResponse<{
+    acquisition: import('@shared/types').CtfAcquisitionSummary;
+  }>(res);
+  return data.acquisition;
+}
+
+export async function fetchCtfAcquisition(
+  challengeId: string
+): Promise<import('@shared/types').CtfAcquisitionSummary | null> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/workspace/acquisition`
+  );
+  const data = await parseJsonResponse<{
+    acquisition: import('@shared/types').CtfAcquisitionSummary | null;
+  }>(res);
+  return data.acquisition;
+}
+
+export async function fetchCtfWorkspaceTree(
+  challengeId: string
+): Promise<import('@shared/types').CtfWorkspaceFileEntry[]> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/workspace/tree`
+  );
+  const data = await parseJsonResponse<{
+    entries: import('@shared/types').CtfWorkspaceFileEntry[];
+  }>(res);
+  return data.entries;
+}
+
+export async function fetchCtfWorkspaceFile(
+  challengeId: string,
+  filePath: string
+): Promise<{ path: string; content: string; sizeBytes: number; truncated: boolean }> {
+  const res = await authorizedFetch(
+    `/api/challenges/${encodeURIComponent(challengeId)}/workspace/file?path=${encodeURIComponent(filePath)}`
+  );
+  const data = await parseJsonResponse<{
+    file: { path: string; content: string; sizeBytes: number; truncated: boolean };
+  }>(res);
+  return data.file;
+}
+
+export async function fetchDualPlatformTelemetry(): Promise<
+  import('@shared/types').DualPlatformSystemTelemetry
+> {
+  const res = await authorizedFetch('/api/system/platforms');
+  return parseJsonResponse<import('@shared/types').DualPlatformSystemTelemetry>(res);
+}

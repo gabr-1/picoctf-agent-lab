@@ -44,6 +44,17 @@ export function createOpenCodeRouter(
     }
   });
 
+  router.use('/:challengeId', (req, res, next) => {
+    const cid = paramStr(req.params.challengeId);
+    if (cid !== 'status' && cid.startsWith('prj_')) {
+      res.status(403).json({
+        error: 'Cross-platform access blocked: Builder workspaces belong in AI Studio Builder.',
+      });
+      return;
+    }
+    next();
+  });
+
   router.get('/:challengeId', async (req, res) => {
     try {
       const auth = getRequestTerminalAuth(req);

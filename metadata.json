@@ -1,6 +1,6 @@
 {
   "name": "B345T 44",
-  "description": "B345T 44 — AI-assisted dual-mode build and educational CTF challenge workspace.",
+  "description": "B345T 44 — Unified AI Builder, isolated CTF Challenge Lab, and conversational Assistant.",
   "requestFramePermissions": [],
   "capabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { ProjectPreviewState } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
+import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 
 const MAX_ACTIVE_PREVIEWS = 4;
 const MAX_LOG_LINES = 80;
@@ -138,10 +139,31 @@ async function fileExists(target: string): Promise<boolean> {
 
 export class ProjectPreviewService {
   private readonly store: ChallengeStore;
+  private builderManager?: BuilderWorkspaceManager;
   private readonly previews = new Map<string, ActivePreviewHandle>();
 
-  constructor(store: ChallengeStore) {
+  constructor(store: ChallengeStore, options?: { builderManager?: BuilderWorkspaceManager }) {
     this.store = store;
+    this.builderManager = options?.builderManager;
+  }
+
+  public setBuilderManager(builderManager: BuilderWorkspaceManager): void {
+    this.builderManager = builderManager;
+  }
+
+  public getActivePreviewCount(): number {
+    let count = 0;
+    for (const handle of this.previews.values()) {
+      if (handle.status === 'running') count += 1;
+    }
+    return count;
+  }
+
+  private async resolveWorkspaceDir(workspaceId: string): Promise<string | null> {
+    if (this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)) {
+      return this.builderManager.resolveWorkspacePath(workspaceId);
+    }
+    return this.store.resolveWorkspacePath(workspaceId);
   }
 
   private toState(workspaceId: string, handle?: ActivePreviewHandle): ProjectPreviewState {
@@ -260,7 +282,7 @@ export class ProjectPreviewService {
       }
     }
 
-    const workspaceDir = await this.store.resolveWorkspacePath(workspaceId);
+    const workspaceDir = await this.resolveWorkspaceDir(workspaceId);
     if (!workspaceDir) {
       return {
         workspaceId,

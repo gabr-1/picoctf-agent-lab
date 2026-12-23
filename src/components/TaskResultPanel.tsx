@@ -320,6 +320,22 @@ export function TaskResultPanel({
               </p>
             </div>
           </div>
+          {onClarify && task.clarificationCandidates && task.clarificationCandidates.length > 0 ? (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {task.clarificationCandidates.map((cand) => (
+                <button
+                  key={cand.workspaceId}
+                  type="button"
+                  disabled={clarifying}
+                  onClick={() => onClarify(task.taskId, cand.workspaceId)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-amber-400/40 bg-slate-950/80 px-3 py-1.5 text-left text-xs text-amber-100 transition-colors hover:border-amber-300 hover:bg-amber-500/15 disabled:opacity-50"
+                >
+                  <span className="font-medium">{cand.title}</span>
+                  <span className="font-mono text-[10px] text-amber-300/80">{cand.workspaceId}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
           {onClarify ? (
             <form onSubmit={handleClarifySubmit} className="mt-3 flex flex-wrap gap-2">
               <input

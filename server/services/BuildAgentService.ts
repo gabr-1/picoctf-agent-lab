@@ -22,6 +22,7 @@ import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.
 import { IntelligentModelRouter, RoutingError } from './IntelligentModelRouter.js';
 import { calculateUsageCosts, type ModelUsageLedger } from './ModelUsageLedger.js';
 import type { OpenCodeService } from './OpenCodeService.js';
+import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 import {
   applyAnalystDecisionToRoster,
   auditWorkspaceSecurityAndCode,
@@ -346,6 +347,7 @@ export interface BuildAgentServiceDeps {
   openCodeService?: OpenCodeService;
   terminalService?: SandboxTerminalService;
   usageLedger?: ModelUsageLedger;
+  builderManager?: BuilderWorkspaceManager;
 }
 
 export class BuildAgentService {
@@ -355,6 +357,7 @@ export class BuildAgentService {
   private readonly openCodeService?: OpenCodeService;
   private readonly terminalService?: SandboxTerminalService;
   private readonly usageLedger?: ModelUsageLedger;
+  private readonly builderManager?: BuilderWorkspaceManager;
 
   constructor(deps: BuildAgentServiceDeps) {
     this.store = deps.store;
@@ -363,6 +366,7 @@ export class BuildAgentService {
     this.openCodeService = deps.openCodeService;
     this.terminalService = deps.terminalService;
     this.usageLedger = deps.usageLedger;
+    this.builderManager = deps.builderManager;
   }
 
   private async writeWorkspaceFiles(
@@ -557,7 +561,12 @@ export class BuildAgentService {
 
     callbacks?.onStage?.('preparing_workspace', 'Initializing isolated project workspace.');
 
-    const workspaceDir = await this.store.resolveWorkspacePath(workspace.id);
+    const isBuilderWorkspace = Boolean(
+      this.builderManager && this.builderManager.isBuilderProjectId(workspace.id)
+    );
+    const workspaceDir = isBuilderWorkspace && this.builderManager
+      ? await this.builderManager.resolveWorkspacePath(workspace.id)
+      : await this.store.resolveWorkspacePath(workspace.id);
     if (!workspaceDir) {
       throw new Error('Failed to initialize isolated project workspace directory.');
     }
@@ -820,11 +829,45 @@ export class BuildAgentService {
       commands: Array<{ command: string; purpose: string }>
     ): Promise<BuildCommandRecord[]> => {
       const roundRecords: BuildCommandRecord[] = [];
+      if (commands.length === 0) return roundRecords;
+
+      if (isBuilderWorkspace && this.builderManager) {
+        for (const item of commands.slice(0, MAX_COMMANDS_PER_ROUND)) {
+          const outcome = await this.builderManager.executeCommand(workspace.id, item.command);
+          const combined = [outcome.stdout, outcome.stderr].filter(Boolean).join('\n').trim();
+          const rec: BuildCommandRecord = {
+            command: item.command,
+            purpose: item.purpose,
+            exitCode: outcome.exitCode,
+            durationMs: outcome.durationMs,
+            outputPreview: combined.slice(0, 1200) || '(no output)',
+            status: outcome.status,
+            round,
+            executedAt: outcome.executedAt,
+          };
+          roundRecords.push(rec);
+          commandsExecuted.push(rec);
+          if (outcome.status === 'blocked' && outcome.blockedReason) {
+            warnings.push(`Blocked disallowed command "${item.command}": ${outcome.blockedReason}`);
+          }
+        }
+        const failed = roundRecords.filter((r) => r.status === 'failed');
+        const passed = roundRecords.filter((r) => r.status === 'passed');
+        emitExchange({
+          round,
+          actor: 'workspace_runner',
+          phase: 'verify',
+          summary: `Executed ${roundRecords.length} command(s): ${passed.length} passed, ${failed.length} failed.`,
+          artifactsReferenced: Array.from(artifactMap.keys()).slice(0, 8),
+          errorsDetected: failed.map((f) => `${f.command} (exit ${f.exitCode}): ${f.outputPreview.slice(0, 160)}`),
+        });
+        return roundRecords;
+      }
+
       if (!this.terminalService) {
         warnings.push('Workspace terminal service is unavailable; commands could not be executed.');
         return roundRecords;
       }
-      if (commands.length === 0) return roundRecords;
 
       let sessionId: string | null = null;
       try {
@@ -1329,13 +1372,16 @@ export class BuildAgentService {
     const buildPassed = buildRun && buildCmds.every((c) => c.status === 'passed');
     const finalFailures = lastRoundCommands.filter((c) => c.status === 'failed');
 
+    const isOpenRouterAuthFailure = Boolean(openRouterError && /\b(401|403|user not found|unauthorized|invalid.*key)\b/i.test(openRouterError));
     let buildStatus: BuildVerificationStatus;
     if (isExplainOnly && openRouterUsed) {
       buildStatus = 'verified_passing';
     } else if (finalArtifacts.length === 0 && !openRouterUsed && !openCodeUsed) {
       buildStatus = 'blocked';
       unresolvedIssues.push(
-        'Neither OpenRouter nor OpenCode is currently available to generate project files. Configure OPENROUTER_API_KEY in Settings → A. OpenRouter and check Settings → B. Internal Runtime.'
+        isOpenRouterAuthFailure
+          ? 'OpenRouter rejected the configured OPENROUTER_API_KEY (HTTP 401/403). Save a valid OpenRouter API key in Settings → A. OpenRouter and retry.'
+          : 'Neither OpenRouter nor OpenCode is currently available to generate project files. Configure OPENROUTER_API_KEY in Settings → A. OpenRouter and check Settings → B. Internal Runtime.'
       );
     } else if (finalFailures.length > 0 || !securityAudit.passed) {
       buildStatus = 'build_failed';
@@ -1372,7 +1418,9 @@ export class BuildAgentService {
             ? `Generated ${finalArtifacts.length} project file(s), but verification reported failures requiring review.`
             : buildStatus === 'files_generated_untested'
               ? `Generated ${finalArtifacts.length} project file(s), but automated verification did not complete.`
-              : 'Build could not execute because no AI provider or internal OpenCode runtime was available.';
+              : isOpenRouterAuthFailure
+                ? 'Build failed because OpenRouter rejected OPENROUTER_API_KEY (HTTP 401/403). Update your key in Settings and retry.'
+                : 'Build could not execute because no AI provider or internal OpenCode runtime was available.';
     }
 
     return {

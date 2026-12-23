@@ -28,7 +28,23 @@ export function createTasksRouter(
     const description = typeof body.description === 'string' ? body.description.trim() : '';
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : undefined;
 
-    if (!description && !workspaceId) {
+    const attachmentHints = Array.isArray(body.attachmentHints)
+      ? body.attachmentHints
+          .filter(
+            (v): v is { name: string; sizeBytes?: number } =>
+              Boolean(v) && typeof v === 'object' && typeof (v as { name?: unknown }).name === 'string'
+          )
+          .map((v) => ({
+            name: v.name.trim().slice(0, 180),
+            ...(typeof v.sizeBytes === 'number' && Number.isFinite(v.sizeBytes)
+              ? { sizeBytes: Math.max(0, Math.round(v.sizeBytes)) }
+              : {}),
+          }))
+          .filter((v) => v.name.length > 0)
+          .slice(0, 12)
+      : undefined;
+
+    if (!description && !workspaceId && !(attachmentHints && attachmentHints.length > 0)) {
       res.status(400).json({ error: 'description or workspaceId is required.' });
       return;
     }
@@ -50,6 +66,7 @@ export function createTasksRouter(
             ? { instructions: body.instructions.trim().slice(0, 4000) }
             : {}),
           ...(officialLinks ? { officialLinks } : {}),
+          ...(attachmentHints && attachmentHints.length > 0 ? { attachmentHints } : {}),
           ...(workspaceId ? { workspaceId } : {}),
           ...(typeof body.modelChoice === 'string' && body.modelChoice.trim()
             ? { modelChoice: body.modelChoice.trim().slice(0, 160) }
@@ -59,6 +76,9 @@ export function createTasksRouter(
             : {}),
           ...(typeof body.isIteration === 'boolean'
             ? { isIteration: body.isIteration }
+            : {}),
+          ...(typeof body.deferExecution === 'boolean'
+            ? { deferExecution: body.deferExecution }
             : {}),
           ...(typeof body.preferredStack === 'string' && body.preferredStack.trim()
             ? { preferredStack: body.preferredStack.trim().slice(0, 120) }
@@ -80,8 +100,12 @@ export function createTasksRouter(
     const auth = getRequestTerminalAuth(req);
     const limitParam = Number(req.query.limit ?? 30);
     const limit = Number.isFinite(limitParam) ? limitParam : 30;
+    const workspaceId =
+      typeof req.query.workspaceId === 'string' && req.query.workspaceId.trim()
+        ? req.query.workspaceId.trim()
+        : undefined;
     try {
-      const tasks = await dualOrchestrator.listTasksForOwner(auth.ownerId, limit);
+      const tasks = await dualOrchestrator.listTasksForOwner(auth.ownerId, limit, workspaceId);
       res.json({ tasks });
     } catch {
       res.status(500).json({ error: 'Failed to list tasks.' });
@@ -145,6 +169,20 @@ export function createTasksRouter(
         return;
       }
       res.status(500).json({ error: 'Failed to submit clarification.' });
+    }
+  });
+
+  router.post('/:taskId/start', async (req, res) => {
+    const auth = getRequestTerminalAuth(req);
+    try {
+      const task = await dualOrchestrator.startTask(paramStr(req.params.taskId), auth);
+      res.status(202).json({ task });
+    } catch (err) {
+      if (err instanceof DualTaskError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to start task.' });
     }
   });
 

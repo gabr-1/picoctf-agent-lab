@@ -6,6 +6,7 @@ import type {
   AssistantConversationSummary,
   AssistantMessage,
 } from '../../shared/types.js';
+import type { AssistantConversationRepository } from '../interfaces/repositories.js';
 import {
   cleanupOrphanedTempFiles,
   readJsonArraySafe,
@@ -48,14 +49,25 @@ function summarizeConversation(conv: AssistantConversation): AssistantConversati
  */
 export class AssistantConversationStore {
   private readonly filePath: string;
+  private readonly repo?: AssistantConversationRepository;
   private conversations: AssistantConversation[] = [];
+  private repoHydrated = false;
+  private hydratePromise: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(private readonly dataDir: string) {
+  constructor(
+    private readonly dataDir: string,
+    options?: { repo?: AssistantConversationRepository }
+  ) {
     this.filePath = path.join(dataDir, 'assistant-conversations.json');
+    this.repo = options?.repo;
   }
 
   public async init(): Promise<void> {
+    if (this.repo) {
+      // Lazy pool rule: do NOT probe PostgreSQL during server startup.
+      return;
+    }
     await fs.mkdir(this.dataDir, { recursive: true });
     await cleanupOrphanedTempFiles(this.dataDir);
     const loaded = await readJsonArraySafe<AssistantConversation>(this.filePath);
@@ -64,7 +76,25 @@ export class AssistantConversationStore {
       .slice(0, MAX_CONVERSATIONS);
   }
 
+  public async ensureHydrated(): Promise<void> {
+    if (!this.repo || this.repoHydrated) return;
+    if (!this.hydratePromise) {
+      this.hydratePromise = this.repo
+        .listConversations()
+        .then((rows) => {
+          this.conversations = rows.slice(0, MAX_CONVERSATIONS);
+          this.repoHydrated = true;
+        })
+        .catch((err) => {
+          this.hydratePromise = null;
+          throw err;
+        });
+    }
+    await this.hydratePromise;
+  }
+
   private async persist(): Promise<void> {
+    if (this.repo) return;
     const snapshot = this.conversations.slice(0, MAX_CONVERSATIONS);
     this.writeQueue = this.writeQueue.then(() => writeJsonFileSafe(this.filePath, snapshot));
     await this.writeQueue;
@@ -87,6 +117,7 @@ export class AssistantConversationStore {
   }
 
   public async create(title?: string): Promise<AssistantConversation> {
+    await this.ensureHydrated();
     const now = new Date().toISOString();
     const conv: AssistantConversation = {
       id: `chat_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -99,7 +130,11 @@ export class AssistantConversationStore {
     if (this.conversations.length > MAX_CONVERSATIONS) {
       this.conversations = this.conversations.slice(0, MAX_CONVERSATIONS);
     }
-    await this.persist();
+    if (this.repo) {
+      await this.repo.upsertConversation(conv);
+    } else {
+      await this.persist();
+    }
     return structuredClone(conv);
   }
 
@@ -107,6 +142,7 @@ export class AssistantConversationStore {
     conversationId: string,
     input: Omit<AssistantMessage, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
   ): Promise<AssistantMessage> {
+    await this.ensureHydrated();
     const conv = this.conversations.find((c) => c.id === conversationId);
     if (!conv) {
       throw new Error('Conversation not found.');
@@ -139,7 +175,11 @@ export class AssistantConversationStore {
       conv.title = deriveTitle(msg.content);
     }
     conv.updatedAt = now;
-    await this.persist();
+    if (this.repo) {
+      await this.repo.upsertConversation(conv);
+    } else {
+      await this.persist();
+    }
     return structuredClone(msg);
   }
 
@@ -148,6 +188,7 @@ export class AssistantConversationStore {
     messageId: string,
     patch: Partial<Omit<AssistantMessage, 'id' | 'role' | 'createdAt'>>
   ): Promise<AssistantMessage | null> {
+    await this.ensureHydrated();
     const conv = this.conversations.find((c) => c.id === conversationId);
     if (!conv) return null;
     const msg = conv.messages.find((m) => m.id === messageId);
@@ -163,13 +204,22 @@ export class AssistantConversationStore {
     if (patch.error !== undefined) msg.error = patch.error;
     if (patch.status !== undefined) msg.status = patch.status;
     conv.updatedAt = new Date().toISOString();
-    await this.persist();
+    if (this.repo) {
+      await this.repo.upsertConversation(conv);
+    } else {
+      await this.persist();
+    }
     return structuredClone(msg);
   }
 
   public async delete(id: string): Promise<boolean> {
+    await this.ensureHydrated();
     const prevLen = this.conversations.length;
     this.conversations = this.conversations.filter((c) => c.id !== id);
+    if (this.repo) {
+      const removed = await this.repo.deleteConversation(id);
+      return removed || this.conversations.length < prevLen;
+    }
     if (this.conversations.length === prevLen) {
       return false;
     }

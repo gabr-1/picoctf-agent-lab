@@ -19,6 +19,9 @@ const CATEGORY_FRIENDLY: Record<GeneralTaskCategory, string> = {
   AUTOMATE_TASK: 'Automation',
   DATA_ANALYSIS: 'Data Analysis',
   SECURITY_CTF: 'Security / CTF',
+  CHALLENGE_ANALYSIS: 'Challenge Analysis',
+  GENERAL_ASSISTANCE: 'General Assistance',
+  NEEDS_CLARIFICATION: 'Clarification Needed',
   OTHER: 'General Task',
 };
 

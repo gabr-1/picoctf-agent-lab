@@ -18,6 +18,7 @@ import type {
   TerminalHistoryEntry,
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
+import type { SolveRunRepository } from '../interfaces/repositories.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import {
   canAccessChallenge,
@@ -426,14 +427,17 @@ export class ChallengeSolveService {
   private readonly terminalService?: SandboxTerminalService;
   private readonly providerRegistry?: ProviderRegistry;
   private readonly remoteAccessService: RemoteChallengeAccessService;
+  private readonly solveRepo?: SolveRunRepository;
   private readonly persistencePath: string | null;
   private readonly solves = new Map<string, InternalSolveRecord>();
   private readonly latestSolveByChallenge = new Map<string, string>();
   private readonly activePromises = new Map<string, Promise<void>>();
   private writeQueue: Promise<void> = Promise.resolve();
+  private repoHydrated = false;
+  private hydratePromise: Promise<void> | null = null;
   private initialized = false;
 
-  constructor(deps: ChallengeSolveServiceDeps) {
+  constructor(deps: ChallengeSolveServiceDeps & { solveRepo?: SolveRunRepository }) {
     this.store = deps.store;
     this.stage5Store = deps.stage5Store;
     this.orchestratorService = deps.orchestratorService;
@@ -444,6 +448,7 @@ export class ChallengeSolveService {
     this.terminalService = deps.terminalService;
     this.providerRegistry = deps.providerRegistry;
     this.remoteAccessService = deps.remoteAccessService ?? new RemoteChallengeAccessService();
+    this.solveRepo = deps.solveRepo;
     this.persistencePath = deps.dataDir
       ? path.join(deps.dataDir, 'solve-runs', 'solves.json')
       : null;
@@ -452,6 +457,10 @@ export class ChallengeSolveService {
   public async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    if (this.solveRepo) {
+      // Lazy pool rule: do NOT probe PostgreSQL during server startup.
+      return;
+    }
     if (!this.persistencePath) return;
 
     await cleanupOrphanedTempFiles(path.dirname(this.persistencePath), 'solves.json');
@@ -512,11 +521,96 @@ export class ChallengeSolveService {
     }
   }
 
+  public async ensureHydrated(): Promise<void> {
+    if (!this.solveRepo || this.repoHydrated) return;
+    if (!this.hydratePromise) {
+      const repo = this.solveRepo;
+      this.hydratePromise = repo
+        .listSolveRuns()
+        .then(async (rows) => {
+          const now = new Date().toISOString();
+          const ordered = [...rows].sort((a, b) =>
+            a.publicResult.startedAt.localeCompare(b.publicResult.startedAt)
+          );
+          for (const item of ordered) {
+            const normalized: InternalSolveRecord = {
+              ownerId: item.ownerId,
+              cancelled: Boolean(item.cancelled),
+              publicResult: { ...item.publicResult },
+            };
+            if (normalized.publicResult.status === 'running') {
+              normalized.publicResult = {
+                ...normalized.publicResult,
+                status: 'failed',
+                outcome: 'failed',
+                stage: 'failed',
+                verified: false,
+                verifiedFlag: null,
+                shortExplanation:
+                  'The server restarted before this solve run finished. Retry to continue using preserved workspace evidence.',
+                verificationSummary: 'Run interrupted by server restart.',
+                unresolvedReasons: [
+                  'Previous solve run was interrupted by a server restart before verification completed.',
+                ],
+                warnings: Array.from(
+                  new Set([
+                    ...(normalized.publicResult.warnings ?? []),
+                    'Interrupted by server restart; workspace files and prior evidence were preserved.',
+                  ])
+                ),
+                completedAt: now,
+                updatedAt: now,
+              };
+              await repo.upsertSolveRun({
+                ownerId: normalized.ownerId,
+                cancelled: normalized.cancelled,
+                publicResult: normalized.publicResult,
+              }).catch(() => {});
+            }
+            this.solves.set(normalized.publicResult.solveId, normalized);
+            this.latestSolveByChallenge.set(
+              `${normalized.ownerId}:${normalized.publicResult.challengeId}`,
+              normalized.publicResult.solveId
+            );
+          }
+          this.enforceRetention();
+          this.repoHydrated = true;
+        })
+        .catch((err) => {
+          this.hydratePromise = null;
+          throw err;
+        });
+    }
+    await this.hydratePromise;
+  }
+
   public async flushPersistence(): Promise<void> {
     await this.writeQueue.catch(() => {});
   }
 
   private schedulePersist(): void {
+    if (this.solveRepo) {
+      const repo = this.solveRepo;
+      const snapshot = Array.from(this.solves.values()).map((rec) => ({
+        ownerId: rec.ownerId,
+        cancelled: rec.cancelled,
+        publicResult: structuredClone(rec.publicResult),
+      }));
+      this.writeQueue = this.writeQueue
+        .catch(() => {})
+        .then(async () => {
+          for (const rec of snapshot) {
+            await repo.upsertSolveRun(rec);
+          }
+        })
+        .catch((err) => {
+          console.warn(
+            '[ChallengeSolveService] Failed to persist solve runs to PostgreSQL:',
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      return;
+    }
     if (!this.persistencePath) return;
     const filePath = this.persistencePath;
     const snapshot = Array.from(this.solves.values()).map((rec) => structuredClone(rec));
@@ -540,6 +634,7 @@ export class ChallengeSolveService {
     request: StartSolveRequest,
     auth: TerminalAuthContext
   ): Promise<PublicSolveResult> {
+    await this.ensureHydrated();
     if (!SAFE_ID_REGEX.test(request.challengeId)) {
       throw new ChallengeSolveError('Invalid challenge identifier.', 400);
     }
@@ -667,6 +762,7 @@ export class ChallengeSolveService {
   }
 
   public async listSolvesForOwner(ownerId: string, limit = 25): Promise<PublicSolveResult[]> {
+    await this.ensureHydrated();
     return Array.from(this.solves.values())
       .filter((r) => r.ownerId === ownerId)
       .sort((a, b) => b.publicResult.startedAt.localeCompare(a.publicResult.startedAt))
@@ -675,6 +771,7 @@ export class ChallengeSolveService {
   }
 
   public async getSolveForOwner(solveId: string, ownerId: string): Promise<PublicSolveResult> {
+    await this.ensureHydrated();
     if (!SAFE_ID_REGEX.test(solveId)) {
       throw new ChallengeSolveError('Solve run not found.', 404);
     }
@@ -692,6 +789,7 @@ export class ChallengeSolveService {
     challengeId: string,
     auth: TerminalAuthContext
   ): Promise<PublicSolveResult | null> {
+    await this.ensureHydrated();
     if (!SAFE_ID_REGEX.test(challengeId)) {
       throw new ChallengeSolveError('Invalid challenge identifier.', 400);
     }
@@ -770,6 +868,9 @@ export class ChallengeSolveService {
           this.latestSolveByChallenge.delete(key);
         }
       }
+    }
+    if (this.solveRepo) {
+      void this.solveRepo.deleteByChallengeId(challengeId).catch(() => {});
     }
     if (changed) {
       this.schedulePersist();

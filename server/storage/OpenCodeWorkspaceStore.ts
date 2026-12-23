@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { OpenCodeSession } from '../../shared/types.js';
+import type { WorkspaceMetadataRepository } from '../interfaces/repositories.js';
 import {
   cleanupOrphanedTempFiles,
   readJsonArraySafe,
@@ -52,18 +53,24 @@ function isValidRecord(value: unknown): value is OpenCodeWorkspaceRecord {
 export class OpenCodeWorkspaceStore {
   private readonly dirPath: string;
   private readonly filePath: string;
+  private readonly metadataRepo?: WorkspaceMetadataRepository;
   private writeQueue: Promise<void> = Promise.resolve();
   private startupWarnings: string[] = [];
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options?: { metadataRepo?: WorkspaceMetadataRepository }) {
     this.dirPath = path.resolve(dataDir, 'opencode');
     this.filePath = path.join(this.dirPath, 'sessions.json');
+    this.metadataRepo = options?.metadataRepo;
   }
 
   public async init(): Promise<void> {
+    this.startupWarnings = [];
+    if (this.metadataRepo) {
+      // Lazy pool rule: do NOT probe PostgreSQL during server startup.
+      return;
+    }
     await fs.mkdir(this.dirPath, { recursive: true });
     await cleanupOrphanedTempFiles(this.dirPath, 'sessions.');
-    this.startupWarnings = [];
     await this.enqueueWrite(async () => {
       const { records, exists, corrupted, backupPath } = await this.readAllSafe();
       if (corrupted) {
@@ -90,6 +97,11 @@ export class OpenCodeWorkspaceStore {
     if (!SAFE_ID_REGEX.test(challengeId)) {
       throw new Error('Invalid challenge identifier.');
     }
+    if (this.metadataRepo) {
+      const scopeKey = `${ownerId}:${challengeId}`;
+      const row = await this.metadataRepo.get<OpenCodeWorkspaceRecord>('opencode-workspace', scopeKey);
+      return row?.payload ? structuredClone(row.payload) : createEmptyRecord(ownerId, challengeId);
+    }
     const { records } = await this.readAllSafe();
     const match = records.find(
       (r) => r.ownerId === ownerId && r.challengeId === challengeId
@@ -107,6 +119,33 @@ export class OpenCodeWorkspaceStore {
     }
 
     let saved: OpenCodeWorkspaceRecord = createEmptyRecord(ownerId, challengeId);
+
+    if (this.metadataRepo) {
+      const repo = this.metadataRepo;
+      const scopeKey = `${ownerId}:${challengeId}`;
+      await this.enqueueWrite(async () => {
+        const row = await repo.get<OpenCodeWorkspaceRecord>('opencode-workspace', scopeKey);
+        const existing = row?.payload
+          ? structuredClone(row.payload)
+          : createEmptyRecord(ownerId, challengeId);
+        const maybeNext = mutator(existing);
+        const next = maybeNext ?? existing;
+        next.ownerId = ownerId;
+        next.challengeId = challengeId;
+        next.sessions = next.sessions.slice(-MAX_SESSIONS_PER_CHALLENGE);
+        next.updatedAt = new Date().toISOString();
+        await repo.upsert<OpenCodeWorkspaceRecord>({
+          platform: 'opencode',
+          metadataType: 'opencode-workspace',
+          scopeKey,
+          ownerId,
+          workspaceId: challengeId,
+          payload: next,
+        });
+        saved = structuredClone(next);
+      });
+      return saved;
+    }
 
     await this.enqueueWrite(async () => {
       const { records } = await this.readAllSafe();
@@ -137,6 +176,10 @@ export class OpenCodeWorkspaceStore {
 
   public async deleteChallengeData(challengeId: string, ownerId?: string): Promise<void> {
     if (!SAFE_ID_REGEX.test(challengeId)) {
+      return;
+    }
+    if (this.metadataRepo) {
+      await this.metadataRepo.deleteByWorkspace('opencode-workspace', challengeId, ownerId);
       return;
     }
     await this.enqueueWrite(async () => {

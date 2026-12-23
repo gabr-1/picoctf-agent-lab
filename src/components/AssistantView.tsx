@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -20,6 +20,7 @@ import type {
   AssistantConversationSummary,
   AssistantMessage,
   AssistantStatusSummary,
+  PublicDualTaskResult,
 } from '@shared/types';
 import {
   createAssistantConversation,
@@ -27,6 +28,7 @@ import {
   fetchAssistantConversation,
   fetchAssistantConversations,
   fetchAssistantStatus,
+  fetchDualTask,
   streamAssistantMessage,
 } from '@/api/client';
 
@@ -40,6 +42,9 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 export interface AssistantViewProps {
+  conversationId?: string | null;
+  handedOffTask?: PublicDualTaskResult | null;
+  onSelectConversationId?: (id: string | null) => void;
   onOpenSettings?: () => void;
   onOpenBuilder?: () => void;
   initialStatus?: AssistantStatusSummary | null;
@@ -156,6 +161,9 @@ function FormattedMessageBody({ content }: { content: string }) {
 }
 
 export function AssistantView({
+  conversationId = null,
+  handedOffTask = null,
+  onSelectConversationId,
   onOpenSettings,
   onOpenBuilder,
   initialStatus = null,
@@ -215,9 +223,10 @@ export function AssistantView({
         .then(async (list) => {
           if (cancelled) return;
           setConversations(list);
-          if (list.length > 0) {
-            const first = await fetchAssistantConversation(list[0].id).catch(() => null);
-            if (!cancelled && first) setActiveConversation(first);
+          const targetId = conversationId ?? list[0]?.id ?? null;
+          if (targetId) {
+            const loaded = await fetchAssistantConversation(targetId).catch(() => null);
+            if (!cancelled && loaded) setActiveConversation(loaded);
           }
         })
         .catch(() => {})
@@ -228,11 +237,77 @@ export function AssistantView({
     return () => {
       cancelled = true;
     };
-  }, [initialStatus, initialConversations]);
+  }, [initialStatus, initialConversations, conversationId]);
+
+  useEffect(() => {
+    if (!conversationId || activeConversation?.id === conversationId) return;
+    let cancelled = false;
+    void fetchAssistantConversation(conversationId)
+      .then((loaded) => {
+        if (!cancelled && loaded) {
+          setActiveConversation(loaded);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, activeConversation?.id]);
+
+  // Poll handed-off Assistant task while running so reply appears automatically inside Assistant
+  const [polledTask, setPolledTask] = useState<PublicDualTaskResult | null>(null);
+  const assistantTask = useMemo(
+    () =>
+      polledTask && (!handedOffTask || polledTask.taskId === handedOffTask.taskId)
+        ? polledTask
+        : handedOffTask,
+    [polledTask, handedOffTask]
+  );
+  const displayChatError =
+    chatError ??
+    (assistantTask?.mode === 'ASSISTANT' && assistantTask.status === 'failed'
+      ? assistantTask.summary || assistantTask.warnings?.[0] || 'Assistant request failed.'
+      : null);
+
+  const pollingTaskId =
+    assistantTask?.mode === 'ASSISTANT' && assistantTask.status === 'running'
+      ? assistantTask.taskId
+      : null;
+
+  useEffect(() => {
+    if (!pollingTaskId) {
+      return;
+    }
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void fetchDualTask(pollingTaskId)
+        .then(async (latest) => {
+          if (cancelled) return;
+          setPolledTask(latest);
+          if (latest.status !== 'running') {
+            const convId = latest.assistantConversationId ?? conversationId;
+            if (convId) {
+              const loaded = await fetchAssistantConversation(convId).catch(() => null);
+              if (!cancelled && loaded) setActiveConversation(loaded);
+            }
+            const list = await fetchAssistantConversations().catch(() => null);
+            if (!cancelled && list) setConversations(list);
+            if (latest.status === 'failed') {
+              setChatError(latest.summary || latest.warnings?.[0] || 'Assistant model request failed.');
+            }
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [pollingTaskId, conversationId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [activeConversation?.messages.length, sending]);
+  }, [activeConversation?.messages.length, sending, assistantTask?.status]);
 
   const handleSelectConversation = async (id: string) => {
     setChatError(null);
@@ -240,6 +315,7 @@ export function AssistantView({
     try {
       const loaded = await fetchAssistantConversation(id);
       setActiveConversation(loaded);
+      onSelectConversationId?.(id);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Unable to open conversation.');
     }
@@ -249,6 +325,7 @@ export function AssistantView({
     abortRef.current?.abort();
     setSending(false);
     setActiveConversation(null);
+    onSelectConversationId?.(null);
     setChatError(null);
     setLastFailedPrompt(null);
     setDraft('');
@@ -262,6 +339,7 @@ export function AssistantView({
       setConversations((prev) => prev.filter((c) => c.id !== id));
       if (activeConversation?.id === id) {
         setActiveConversation(null);
+        onSelectConversationId?.(null);
       }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Unable to delete conversation.');
@@ -301,6 +379,7 @@ export function AssistantView({
       if (!conv) {
         conv = await createAssistantConversation(clean);
         setActiveConversation(conv);
+        onSelectConversationId?.(conv.id);
         setConversations((prev) => [
           {
             id: conv!.id,
@@ -624,6 +703,22 @@ export function AssistantView({
 
         {/* Messages Scroll Viewport */}
         <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+          {assistantTask?.mode === 'ASSISTANT' &&
+          assistantTask.status === 'running' &&
+          (!assistantTask.assistantConversationId ||
+            !activeConversation ||
+            activeConversation.id === assistantTask.assistantConversationId) ? (
+            <div
+              role="status"
+              className="mx-auto mb-4 flex max-w-3xl items-center gap-2.5 rounded-xl border border-cyan-500/30 bg-cyan-950/25 px-4 py-3 text-xs text-cyan-100"
+            >
+              <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
+              <span>
+                Preparing answer for: &ldquo;{assistantTask.requestText.slice(0, 140)}&rdquo;
+              </span>
+            </div>
+          ) : null}
+
           {messages.length === 0 ? (
             <div className="mx-auto flex max-w-2xl flex-col items-center py-6 text-center sm:py-10">
               <MessageSquare className="h-7 w-7 text-cyan-300/85" />
@@ -735,9 +830,9 @@ export function AssistantView({
         </div>
 
         {/* Inline Error + Retry Bar */}
-        {chatError ? (
+        {displayChatError ? (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-red-500/25 bg-red-950/30 px-4 py-2.5 text-xs text-red-200 sm:px-6">
-            <span className="min-w-0 truncate">{chatError}</span>
+            <span className="min-w-0 truncate">{displayChatError}</span>
             {lastFailedPrompt ? (
               <button
                 type="button"

@@ -51,7 +51,7 @@ export function getArchitectureOverview(
   const isOrchestratorActive = orchestratorTelemetry?.orchestratorState === 'active';
 
   return {
-    stage: 'B345T 44 — Autonomous AI Builder, Internal OpenCode Runtime & Optional CTF Solver',
+    stage: 'B345T 44 — AI Builder, CTF Challenge Lab & Assistant',
     persistence: {
       driver: store.driverName,
       durableAcrossRestarts: true,
@@ -60,39 +60,39 @@ export function getArchitectureOverview(
     models: registry.listPublicModels(),
     agentRoles: [
       {
-        role: 'Analyst & Planning Router',
+        role: 'Request Planner',
         purpose:
-          'Automatically classifies natural-language requests into Build, Security/CTF Solve, or Clarification without manual mode switches.',
+          'Understands what you want to accomplish and routes requests to the Builder, Challenge Lab, or Assistant automatically.',
         status: isOrchestratorActive ? 'active' : 'idle',
       },
       {
-        role: 'Autonomous Engineering Grid',
+        role: 'Development Team',
         purpose:
-          'Coordinates Architect, Frontend, Backend, Database, UI/UX, and OpenCode workspace specialists across multi-round build loops.',
+          'Coordinates planning, frontend, backend, data, review, and workspace editing specialists for Builder projects.',
         status: isOrchestratorActive ? 'active' : openRouterConfigured || openCodeAvailable ? 'idle' : 'unavailable',
       },
       {
-        role: 'OpenRouter Model Routing Engine',
+        role: 'Model Selection',
         purpose:
-          'Selects verified-free models by default with strict spending caps, context budgeting, and automatic fallback.',
+          'Chooses free-first OpenRouter models by default with strict spending limits and automatic fallback.',
         status: openRouterConfigured ? 'active' : 'unavailable',
       },
       {
-        role: 'Internal OpenCode Workspace Runtime',
+        role: 'Internal OpenCode Runtime',
         purpose:
-          'Runs isolated on loopback inside backend-managed workspace directories with automatic health monitoring and credential rotation.',
+          'Manages isolated project editing and execution internally inside workspace directories.',
         status: openCodeAvailable ? 'active' : 'unavailable',
       },
       {
-        role: 'Automated QA, Security & Verification Gate',
+        role: 'Final Quality & Security Checks',
         purpose:
-          'Executes real terminal build/test checks, scans for leaked secrets or unsafe sinks, and rejects unverified text-only claims.',
+          'Runs real build, syntax, and test checks, flags unsafe patterns, and never marks unverified output as passing.',
         status: isOrchestratorActive ? 'active' : 'idle',
       },
       {
-        role: 'Optional CTF Solver & B345T 44 Assistant',
+        role: 'Challenge Lab & Assistant',
         purpose:
-          'Supports dedicated evidence-backed CTF challenge analysis alongside the conversational Assistant.',
+          'Provides isolated, evidence-based CTF analysis alongside the conversational Assistant.',
         status: openRouterConfigured ? 'idle' : 'unavailable',
       },
     ],

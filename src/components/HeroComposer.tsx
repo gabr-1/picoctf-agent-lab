@@ -17,10 +17,10 @@ import type {
 export type ExecutionMode = 'guided' | 'agent' | 'solve';
 
 const STARTER_PROMPTS = [
-  'Build a modern e-commerce store with product listings, shopping cart, and admin dashboard',
-  'Create a school management app with student registration and teacher dashboards',
-  'Build a Python automation tool that validates and summarizes CSV reports',
-  'Debug an existing React application and fix failing tests',
+  'Build a modern task dashboard app with dark mode, filters, and local storage',
+  'Create a Node.js API and test suite for tracking personal budgets',
+  'Solve this CTF challenge: decode a Caesar cipher message and verify the flag format picoCTF{...}',
+  'Explain the difference between symmetric and asymmetric encryption',
 ];
 
 export interface ComposerSubmitPayload {
@@ -160,8 +160,7 @@ export function HeroComposer({
       </h1>
 
       <p className="mt-3 max-w-xl text-sm leading-relaxed text-slate-400 sm:text-[15px]">
-        Describe an app, feature, bug fix, automation script, or upload an existing project.
-        B345T 44 plans, writes files, runs tests, and coordinates OpenRouter and OpenCode automatically.
+        One composer routes automatically to the isolated AI Studio Builder, the CTF Challenge Lab, or the conversational Assistant.
       </p>
 
       <div className="mt-8 w-full rounded-2xl border border-white/10 bg-[#080e1c]/95 shadow-[0_24px_64px_-28px_rgba(0,0,0,0.75)] transition-colors duration-150 focus-within:border-cyan-400/45">
@@ -195,7 +194,7 @@ export function HeroComposer({
               setValidationError(null);
             }}
             aria-label="Describe what you want to build, fix, or analyze"
-            placeholder="Build me a modern school management application with student registration, teacher dashboards, and an admin panel..."
+            placeholder="Describe a software project to build, paste a CTF challenge with links, or ask a technical question..."
             className="min-h-[132px] w-full resize-y bg-transparent text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-[15px]"
           />
 

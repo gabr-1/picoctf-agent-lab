@@ -103,10 +103,12 @@ export class JsonFileChallengeStore implements ChallengeStore {
   private readonly workspacesDir: string;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options?: { workspacesSubdir?: string }) {
     this.dataDir = path.resolve(dataDir);
     this.dbFilePath = path.join(this.dataDir, 'challenges.json');
-    this.workspacesDir = path.resolve(this.dataDir, 'workspaces');
+    this.workspacesDir = options?.workspacesSubdir
+      ? path.resolve(this.dataDir, 'workspaces', options.workspacesSubdir)
+      : path.resolve(this.dataDir, 'workspaces');
   }
 
   public async init(): Promise<void> {

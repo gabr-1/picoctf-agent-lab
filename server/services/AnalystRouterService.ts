@@ -34,6 +34,7 @@ export interface AnalystInput {
   preferredStack?: string;
   modelChoice?: string;
   ownerId?: string;
+  maxDurationMs?: number;
   signal?: AbortSignal;
 }
 
@@ -253,6 +254,20 @@ export function classifyDeterministically(params: {
     /^(?:explain|what does|how does|walk me through|summarize|review this code)\b/i.test(
       params.description.trim()
     ) || /\b(?:explain (?:this|the) code|code walkthrough)\b/i.test(lower);
+  const trimmedDesc = params.description.trim();
+  const isGeneralQuestionIntent =
+    !params.isIteration &&
+    !params.hasExistingProjectFiles &&
+    params.attachments.length === 0 &&
+    solveScore < 4 &&
+    buildScore < 4 &&
+    (trimmedDesc.endsWith('?') ||
+      /^(?:explain|describe|define|what is|what are|what's|how do|how does|how can|why is|why do|why does|when should|where can|who is|tell me about|compare|difference between|can you explain|help me understand|recommend|which\b|suggest)\b/i.test(
+        trimmedDesc
+      )) &&
+    !/\b(?:this (?:code|file|repo|project|app|script)|attached|workspace|my (?:app|project|code|site|api|server))\b/i.test(
+      lower
+    );
   const isAutomateIntent =
     /\b(?:automate|automation|cron|batch script|workflow script|file organizer|scraper|cli tool|bulk rename|csv converter)\b/i.test(
       lower
@@ -317,6 +332,7 @@ export function classifyDeterministically(params: {
     buildScore === 0 &&
     !isDebugIntent &&
     !isExplainIntent &&
+    !isGeneralQuestionIntent &&
     !isAutomateIntent &&
     !isDataAnalysisIntent &&
     !isModifyIntent;
@@ -327,6 +343,7 @@ export function classifyDeterministically(params: {
     buildScore < 4 &&
     !isDebugIntent &&
     !isExplainIntent &&
+    !isGeneralQuestionIntent &&
     !isAutomateIntent &&
     !isDataAnalysisIntent;
 
@@ -354,6 +371,10 @@ export function classifyDeterministically(params: {
       signals.length > 0
         ? `Classified as optional Security / CTF analysis based on: ${signals.slice(0, 3).join(' ')}`
         : 'Classified as optional Security / CTF analysis based on attached artifacts.';
+  } else if (isGeneralQuestionIntent && wordCount >= 4) {
+    mode = 'ASSISTANT';
+    confidence = 'high';
+    rationale = 'Conversational question without project file edits or CTF challenge markers — routed to B345T 44 Assistant.';
   } else {
     mode = 'BUILD';
     confidence =
@@ -364,6 +385,26 @@ export function classifyDeterministically(params: {
       signals.length > 0
         ? `Classified as general software task based on: ${signals.slice(0, 3).join(' ')}`
         : 'Classified as a general-purpose software development task.';
+  }
+
+  if (mode === 'ASSISTANT') {
+    return {
+      mode: 'ASSISTANT',
+      taskCategory: 'GENERAL_ASSISTANCE',
+      generalSpecialists: [],
+      confidence,
+      rationale,
+      objective: cleanObjective,
+      detectedDomain: 'General Assistance',
+      requiredTools: ['conversational_assistant'],
+      selectedSpecialists: [],
+      executionPlan: [
+        'Route conversational question to B345T 44 Assistant.',
+        'Respond concisely using configured OpenRouter model without creating an empty workspace.',
+      ],
+      classifiedBy: 'deterministic_heuristic',
+      signals: [...signals, 'General conversational question detected.'],
+    };
   }
 
 
@@ -516,7 +557,7 @@ export class AnalystRouterService {
     for (const file of workspace.files.slice(0, MAX_PREVIEW_FILES)) {
       const ext = path.extname(file.originalName).toLowerCase();
       let preview = '';
-      let isBinary = false;
+      let isBinary = CTF_BINARY_OR_ARTIFACT_EXT.has(ext);
       try {
         const resolved = await this.store.resolveFileDownload(workspace.id, file.id);
         if (resolved?.absolutePath) {
@@ -570,7 +611,7 @@ export class AnalystRouterService {
     const { allowPaidTiers, requireVerifiedZeroPricing } = getBudgetPolicy();
     const router = new IntelligentModelRouter(this.registry, {
       maxAttempts: 2,
-      maxTotalDurationMs: 25_000,
+      maxTotalDurationMs: input.maxDurationMs ?? 25_000,
     });
 
     const attachmentSummary =
@@ -603,12 +644,14 @@ export class AnalystRouterService {
       '- AUTOMATE_TASK: Writing automation, CLI, or workflow scripts.',
       '- DATA_ANALYSIS: Processing, analyzing, or reporting on datasets/logs.',
       '- SECURITY_CTF: Genuine security/Capture The Flag challenge analysis with CTF markers or artifacts.',
+      '- CHALLENGE_ANALYSIS: Analyzing a submitted CTF resource, link, or challenge prompt.',
+      '- GENERAL_ASSISTANCE: General conceptual or conversational question that does not require creating/modifying a workspace.',
       '- OTHER: Any other software task.',
-      'And map to workflow mode: "BUILD" (for software tasks), "SOLVE" (only for SECURITY_CTF), or "NEEDS_CLARIFICATION" (only when genuinely ambiguous).',
+      'And map to workflow mode: "BUILD" (for software tasks in AI Studio Builder), "SOLVE" (for CTF Challenge Lab), "ASSISTANT" (for general conversational questions), or "NEEDS_CLARIFICATION" (only when genuinely ambiguous).',
       'Respond with ONLY a single valid JSON object matching this schema:',
       '{',
-      '  "mode": "BUILD" | "SOLVE" | "NEEDS_CLARIFICATION",',
-      '  "taskCategory": "NEW_PROJECT" | "MODIFY_PROJECT" | "DEBUG_PROJECT" | "EXPLAIN_CODE" | "AUTOMATE_TASK" | "DATA_ANALYSIS" | "SECURITY_CTF" | "OTHER",',
+      '  "mode": "BUILD" | "SOLVE" | "ASSISTANT" | "NEEDS_CLARIFICATION",',
+      '  "taskCategory": "NEW_PROJECT" | "MODIFY_PROJECT" | "DEBUG_PROJECT" | "EXPLAIN_CODE" | "AUTOMATE_TASK" | "DATA_ANALYSIS" | "SECURITY_CTF" | "CHALLENGE_ANALYSIS" | "GENERAL_ASSISTANCE" | "NEEDS_CLARIFICATION" | "OTHER",',
       '  "generalSpecialists": ["software_architect" | "frontend_developer" | "backend_developer" | "database_engineer" | "ui_ux_specialist" | "debugging_specialist" | "testing_qa" | "security_reviewer" | "code_reviewer" | "documentation_specialist"],',
       '  "confidence": "high" | "medium" | "low",',
       '  "rationale": "concise 1-2 sentence evidence-based reason",',
@@ -709,7 +752,10 @@ export class AnalystRouterService {
 
       const rawMode = typeof parsed.mode === 'string' ? parsed.mode.toUpperCase().trim() : '';
       const mode: TaskWorkflowMode =
-        rawMode === 'BUILD' || rawMode === 'SOLVE' || rawMode === 'NEEDS_CLARIFICATION'
+        rawMode === 'BUILD' ||
+        rawMode === 'SOLVE' ||
+        rawMode === 'ASSISTANT' ||
+        rawMode === 'NEEDS_CLARIFICATION'
           ? rawMode
           : heuristic.mode;
 
@@ -727,6 +773,9 @@ export class AnalystRouterService {
         'AUTOMATE_TASK',
         'DATA_ANALYSIS',
         'SECURITY_CTF',
+        'CHALLENGE_ANALYSIS',
+        'GENERAL_ASSISTANCE',
+        'NEEDS_CLARIFICATION',
         'OTHER',
       ]);
       const rawCat =
@@ -738,7 +787,9 @@ export class AnalystRouterService {
           ? rawCat
           : mode === 'SOLVE'
             ? 'SECURITY_CTF'
-            : heuristic.taskCategory ?? 'NEW_PROJECT';
+            : mode === 'ASSISTANT'
+              ? 'GENERAL_ASSISTANCE'
+              : heuristic.taskCategory ?? 'NEW_PROJECT';
 
       const validGeneralRoles = new Set<GeneralSpecialistRoleId>([
         'software_architect',

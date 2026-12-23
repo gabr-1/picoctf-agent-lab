@@ -60,6 +60,7 @@ import {
 import { DEFAULT_UI_PREFERENCES, type UiPreferences, type UiThemePreference } from '@/preferences';
 import { IntegrationStatusCard } from './IntegrationStatusCard';
 import { AssistantSettingsCard } from './AssistantSettingsCard';
+import { AccountSyncCard } from './AccountSyncCard';
 
 interface SettingsViewProps {
   config: SystemConfigurationReport | null;
@@ -166,11 +167,11 @@ const CATEGORY_LABEL: Record<string, string> = {
 };
 
 const SECTION_LINKS = [
-  { id: 'settings-openrouter', label: 'A. OpenRouter' },
-  { id: 'settings-runtime', label: 'B. Internal Runtime' },
-  { id: 'settings-models', label: 'C. Models & Spending' },
-  { id: 'settings-execution', label: 'D. Execution & Security' },
-  { id: 'settings-general', label: 'E. General' },
+  { id: 'settings-openrouter', label: 'OpenRouter' },
+  { id: 'settings-runtime', label: 'Internal Runtime' },
+  { id: 'settings-models', label: 'Models & Budget' },
+  { id: 'settings-execution', label: 'Execution & Security' },
+  { id: 'settings-general', label: 'Preferences' },
 ] as const;
 
 interface ProviderFormState {
@@ -2586,6 +2587,13 @@ export function SettingsView({
           {generalFeedback ? (
             <span className="text-xs text-emerald-300">{generalFeedback}</span>
           ) : null}
+        </div>
+
+        <div className="mt-4">
+          <AccountSyncCard
+            uiPreferences={uiPreferences}
+            onUiPreferencesChange={onUiPreferencesChange}
+          />
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">

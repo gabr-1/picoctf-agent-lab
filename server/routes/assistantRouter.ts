@@ -146,9 +146,18 @@ export function createAssistantRouter(
     }
   });
 
-  router.get('/conversations', requireAuth, readLimiter, (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ conversations: assistantService.listConversations() });
+  router.get('/conversations', requireAuth, readLimiter, async (_req, res) => {
+    try {
+      await assistantService.ensureHydrated();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ conversations: assistantService.listConversations() });
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Unable to load conversations.'
+        ),
+      });
+    }
   });
 
   router.post('/conversations', requireAuth, requireSameOrigin, chatLimiter, async (req, res) => {
@@ -166,15 +175,24 @@ export function createAssistantRouter(
     }
   });
 
-  router.get('/conversations/:id', requireAuth, readLimiter, (req, res) => {
-    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const conversation = assistantService.getConversation(id);
-    if (!conversation) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+  router.get('/conversations/:id', requireAuth, readLimiter, async (req, res) => {
+    try {
+      await assistantService.ensureHydrated();
+      const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const conversation = assistantService.getConversation(id);
+      if (!conversation) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ conversation });
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Unable to load conversation.'
+        ),
+      });
     }
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ conversation });
   });
 
   router.delete('/conversations/:id', requireAuth, requireSameOrigin, async (req, res) => {

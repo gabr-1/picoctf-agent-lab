@@ -28,6 +28,7 @@ import {
   resolveConfinedWorkspacePath,
 } from '../terminal/workspacePathGuard.js';
 import type { OpenCodeRuntimeManager } from './OpenCodeRuntimeManager.js';
+import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -76,6 +77,7 @@ export interface OpenCodeServiceOptions {
   cliRunner?: OpenCodeCliRunner;
   retryDelayMs?: number;
   runtimeManager?: OpenCodeRuntimeManager;
+  builderManager?: BuilderWorkspaceManager;
 }
 
 function sanitizeServerUrlForStatus(rawUrl: string): string | undefined {
@@ -365,6 +367,7 @@ export class OpenCodeService {
   private readonly cliRunner: OpenCodeCliRunner;
   private readonly retryDelayMs: number;
   private readonly runtimeManager?: OpenCodeRuntimeManager;
+  private readonly builderManager?: BuilderWorkspaceManager;
   private cachedHealth: OpenCodeHealthStatus | null = null;
   private cachedAtMs = 0;
 
@@ -381,6 +384,7 @@ export class OpenCodeService {
     this.cliRunner = options.cliRunner ?? defaultCliRunner;
     this.retryDelayMs = options.retryDelayMs ?? 250;
     this.runtimeManager = options.runtimeManager;
+    this.builderManager = options.builderManager;
   }
 
   public getRuntimeManager(): OpenCodeRuntimeManager | undefined {
@@ -661,6 +665,47 @@ export class OpenCodeService {
     challengeId: string,
     auth: TerminalAuthContext
   ): Promise<{ challenge: Challenge; workspaceDir: string }> {
+    if (this.builderManager && this.builderManager.isBuilderProjectId(challengeId)) {
+      const project = await this.builderManager.getProject(challengeId);
+      if (!project) {
+        throw new OpenCodeServiceError('Project workspace not found.', 404);
+      }
+      if (project.ownerId && project.ownerId !== auth.ownerId) {
+        throw new OpenCodeServiceError('Cross-user workspace access denied.', 403);
+      }
+      const workspaceDir = await this.builderManager.resolveWorkspacePath(project.id);
+      if (!workspaceDir) {
+        throw new OpenCodeServiceError('Project workspace directory not found.', 404);
+      }
+      const symlinkAudit = await auditWorkspaceSymlinks(workspaceDir, {
+        removeBlockedSymlinks: true,
+      });
+      if (!symlinkAudit.clean) {
+        throw new OpenCodeServiceError(
+          'Blocked unsafe symbolic link inside project workspace.',
+          400
+        );
+      }
+      const challengeDescriptor: Challenge = {
+        id: project.id,
+        ownerId: project.ownerId,
+        title: project.title,
+        category: 'General Skills',
+        difficulty: 'easy',
+        points: 0,
+        status: project.buildStatus === 'verified_passing' ? 'solved' : 'in_progress',
+        source: 'B345T 44 AI Studio Builder',
+        description: project.description,
+        notes: project.notes ?? '',
+        flagFormat: '',
+        submittedFlag: '',
+        files: [],
+        createdAt: project.createdAt,
+        updatedAt: project.updatedAt,
+      };
+      return { challenge: challengeDescriptor, workspaceDir };
+    }
+
     const challenge = await this.store.getById(challengeId);
     if (!challenge) {
       throw new OpenCodeServiceError('Challenge not found.', 404);

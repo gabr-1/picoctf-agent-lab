@@ -27,6 +27,7 @@ import {
 } from '../terminal/networkPolicy.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 import type { ChallengeSolveService } from '../services/ChallengeSolveService.js';
+import type { CtfWorkspaceManager } from '../services/CtfWorkspaceManager.js';
 
 export interface ChallengesRouterCleanupDeps {
   stage5Store?: Stage5WorkspaceStore;
@@ -36,6 +37,7 @@ export interface ChallengesRouterCleanupDeps {
   openCodeStore?: OpenCodeWorkspaceStore;
   detectionService?: ChallengeInstanceDetectionService;
   solveService?: ChallengeSolveService;
+  ctfManager?: CtfWorkspaceManager;
   dnsLookup?: DnsLookupFn;
 }
 
@@ -666,6 +668,91 @@ export function createChallengesRouter(
       return;
     }
     res.json({ deleted: true });
+  });
+
+  router.post('/:id/acquire', async (req, res) => {
+    if (!cleanupDeps.ctfManager) {
+      res.status(503).json({ error: 'CTF workspace manager is not attached.' });
+      return;
+    }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    const officialLinks = Array.isArray(req.body?.officialLinks)
+      ? req.body.officialLinks.filter((u: unknown): u is string => typeof u === 'string').slice(0, 10)
+      : undefined;
+    try {
+      const acquisition = await cleanupDeps.ctfManager.acquireResources({
+        challengeId: check.challenge.id,
+        officialLinks,
+        ownerId: auth.ownerId,
+      });
+      res.json({ acquisition });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Resource acquisition failed.' });
+    }
+  });
+
+  router.get('/:id/workspace/acquisition', async (req, res) => {
+    if (!cleanupDeps.ctfManager) {
+      res.json({ acquisition: null });
+      return;
+    }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    const acquisition = await cleanupDeps.ctfManager.getAcquisitionSummary(check.challenge.id);
+    res.json({ acquisition });
+  });
+
+  router.get('/:id/workspace/tree', async (req, res) => {
+    if (!cleanupDeps.ctfManager) {
+      res.status(503).json({ error: 'CTF workspace manager is not attached.' });
+      return;
+    }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    try {
+      const entries = await cleanupDeps.ctfManager.listWorkspaceEntries(check.challenge.id);
+      res.json({ entries });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list CTF workspace files.' });
+    }
+  });
+
+  router.get('/:id/workspace/file', async (req, res) => {
+    if (!cleanupDeps.ctfManager) {
+      res.status(503).json({ error: 'CTF workspace manager is not attached.' });
+      return;
+    }
+    const auth = getRequestTerminalAuth(req);
+    const check = await authorizeChallenge(store, paramStr(req.params.id), auth);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+    const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!rawPath) {
+      res.status(400).json({ error: 'path query parameter is required.' });
+      return;
+    }
+    try {
+      const file = await cleanupDeps.ctfManager.readFilePreview(check.challenge.id, rawPath);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ file });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'File not found.' });
+    }
   });
 
   router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

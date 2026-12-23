@@ -10,6 +10,7 @@ import {
 import type { HostDetectorOptions } from '../config/hostEnvironmentDetector.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { SandboxPolicy } from '../interfaces/terminal.js';
+import { checkDatabaseHealth } from '../../src/db/index.ts';
 import {
   ProviderManagerError,
   type ProviderManagerService,
@@ -101,6 +102,13 @@ export function createSystemRouter(
         terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver,
       openCode: openCodeService ? openCodeService.getCachedHealthStatus() : undefined,
     });
+  });
+
+  // On-demand database health check (never called eagerly during server startup)
+  router.get('/db-health', async (_req, res) => {
+    const result = await checkDatabaseHealth();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(result.configured && !result.connected ? 503 : 200).json(result);
   });
 
   const requireAuthIfConfigured: express.RequestHandler = (req, res, next) => {
@@ -1075,9 +1083,13 @@ export function createSystemRouter(
       ]);
 
       const orSummary = registry.listProviderCatalogueStatuses().find((p) => p.id === 'openrouter');
+      const managedOr = providerManager
+        ?.listManagedProviders()
+        .providers.find((p) => p.id === 'openrouter');
+      const orAuthInvalid = Boolean(managedOr && (managedOr.status === 'invalid' || managedOr.lastTestOk === false));
       const orConfigured = Boolean((targetEnv.OPENROUTER_API_KEY ?? '').trim() || orSummary?.configured);
       const orModelsCount = orSummary?.modelsCount ?? 0;
-      const orConnected = Boolean(orConfigured && orModelsCount > 0 && !orSummary?.lastError);
+      const orConnected = Boolean(orConfigured && orModelsCount > 0 && !orSummary?.lastError && !orAuthInvalid);
       const selectedModel = (targetEnv.OPENROUTER_DEFAULT_MODEL ?? 'auto').trim() || 'auto';
       let selectedModelPricingStatus: IntegrationStatusDashboard['openRouter']['selectedModelPricingStatus'] = 'auto';
       if (selectedModel !== 'auto') {
@@ -1116,14 +1128,17 @@ export function createSystemRouter(
                 ? 'installed'
                 : 'unavailable';
 
+      const orAuthTested = Boolean(managedOr?.lastTestOk === true);
       const orBadge: IntegrationBadgeState =
-        orConnected && orSummary?.lastUpdatedAt
-          ? 'tested_successfully'
-          : orConnected
-            ? 'connected'
-            : orConfigured
-              ? 'configured'
-              : 'unavailable';
+        orAuthInvalid
+          ? 'unavailable'
+          : orConnected && orAuthTested
+            ? 'tested_successfully'
+            : orConnected
+              ? 'connected'
+              : orConfigured
+                ? 'configured'
+                : 'unavailable';
 
       const termDriver = terminalService?.getActiveDriver().kind ?? sandboxPolicy.activeDriver;
       const termAvailable = Boolean(termDriver);
@@ -1181,7 +1196,7 @@ export function createSystemRouter(
           badge: orBadge,
           configured: orConfigured,
           connected: orConnected,
-          testedSuccessfully: Boolean(orConnected && orSummary?.lastUpdatedAt),
+          testedSuccessfully: Boolean(orConnected && orAuthTested),
           modelsCount: orModelsCount,
           selectedModel,
           selectedModelPricingStatus,
@@ -1189,11 +1204,15 @@ export function createSystemRouter(
           maxUsdBudgetPerRun: Number.isFinite(maxUsdRaw) && maxUsdRaw >= 0 ? maxUsdRaw : 0,
           maxModelCallsPerRun: Number.isFinite(maxCallsRaw) && maxCallsRaw >= 1 ? Math.round(maxCallsRaw) : 8,
           lastUpdatedAt: orSummary?.lastUpdatedAt ?? null,
-          reason: orConnected
-            ? `Connected to OpenRouter (${orModelsCount} models catalogued).`
-            : orConfigured
-              ? orSummary?.lastError || 'OPENROUTER_API_KEY configured; refresh or test connection to verify.'
-              : 'OPENROUTER_API_KEY is not configured in backend settings.',
+          reason: orAuthInvalid
+            ? managedOr?.statusDetail || 'OPENROUTER_API_KEY was rejected by OpenRouter (HTTP 401). Update your API key in Settings.'
+            : orConnected && orAuthTested
+              ? `Connected and authenticated with OpenRouter (${orModelsCount} models catalogued).`
+              : orConnected
+                ? `OpenRouter catalogue loaded (${orModelsCount} models). Test API key in Settings to verify authentication.`
+                : orConfigured
+                  ? orSummary?.lastError || 'OPENROUTER_API_KEY configured; refresh or test connection to verify.'
+                  : 'OPENROUTER_API_KEY is not configured in backend settings.',
         },
         workspaceStorage: {
           badge: storageWritable ? 'tested_successfully' : 'unavailable',
@@ -1280,6 +1299,32 @@ export function createSystemRouter(
       }
     }
   );
+
+  router.get('/platforms', requireAuthIfConfigured, async (req, res) => {
+    if (!dualOrchestrator) {
+      res.status(503).json({ error: 'Dual-platform orchestrator is not attached.' });
+      return;
+    }
+    try {
+      const auth = getRequestTerminalAuth(req);
+      const [openCodeRuntime, openCodeHealth] = await Promise.all([
+        openCodeRuntimeManager ? openCodeRuntimeManager.getStatus(false).catch(() => null) : null,
+        openCodeService ? openCodeService.getHealthStatus(false).catch(() => null) : null,
+      ]);
+      const telemetry = await dualOrchestrator.getDualPlatformTelemetry(auth.ownerId, {
+        openCodeRuntime,
+        openCodeHealth,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(telemetry);
+    } catch (err) {
+      res.status(500).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to load dual-platform status.'
+        ),
+      });
+    }
+  });
 
   return router;
 }

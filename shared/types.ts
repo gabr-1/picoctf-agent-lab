@@ -1645,8 +1645,10 @@ export interface StartSolveRequest {
 
 // ===== DUAL-MODE AUTONOMOUS AGENT PLATFORM CONTRACTS =====
 
-export const TASK_WORKFLOW_MODES = ['BUILD', 'SOLVE', 'NEEDS_CLARIFICATION'] as const;
+export const TASK_WORKFLOW_MODES = ['BUILD', 'SOLVE', 'ASSISTANT', 'NEEDS_CLARIFICATION'] as const;
 export type TaskWorkflowMode = (typeof TASK_WORKFLOW_MODES)[number];
+
+export type PlatformTarget = 'builder' | 'ctf' | 'assistant';
 
 export const DUAL_TASK_PROGRESS_STAGES = [
   'understanding_request',
@@ -1669,6 +1671,9 @@ export const GENERAL_TASK_CATEGORIES = [
   'AUTOMATE_TASK',
   'DATA_ANALYSIS',
   'SECURITY_CTF',
+  'CHALLENGE_ANALYSIS',
+  'GENERAL_ASSISTANCE',
+  'NEEDS_CLARIFICATION',
   'OTHER',
 ] as const;
 
@@ -1732,6 +1737,8 @@ export interface ProjectFileTreeNode {
 
 export interface ProjectWorkspaceSummary {
   workspaceId: string;
+  platform?: 'builder';
+  rootPathLabel?: string;
   title: string;
   description: string;
   category: GeneralTaskCategory;
@@ -1963,9 +1970,28 @@ export interface OrchestratorArchitectureTelemetry {
   }>;
 }
 
+export type WorkspaceHandoffType = 'builder' | 'ctf' | 'assistant';
+
+export interface WorkspaceHandoff {
+  taskId: string;
+  workspaceId: string;
+  workspaceType: WorkspaceHandoffType;
+  projectId?: string;
+  challengeId?: string;
+  conversationId?: string;
+  route: string;
+  status: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
+  initialRequest: string;
+  matchedExisting?: boolean;
+  createdWorkspace?: boolean;
+  targetName?: string;
+}
+
 export interface PublicDualTaskResult {
   taskId: string;
   workspaceId: string;
+  platform?: PlatformTarget;
+  handoff?: WorkspaceHandoff;
   title: string;
   requestText: string;
   instructions?: string;
@@ -1981,12 +2007,21 @@ export interface PublicDualTaskResult {
   status: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
   analystDecision?: AnalystClassificationDecision;
   clarificationQuestion?: string;
+  clarificationCandidates?: Array<{
+    workspaceType: 'builder' | 'ctf';
+    workspaceId: string;
+    title: string;
+    reason: string;
+  }>;
   clarificationHistory: Array<{ question: string; answer: string; answeredAt: string }>;
   collaborationLog: CollaborationExchangeRecord[];
   specialists?: OrchestratorSpecialistTelemetry[];
   solveRunId?: string;
   solveResult?: PublicSolveResult;
   buildResult?: BuildProjectResult;
+  assistantResponse?: string;
+  assistantConversationId?: string;
+  acquisitionSummary?: CtfAcquisitionSummary;
   technicalDetails?: DualTaskTechnicalDetails;
   warnings: string[];
   summary: string;
@@ -2005,6 +2040,8 @@ export interface SubmitDualTaskRequest {
   allowDuplicate?: boolean;
   isIteration?: boolean;
   preferredStack?: string;
+  attachmentHints?: Array<{ name: string; sizeBytes?: number }>;
+  deferExecution?: boolean;
 }
 
 // ===== B345T 44 Assistant (Conversational AI Chatbot) =====
@@ -2106,3 +2143,175 @@ export type AssistantStreamEvent =
       message?: AssistantMessage;
     };
 
+// ===== DUAL-PLATFORM ARCHITECTURE CONTRACTS (BUILDER IDE + CTF CHALLENGE LAB) =====
+
+export type BuilderProjectTemplate = 'blank' | 'web' | 'react-vite' | 'node-api';
+
+export interface BuilderProjectRecord {
+  id: string;
+  ownerId: string;
+  platform: 'builder';
+  title: string;
+  description: string;
+  category: GeneralTaskCategory;
+  template: BuilderProjectTemplate;
+  techStack: string[];
+  buildStatus: BuildVerificationStatus;
+  lastTaskStatus?: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
+  latestTaskId?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BuilderFileEntry {
+  path: string;
+  name: string;
+  kind: 'file' | 'folder';
+  sizeBytes: number;
+  extension: string;
+  updatedAt: string;
+  children?: BuilderFileEntry[];
+}
+
+export interface BuilderSearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface BuilderDiagnosticItem {
+  path: string;
+  line: number;
+  column: number;
+  severity: 'error' | 'warning' | 'info';
+  source: string;
+  message: string;
+}
+
+export interface BuilderCommandResult {
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  status: 'passed' | 'failed' | 'blocked';
+  cwdLabel: string;
+  executedAt: string;
+  blockedReason?: string;
+}
+
+export interface BuilderCommandHistoryEntry {
+  id: string;
+  command: string;
+  exitCode: number;
+  status: 'passed' | 'failed' | 'blocked';
+  durationMs: number;
+  executedAt: string;
+}
+
+export interface BuilderGitStatus {
+  available: boolean;
+  initialized: boolean;
+  branch?: string;
+  changes: Array<{ status: string; path: string }>;
+  summary: string;
+}
+
+export interface BuilderEnvKeySummary {
+  file: string;
+  keys: Array<{ key: string; hasDefault: boolean }>;
+}
+
+export interface BuilderProjectMeta {
+  projectId: string;
+  rootPathLabel: string;
+  buildStatus: BuildVerificationStatus;
+  dependencies: {
+    hasPackageJson: boolean;
+    name?: string;
+    version?: string;
+    scripts: Record<string, string>;
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  envConfig: BuilderEnvKeySummary[];
+  git: BuilderGitStatus;
+  logs: Array<{ timestamp: string; level: 'info' | 'warn' | 'error'; message: string }>;
+  diagnosticsCount: { errors: number; warnings: number };
+  lastTestResult?: BuilderCommandResult;
+  lastBuildResult?: BuilderCommandResult;
+}
+
+export type CtfAcquisitionStatus =
+  | 'idle'
+  | 'acquiring'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'no_resources';
+
+export interface CtfAcquiredResource {
+  url: string;
+  fileName?: string;
+  fileId?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  status: 'downloaded' | 'skipped' | 'failed';
+  error?: string;
+  downloadedAt: string;
+}
+
+export interface CtfAcquisitionSummary {
+  challengeId: string;
+  status: CtfAcquisitionStatus;
+  detectedDownloadUrls: string[];
+  detectedResourcePages: string[];
+  detectedInstanceLinks: string[];
+  resources: CtfAcquiredResource[];
+  warnings: string[];
+  lastRunAt: string;
+}
+
+export interface CtfWorkspaceFileEntry {
+  path: string;
+  name: string;
+  kind: 'file' | 'folder';
+  sizeBytes: number;
+  extension: string;
+  updatedAt: string;
+  isAttachment: boolean;
+  fileId?: string;
+  sha256?: string;
+}
+
+export interface DualPlatformSubsystemStatus {
+  id: string;
+  name: string;
+  platform: 'shared' | 'builder' | 'ctf';
+  state: 'ready' | 'active' | 'degraded' | 'unconfigured' | 'offline';
+  summary: string;
+  configured?: boolean;
+  tested?: boolean;
+  available?: boolean;
+  lastCheckedAt?: string;
+  error?: string;
+  metrics: Array<{ label: string; value: string }>;
+}
+
+export interface DualPlatformSystemTelemetry {
+  checkedAt: string;
+  separationEnforced: boolean;
+  builderRootLabel: string;
+  ctfRootLabel: string;
+  subsystems: DualPlatformSubsystemStatus[];
+  counts: {
+    builderProjects: number;
+    builderRunningPreviews: number;
+    ctfChallenges: number;
+    ctfAcquiredResources: number;
+    totalTasks: number;
+    assistantConversations: number;
+  };
+}

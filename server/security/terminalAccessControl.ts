@@ -3,13 +3,15 @@ import type { IncomingMessage } from 'node:http';
 import type { NextFunction, Request, Response } from 'express';
 import type { Challenge } from '../../shared/types.js';
 
-const OWNER_ID_REGEX = /^[a-zA-Z0-9_-]{1,48}$/;
+import { adminAuth } from '../../src/lib/firebase-admin.ts';
+
+const OWNER_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const WS_TICKET_TTL_MS = 30_000;
 
 export interface TerminalAuthContext {
   authenticated: boolean;
   ownerId: string;
-  via: 'bearer-token' | 'scoped-token' | 'ws-ticket' | 'local-dev';
+  via: 'bearer-token' | 'scoped-token' | 'firebase-id-token' | 'ws-ticket' | 'local-dev';
 }
 
 export interface TerminalAccessConfig {
@@ -456,13 +458,36 @@ export class TerminalAccessController {
     }
 
     const auth = this.authenticateHeaders(req.headers);
-    if (!auth) {
-      res.status(401).json({ error: 'Unauthorized terminal API request.' });
+    if (auth) {
+      (req as Request & { terminalAuth?: TerminalAuthContext }).terminalAuth = auth;
+      next();
       return;
     }
 
-    (req as Request & { terminalAuth?: TerminalAuthContext }).terminalAuth = auth;
-    next();
+    const bearer = extractBearerToken(req.headers.authorization);
+    if (bearer && !bearer.startsWith('ptok.') && bearer.split('.').length === 3) {
+      void adminAuth
+        .verifyIdToken(bearer)
+        .then((decoded) => {
+          const cleanUid = sanitizeOwnerId(decoded.uid);
+          if (!cleanUid) {
+            res.status(401).json({ error: 'Unauthorized: Invalid user identifier.' });
+            return;
+          }
+          (req as Request & { terminalAuth?: TerminalAuthContext }).terminalAuth = {
+            authenticated: true,
+            ownerId: cleanUid,
+            via: 'firebase-id-token',
+          };
+          next();
+        })
+        .catch(() => {
+          res.status(401).json({ error: 'Unauthorized terminal API request.' });
+        });
+      return;
+    }
+
+    res.status(401).json({ error: 'Unauthorized terminal API request.' });
   };
 
   private getSigningSecretBuffer(): Buffer {

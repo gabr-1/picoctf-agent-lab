@@ -14,6 +14,7 @@ import type {
   SolutionExplanationReport,
   VerificationAssessment,
 } from '../../shared/types.js';
+import type { WorkspaceMetadataRepository } from '../interfaces/repositories.js';
 import {
   cleanupOrphanedTempFiles,
   readJsonArraySafe,
@@ -96,18 +97,24 @@ function isValidRecord(value: unknown): value is Stage5WorkspaceRecord {
 export class Stage5WorkspaceStore {
   private readonly dirPath: string;
   private readonly filePath: string;
+  private readonly metadataRepo?: WorkspaceMetadataRepository;
   private writeQueue: Promise<void> = Promise.resolve();
   private startupWarnings: string[] = [];
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options?: { metadataRepo?: WorkspaceMetadataRepository }) {
     this.dirPath = path.resolve(dataDir, 'stage5');
     this.filePath = path.join(this.dirPath, 'workspaces.json');
+    this.metadataRepo = options?.metadataRepo;
   }
 
   public async init(): Promise<void> {
+    this.startupWarnings = [];
+    if (this.metadataRepo) {
+      // Lazy pool rule: do NOT probe PostgreSQL during server startup.
+      return;
+    }
     await fs.mkdir(this.dirPath, { recursive: true });
     await cleanupOrphanedTempFiles(this.dirPath, 'workspaces.');
-    this.startupWarnings = [];
     await this.enqueueWrite(async () => {
       const { records, exists, corrupted, backupPath } = await this.readAllSafe();
       if (corrupted) {
@@ -134,6 +141,11 @@ export class Stage5WorkspaceStore {
     if (!SAFE_ID_REGEX.test(challengeId)) {
       throw new Error('Invalid challenge identifier.');
     }
+    if (this.metadataRepo) {
+      const scopeKey = `${ownerId}:${challengeId}`;
+      const row = await this.metadataRepo.get<Stage5WorkspaceRecord>('stage5-workspace', scopeKey);
+      return row?.payload ? structuredClone(row.payload) : createEmptyRecord(ownerId, challengeId);
+    }
     const { records } = await this.readAllSafe();
     const match = records.find(
       (r) => r.ownerId === ownerId && r.challengeId === challengeId
@@ -151,6 +163,32 @@ export class Stage5WorkspaceStore {
     }
 
     let saved: Stage5WorkspaceRecord = createEmptyRecord(ownerId, challengeId);
+
+    if (this.metadataRepo) {
+      const repo = this.metadataRepo;
+      const scopeKey = `${ownerId}:${challengeId}`;
+      await this.enqueueWrite(async () => {
+        const row = await repo.get<Stage5WorkspaceRecord>('stage5-workspace', scopeKey);
+        const existing = row?.payload
+          ? structuredClone(row.payload)
+          : createEmptyRecord(ownerId, challengeId);
+        const maybeNext = mutator(existing);
+        const next = maybeNext ?? existing;
+        next.ownerId = ownerId;
+        next.challengeId = challengeId;
+        next.updatedAt = new Date().toISOString();
+        await repo.upsert<Stage5WorkspaceRecord>({
+          platform: 'ctf',
+          metadataType: 'stage5-workspace',
+          scopeKey,
+          ownerId,
+          workspaceId: challengeId,
+          payload: next,
+        });
+        saved = structuredClone(next);
+      });
+      return saved;
+    }
 
     await this.enqueueWrite(async () => {
       const { records } = await this.readAllSafe();
@@ -180,6 +218,11 @@ export class Stage5WorkspaceStore {
 
   public async deleteRecord(ownerId: string, challengeId: string): Promise<void> {
     if (!SAFE_ID_REGEX.test(challengeId)) {
+      return;
+    }
+    if (this.metadataRepo) {
+      const scopeKey = `${ownerId}:${challengeId}`;
+      await this.metadataRepo.delete('stage5-workspace', scopeKey);
       return;
     }
     await this.enqueueWrite(async () => {

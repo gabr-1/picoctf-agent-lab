@@ -20,10 +20,13 @@ import { ChallengeIntelligenceService } from './server/services/ChallengeIntelli
 import { ChallengeInstanceDetectionService } from './server/services/ChallengeInstanceDetectionService.js';
 import { AnalystRouterService } from './server/services/AnalystRouterService.js';
 import { BuildAgentService } from './server/services/BuildAgentService.js';
+import { BuilderWorkspaceManager } from './server/services/BuilderWorkspaceManager.js';
 import { ChallengeSolveService } from './server/services/ChallengeSolveService.js';
+import { CtfWorkspaceManager } from './server/services/CtfWorkspaceManager.js';
 import { DualAgentOrchestratorService } from './server/services/DualAgentOrchestratorService.js';
 import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
+import { RemoteChallengeAccessService } from './server/services/RemoteChallengeAccessService.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
 import { OpenCodeRuntimeManager } from './server/services/OpenCodeRuntimeManager.js';
 import { OpenCodeService } from './server/services/OpenCodeService.js';
@@ -37,6 +40,7 @@ import { createProjectsRouter } from './server/routes/projectsRouter.js';
 import { createSolveRouter } from './server/routes/solveRouter.js';
 import { createTasksRouter } from './server/routes/tasksRouter.js';
 import { createVerificationRouter } from './server/routes/verificationRouter.js';
+import { createUsersRouter } from './server/routes/usersRouter.js';
 import { AssistantContextService } from './server/services/AssistantContextService.js';
 import { AssistantModelSelector } from './server/services/AssistantModelSelector.js';
 import { AssistantService } from './server/services/AssistantService.js';
@@ -44,6 +48,19 @@ import { AssistantConversationStore } from './server/storage/AssistantConversati
 import { JsonFileChallengeStore } from './server/storage/JsonFileChallengeStore.js';
 import { OpenCodeWorkspaceStore } from './server/storage/OpenCodeWorkspaceStore.js';
 import { Stage5WorkspaceStore } from './server/storage/Stage5WorkspaceStore.js';
+import { PostgresAgentRunStore } from './server/storage/postgres/PostgresAgentRunStore.ts';
+import { PostgresChallengeStore } from './server/storage/postgres/PostgresChallengeStore.ts';
+import { PostgresModelUsageStore } from './server/storage/postgres/PostgresModelUsageStore.ts';
+import {
+  PostgresAssistantConversationRepository,
+  PostgresProjectRepository,
+  PostgresSolveRunRepository,
+  PostgresTaskHistoryRepository,
+  PostgresUserRepository,
+  PostgresWorkspaceMetadataRepository,
+} from './server/storage/postgres/PostgresRepositories.ts';
+import type { ChallengeStore } from './server/interfaces/storage.js';
+import { closePool, hasPostgresConfig } from './src/db/index.ts';
 import { SandboxTerminalService } from './server/terminal/SandboxTerminalService.js';
 import { attachTerminalWebSocket } from './server/terminal/terminalWsGateway.js';
 
@@ -60,8 +77,30 @@ async function startServer(): Promise<void> {
   });
   const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || './data');
 
-  const store = new JsonFileChallengeStore(DATA_DIR);
+  const usePostgres = process.env.NODE_ENV !== 'test' && hasPostgresConfig();
+  const userRepo = usePostgres ? new PostgresUserRepository() : null;
+  const projectRepo = usePostgres ? new PostgresProjectRepository() : undefined;
+  const taskRepo = usePostgres ? new PostgresTaskHistoryRepository() : undefined;
+  const solveRepo = usePostgres ? new PostgresSolveRunRepository() : undefined;
+  const metadataRepo = usePostgres ? new PostgresWorkspaceMetadataRepository() : undefined;
+  const assistantRepo = usePostgres ? new PostgresAssistantConversationRepository() : undefined;
+
+  const store: ChallengeStore = usePostgres
+    ? new PostgresChallengeStore(DATA_DIR, { workspacesSubdir: 'challenges' })
+    : new JsonFileChallengeStore(DATA_DIR, { workspacesSubdir: 'challenges' });
   await store.init();
+
+  const builderManager = new BuilderWorkspaceManager(DATA_DIR, { projectRepo });
+  await builderManager.init();
+
+  const remoteAccessService = new RemoteChallengeAccessService();
+  const ctfManager = new CtfWorkspaceManager({
+    store,
+    dataDir: DATA_DIR,
+    remoteAccessService,
+    metadataRepo,
+  });
+  await ctfManager.init();
 
   const providerRegistry = new ProviderRegistry();
   providerRegistry.registerProvider(new OpenRouterProvider());
@@ -78,21 +117,25 @@ async function startServer(): Promise<void> {
 
   const accessController = new TerminalAccessController();
   const analysisService = new AgentAnalysisService(store, providerRegistry);
-  const workspacesRoot = path.join(DATA_DIR, 'workspaces');
-  const terminalService = new SandboxTerminalService(store, DATA_DIR, workspacesRoot, {
+  const ctfWorkspacesRoot = path.join(DATA_DIR, 'workspaces', 'challenges');
+  const terminalService = new SandboxTerminalService(store, DATA_DIR, ctfWorkspacesRoot, {
     authRequired: accessController.isAuthRequired(),
   });
   await terminalService.init();
 
-  const runManager = new AgentRunManager(DATA_DIR);
+  const runManager = (usePostgres
+    ? new PostgresAgentRunStore()
+    : new AgentRunManager(DATA_DIR)) as unknown as AgentRunManager;
   await runManager.init();
-  const usageLedger = new ModelUsageLedger(DATA_DIR);
+  const usageLedger = (usePostgres
+    ? new PostgresModelUsageStore()
+    : new ModelUsageLedger(DATA_DIR)) as unknown as ModelUsageLedger;
   await usageLedger.init();
 
-  const stage5Store = new Stage5WorkspaceStore(DATA_DIR);
+  const stage5Store = new Stage5WorkspaceStore(DATA_DIR, { metadataRepo });
   await stage5Store.init();
 
-  const openCodeStore = new OpenCodeWorkspaceStore(DATA_DIR);
+  const openCodeStore = new OpenCodeWorkspaceStore(DATA_DIR, { metadataRepo });
   await openCodeStore.init();
 
   const openCodeRuntimeManager = new OpenCodeRuntimeManager({
@@ -106,6 +149,7 @@ async function startServer(): Promise<void> {
     openCodeStore,
     stage5Store,
     runtimeManager: openCodeRuntimeManager,
+    builderManager,
   });
 
   if (process.env.NODE_ENV !== 'test') {
@@ -199,6 +243,7 @@ async function startServer(): Promise<void> {
     openCodeService,
     terminalService,
     providerRegistry,
+    solveRepo,
     dataDir: DATA_DIR,
   });
   await solveService.init();
@@ -216,41 +261,23 @@ async function startServer(): Promise<void> {
     openCodeService,
     terminalService,
     usageLedger,
+    builderManager,
   });
 
-  const previewService = new ProjectPreviewService(store);
+  const previewService = new ProjectPreviewService(store, { builderManager });
 
-  const dualOrchestrator = new DualAgentOrchestratorService({
-    store,
-    analystRouter,
-    buildAgent,
-    solveService,
-    providerRegistry,
-    terminalService,
-    previewService,
-    dataDir: DATA_DIR,
-  });
-  await dualOrchestrator.init();
-
-  app.use(
-    '/api/challenges',
-    createChallengesRouter(store, accessController, {
-      stage5Store,
-      runManager,
-      usageLedger,
-      terminalService,
-      openCodeStore,
-      detectionService,
-      solveService,
-    })
-  );
-  const assistantStore = new AssistantConversationStore(DATA_DIR);
+  const assistantStore = new AssistantConversationStore(DATA_DIR, { repo: assistantRepo });
   await assistantStore.init();
   const assistantModelSelector = new AssistantModelSelector(providerRegistry, process.env);
+
+  const dualOrchestratorRef: { current?: DualAgentOrchestratorService } = {};
+
   const assistantContextService = new AssistantContextService({
     store,
     registry: providerRegistry,
-    dualOrchestrator,
+    get dualOrchestrator() {
+      return dualOrchestratorRef.current;
+    },
     openCodeService,
     openCodeRuntimeManager,
     terminalService,
@@ -264,6 +291,39 @@ async function startServer(): Promise<void> {
     usageLedger,
   });
 
+  const dualOrchestrator = new DualAgentOrchestratorService({
+    store,
+    analystRouter,
+    buildAgent,
+    solveService,
+    providerRegistry,
+    terminalService,
+    previewService,
+    builderManager,
+    ctfManager,
+    assistantService,
+    taskRepo,
+    dataDir: DATA_DIR,
+  });
+  dualOrchestratorRef.current = dualOrchestrator;
+  await dualOrchestrator.init();
+
+  app.use('/api/users', createUsersRouter(userRepo));
+
+  app.use(
+    '/api/challenges',
+    createChallengesRouter(store, accessController, {
+      stage5Store,
+      runManager,
+      usageLedger,
+      terminalService,
+      openCodeStore,
+      detectionService,
+      solveService,
+      ctfManager,
+    })
+  );
+
   app.use(
     '/api/assistant',
     createAssistantRouter(assistantService, assistantModelSelector, accessController, {
@@ -271,7 +331,12 @@ async function startServer(): Promise<void> {
       env: process.env,
     })
   );
-  app.use('/api/projects', createProjectsRouter(dualOrchestrator, previewService, accessController));
+  app.use(
+    '/api/projects',
+    createProjectsRouter(dualOrchestrator, previewService, accessController, {
+      builderManager,
+    })
+  );
   app.use('/api/tasks', createTasksRouter(dualOrchestrator, accessController));
   app.use('/api/solve', createSolveRouter(solveService, accessController));
   app.use('/api/models', createModelsRouter(providerRegistry, accessController, { rootDir: __dirname }));
@@ -324,6 +389,7 @@ async function startServer(): Promise<void> {
       openCodeRuntimeManager.shutdown(),
       previewService.shutdownAll(),
       terminalService.shutdown(),
+      closePool(),
     ]).finally(() => {
       httpServer.close(() => process.exit(0));
     });
@@ -333,7 +399,7 @@ async function startServer(): Promise<void> {
 
   httpServer.listen(PORT, HOST, () => {
     console.log(
-      `B345T 44 server running on http://${HOST}:${PORT} (terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
+      `B345T 44 server running on http://${HOST}:${PORT} (persistence=${store.driverName}, terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
     );
   });
 }

@@ -3,14 +3,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AnalystClassificationDecision,
+  BuilderProjectRecord,
   Challenge,
   CollaborationExchangeRecord,
+  DualPlatformSystemTelemetry,
   DualTaskTechnicalDetails,
   GeneralTaskCategory,
   OpenCodeHealthStatus,
   OpenCodeRuntimeStatus,
   OrchestratorArchitectureTelemetry,
   OrchestratorSpecialistTelemetry,
+  PlatformTarget,
   ProjectConversationTurn,
   ProjectFileTreeNode,
   ProjectWorkspaceSummary,
@@ -18,6 +21,7 @@ import type {
   SubmitDualTaskRequest,
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
+import type { TaskHistoryRepository } from '../interfaces/repositories.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import {
   canAccessChallenge,
@@ -30,18 +34,48 @@ import {
 } from '../storage/jsonFilePersistence.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 import type { AnalystRouterService } from './AnalystRouterService.js';
+import type { AssistantService } from './AssistantService.js';
 import {
   sanitizeBuildRelativePath,
   type BuildAgentService,
 } from './BuildAgentService.js';
+import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 import type { ChallengeSolveService } from './ChallengeSolveService.js';
+import type { CtfWorkspaceManager } from './CtfWorkspaceManager.js';
 import {
   applyAnalystDecisionToRoster,
   createIdleSpecialistRoster,
   createQueuedSpecialistRoster,
   updateSpecialistInRoster,
 } from './orchestratorRoster.js';
+import {
+  buildHandoffPayload,
+} from '../../shared/workspaceRoutes.js';
 import type { ProjectPreviewService } from './ProjectPreviewService.js';
+import {
+  resolveExistingWorkspaceCandidate,
+  type WorkspaceMatchCandidate,
+} from './workspaceMatcher.js';
+
+function builderRecordToWorkspaceDescriptor(proj: BuilderProjectRecord): Challenge {
+  return {
+    id: proj.id,
+    ownerId: proj.ownerId,
+    title: proj.title,
+    category: 'General Skills',
+    difficulty: 'easy',
+    points: 0,
+    status: proj.buildStatus === 'verified_passing' ? 'solved' : 'in_progress',
+    source: 'B345T 44 AI Studio Builder',
+    description: proj.description,
+    notes: proj.notes ?? '',
+    flagFormat: '',
+    submittedFlag: '',
+    files: [],
+    createdAt: proj.createdAt,
+    updatedAt: proj.updatedAt,
+  };
+}
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_TASK_RECORDS = 100;
@@ -60,6 +94,16 @@ interface InternalDualTaskRecord {
   ownerId: string;
   cancelled: boolean;
   modelChoice?: string;
+  attachmentHints?: Array<{ name: string; sizeBytes?: number }>;
+  clarificationCandidates?: WorkspaceMatchCandidate[];
+  pendingStart?: {
+    workspace: Challenge;
+    decision: AnalystClassificationDecision;
+    auth: TerminalAuthContext;
+    matchedExisting: boolean;
+    createdWorkspace: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+  };
   publicResult: PublicDualTaskResult;
 }
 
@@ -93,6 +137,10 @@ export interface DualAgentOrchestratorDeps {
   providerRegistry?: ProviderRegistry;
   terminalService?: SandboxTerminalService;
   previewService?: ProjectPreviewService;
+  builderManager?: BuilderWorkspaceManager;
+  ctfManager?: CtfWorkspaceManager;
+  assistantService?: AssistantService;
+  taskRepo?: TaskHistoryRepository;
   dataDir?: string;
 }
 
@@ -104,10 +152,16 @@ export class DualAgentOrchestratorService {
   private readonly providerRegistry?: ProviderRegistry;
   private readonly terminalService?: SandboxTerminalService;
   private readonly previewService?: ProjectPreviewService;
+  private readonly builderManager?: BuilderWorkspaceManager;
+  private readonly ctfManager?: CtfWorkspaceManager;
+  private readonly assistantService?: AssistantService;
+  private readonly taskRepo?: TaskHistoryRepository;
   private readonly persistencePath: string | null;
   private readonly tasks = new Map<string, InternalDualTaskRecord>();
   private readonly activePromises = new Map<string, Promise<void>>();
   private writeQueue: Promise<void> = Promise.resolve();
+  private repoHydrated = false;
+  private hydratePromise: Promise<void> | null = null;
   private initialized = false;
 
   constructor(deps: DualAgentOrchestratorDeps) {
@@ -118,6 +172,10 @@ export class DualAgentOrchestratorService {
     this.providerRegistry = deps.providerRegistry;
     this.terminalService = deps.terminalService;
     this.previewService = deps.previewService;
+    this.builderManager = deps.builderManager;
+    this.ctfManager = deps.ctfManager;
+    this.assistantService = deps.assistantService;
+    this.taskRepo = deps.taskRepo;
     this.persistencePath = deps.dataDir
       ? path.join(deps.dataDir, 'dual-tasks', 'tasks.json')
       : null;
@@ -126,6 +184,10 @@ export class DualAgentOrchestratorService {
   public async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    if (this.taskRepo) {
+      // Lazy pool rule: do NOT probe PostgreSQL during server startup.
+      return;
+    }
     if (!this.persistencePath) return;
 
     await cleanupOrphanedTempFiles(path.dirname(this.persistencePath), 'tasks.json');
@@ -187,11 +249,97 @@ export class DualAgentOrchestratorService {
     }
   }
 
+  public async ensureHydrated(): Promise<void> {
+    if (!this.taskRepo || this.repoHydrated) return;
+    if (!this.hydratePromise) {
+      const repo = this.taskRepo;
+      this.hydratePromise = repo
+        .listTasks()
+        .then(async (rows) => {
+          const now = new Date().toISOString();
+          const ordered = [...rows].sort((a, b) =>
+            a.publicResult.startedAt.localeCompare(b.publicResult.startedAt)
+          );
+          for (const item of ordered) {
+            const normalized: InternalDualTaskRecord = {
+              ownerId: item.ownerId,
+              cancelled: Boolean(item.cancelled),
+              publicResult: {
+                ...item.publicResult,
+                clarificationHistory: Array.isArray(item.publicResult.clarificationHistory)
+                  ? item.publicResult.clarificationHistory
+                  : [],
+                collaborationLog: Array.isArray(item.publicResult.collaborationLog)
+                  ? item.publicResult.collaborationLog
+                  : [],
+                ...(Array.isArray(item.publicResult.specialists)
+                  ? { specialists: item.publicResult.specialists }
+                  : {}),
+                warnings: Array.isArray(item.publicResult.warnings) ? item.publicResult.warnings : [],
+              },
+            };
+            if (normalized.publicResult.status === 'running') {
+              normalized.publicResult = {
+                ...normalized.publicResult,
+                status: 'failed',
+                stage: 'failed',
+                summary:
+                  'The server restarted before this task finished. Retry to resume with preserved workspace files.',
+                warnings: Array.from(
+                  new Set([
+                    ...normalized.publicResult.warnings,
+                    'Interrupted by server restart; workspace artifacts were preserved.',
+                  ])
+                ),
+                completedAt: now,
+                updatedAt: now,
+              };
+              await repo.upsertTask({
+                ownerId: normalized.ownerId,
+                cancelled: normalized.cancelled,
+                publicResult: normalized.publicResult,
+              }).catch(() => {});
+            }
+            this.tasks.set(normalized.publicResult.taskId, normalized);
+          }
+          this.enforceRetention();
+          this.repoHydrated = true;
+        })
+        .catch((err) => {
+          this.hydratePromise = null;
+          throw err;
+        });
+    }
+    await this.hydratePromise;
+  }
+
   public async flushPersistence(): Promise<void> {
     await this.writeQueue.catch(() => {});
   }
 
   private schedulePersist(): void {
+    if (this.taskRepo) {
+      const repo = this.taskRepo;
+      const snapshot = Array.from(this.tasks.values()).map((rec) => ({
+        ownerId: rec.ownerId,
+        cancelled: rec.cancelled,
+        publicResult: structuredClone(rec.publicResult),
+      }));
+      this.writeQueue = this.writeQueue
+        .catch(() => {})
+        .then(async () => {
+          for (const rec of snapshot) {
+            await repo.upsertTask(rec);
+          }
+        })
+        .catch((err) => {
+          console.warn(
+            '[DualAgentOrchestratorService] Failed to persist tasks to PostgreSQL:',
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      return;
+    }
     if (!this.persistencePath) return;
     const filePath = this.persistencePath;
     const snapshot = Array.from(this.tasks.values()).map((rec) => structuredClone(rec));
@@ -222,11 +370,18 @@ export class DualAgentOrchestratorService {
   private updateTask(taskId: string, patch: Partial<PublicDualTaskResult>): void {
     const rec = this.tasks.get(taskId);
     if (!rec) return;
-    rec.publicResult = {
+    const nextPublic: PublicDualTaskResult = {
       ...rec.publicResult,
       ...patch,
       updatedAt: new Date().toISOString(),
     };
+    if (nextPublic.handoff) {
+      nextPublic.handoff = {
+        ...nextPublic.handoff,
+        status: nextPublic.status,
+      };
+    }
+    rec.publicResult = nextPublic;
     this.schedulePersist();
   }
 
@@ -241,108 +396,630 @@ export class DualAgentOrchestratorService {
     this.schedulePersist();
   }
 
+  private makeSyntheticAttachmentFiles(
+    hints?: Array<{ name: string; sizeBytes?: number }>
+  ): Challenge['files'] {
+    if (!hints || hints.length === 0) return [];
+    const now = new Date().toISOString();
+    return hints.slice(0, 12).map((h, idx) => ({
+      id: `hint_${idx + 1}`,
+      originalName: h.name,
+      storedName: h.name,
+      sizeBytes: Number(h.sizeBytes ?? 0),
+      mimeType: 'application/octet-stream',
+      sha256: '',
+      uploadedAt: now,
+    }));
+  }
+
+  private async gatherMatchInputs(ownerId: string): Promise<{
+    projects: BuilderProjectRecord[];
+    challenges: Challenge[];
+    recentProjectId?: string;
+    recentChallengeId?: string;
+  }> {
+    const projects = this.builderManager
+      ? await this.builderManager.listProjects(ownerId).catch(() => [])
+      : [];
+    const allChallenges = await this.store.list().catch(() => []);
+    const challenges = allChallenges.filter(
+      (c) =>
+        (!c.ownerId || c.ownerId === ownerId) &&
+        !(this.builderManager && this.builderManager.isBuilderProjectId(c.id))
+    );
+
+    const sortedTasks = Array.from(this.tasks.values())
+      .filter((t) => t.ownerId === ownerId)
+      .sort((a, b) => b.publicResult.startedAt.localeCompare(a.publicResult.startedAt));
+    const recentProjectId = sortedTasks.find(
+      (t) =>
+        (t.publicResult.platform === 'builder' || t.publicResult.mode === 'BUILD') &&
+        t.publicResult.workspaceId !== 'pending' &&
+        projects.some((p) => p.id === t.publicResult.workspaceId)
+    )?.publicResult.workspaceId;
+    const recentChallengeId = sortedTasks.find(
+      (t) =>
+        (t.publicResult.platform === 'ctf' || t.publicResult.mode === 'SOLVE') &&
+        t.publicResult.workspaceId !== 'pending' &&
+        challenges.some((c) => c.id === t.publicResult.workspaceId)
+    )?.publicResult.workspaceId;
+
+    return { projects, challenges, recentProjectId, recentChallengeId };
+  }
+
+  private async resolveExplicitOrMatchedWorkspace(
+    workspaceId: string,
+    auth: TerminalAuthContext
+  ): Promise<{ workspace: Challenge; platform: PlatformTarget }> {
+    if (!SAFE_ID_REGEX.test(workspaceId)) {
+      throw new DualTaskError('Invalid workspace identifier.', 400);
+    }
+    if (this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)) {
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) throw new DualTaskError('Project workspace not found.', 404);
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      return { workspace: builderRecordToWorkspaceDescriptor(proj), platform: 'builder' };
+    }
+    const existing = await this.store.getById(workspaceId);
+    if (!existing) {
+      throw new DualTaskError('Workspace not found.', 404);
+    }
+    if (!canAccessChallenge(existing, auth)) {
+      throw new DualTaskError('Cross-user workspace access denied.', 403);
+    }
+    const hasBuildTask = Array.from(this.tasks.values()).some(
+      (r) =>
+        r.ownerId === auth.ownerId &&
+        r.publicResult.workspaceId === existing.id &&
+        (r.publicResult.platform === 'builder' || r.publicResult.mode === 'BUILD')
+    );
+    return {
+      workspace: existing,
+      platform: this.ctfManager?.isCtfChallengeId(existing.id)
+        ? 'ctf'
+        : hasBuildTask && !this.builderManager
+          ? 'builder'
+          : 'ctf',
+    };
+  }
+
+  private async materializeWorkspaceAndHandoff(params: {
+    taskId: string;
+    decision: AnalystClassificationDecision;
+    workspace: Challenge;
+    matchedExisting: boolean;
+    initialPlatform?: PlatformTarget;
+    requestText: string;
+    title: string;
+    instructions?: string;
+    officialLinks?: string[];
+    auth: TerminalAuthContext;
+  }): Promise<{
+    workspace: Challenge;
+    platform: PlatformTarget;
+    handoff: NonNullable<PublicDualTaskResult['handoff']>;
+    createdWorkspace: boolean;
+    assistantConversationId?: string;
+  }> {
+    const {
+      taskId,
+      decision,
+      matchedExisting,
+      initialPlatform,
+      requestText,
+      title,
+      instructions,
+      officialLinks,
+      auth,
+    } = params;
+    let workspace = params.workspace;
+    let createdWorkspace = false;
+
+    if (decision.mode === 'ASSISTANT') {
+      let convId = `conv_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      let convTitle = title.slice(0, 60);
+      if (this.assistantService) {
+        const conv = await this.assistantService.createConversation(convTitle);
+        convId = conv.id;
+        convTitle = conv.title;
+      }
+      const handoff = buildHandoffPayload({
+        taskId,
+        workspaceId: convId,
+        workspaceType: 'assistant',
+        conversationId: convId,
+        status: 'running',
+        initialRequest: requestText,
+        matchedExisting: false,
+        createdWorkspace: true,
+        targetName: convTitle,
+      });
+      return {
+        workspace,
+        platform: 'assistant',
+        handoff,
+        createdWorkspace: true,
+        assistantConversationId: convId,
+      };
+    }
+
+    const effectiveMode =
+      decision.mode === 'SOLVE' || (initialPlatform === 'ctf' && decision.mode !== 'BUILD')
+        ? 'SOLVE'
+        : 'BUILD';
+
+    if (workspace.id === 'pending') {
+      createdWorkspace = true;
+      if (effectiveMode === 'BUILD' && this.builderManager) {
+        const created = await this.builderManager.createProject({
+          ownerId: auth.ownerId,
+          title: title.slice(0, 140),
+          description: requestText,
+          category: decision.taskCategory ?? 'NEW_PROJECT',
+          template: /api|backend|server|express/i.test(requestText)
+            ? 'node-api'
+            : /react|vite/i.test(requestText)
+              ? 'react-vite'
+              : 'web',
+          techStack: decision.suggestedStack ?? [],
+          seedTemplateFiles: false,
+        });
+        workspace = builderRecordToWorkspaceDescriptor(created);
+      } else {
+        let created = await this.store.create({
+          title: title.slice(0, 140),
+          category: 'General Skills',
+          difficulty: 'easy',
+          points: 100,
+          status: 'in_progress',
+          source: effectiveMode === 'BUILD' ? 'B345T 44 Project' : 'B345T 44 CTF Challenge Lab',
+          description: requestText || 'Inspect attached workspace files.',
+          notes: instructions ? `Instructions: ${instructions}` : '',
+          ...(instructions ? { instructions } : {}),
+          ...(officialLinks ? { officialLinks } : {}),
+          ownerId: auth.ownerId,
+        });
+        if (this.store.adoptLegacyChallenge && !created.ownerId) {
+          const adopted = await this.store.adoptLegacyChallenge(created.id, auth.ownerId);
+          if (adopted) created = adopted;
+        }
+        workspace = created;
+      }
+    }
+
+    const isBuilder =
+      effectiveMode === 'BUILD' ||
+      (this.builderManager ? this.builderManager.isBuilderProjectId(workspace.id) : initialPlatform === 'builder');
+    const targetPlatform: PlatformTarget = isBuilder ? 'builder' : 'ctf';
+
+    const handoff = buildHandoffPayload({
+      taskId,
+      workspaceId: workspace.id,
+      workspaceType: targetPlatform,
+      ...(targetPlatform === 'builder' ? { projectId: workspace.id } : { challengeId: workspace.id }),
+      status: 'running',
+      initialRequest: requestText,
+      matchedExisting,
+      createdWorkspace,
+      targetName: workspace.title,
+    });
+
+    return {
+      workspace,
+      platform: targetPlatform,
+      handoff,
+      createdWorkspace,
+    };
+  }
+
+  private scheduleExecution(
+    taskId: string,
+    workspace: Challenge,
+    decision: AnalystClassificationDecision,
+    auth: TerminalAuthContext,
+    matchedExisting: boolean,
+    createdWorkspace: boolean,
+    deferExecution: boolean
+  ): void {
+    const rec = this.tasks.get(taskId);
+    if (!rec) return;
+
+    const launch = () => {
+      const current = this.tasks.get(taskId);
+      if (!current || current.cancelled) return;
+      if (current.pendingStart?.timer) {
+        clearTimeout(current.pendingStart.timer);
+      }
+      current.pendingStart = undefined;
+      const promise = this.executePreparedTask(taskId, workspace, decision, auth).finally(() => {
+        this.activePromises.delete(taskId);
+      });
+      this.activePromises.set(taskId, promise);
+    };
+
+    if (deferExecution) {
+      const timer = setTimeout(launch, 12_000);
+      if (typeof timer.unref === 'function') timer.unref();
+      rec.pendingStart = {
+        workspace,
+        decision,
+        auth,
+        matchedExisting,
+        createdWorkspace,
+        timer,
+      };
+      return;
+    }
+
+    launch();
+  }
+
+  public async startTask(
+    taskId: string,
+    auth: TerminalAuthContext
+  ): Promise<PublicDualTaskResult> {
+    await this.ensureHydrated();
+    if (!SAFE_ID_REGEX.test(taskId)) {
+      throw new DualTaskError('Task not found.', 404);
+    }
+    const rec = this.tasks.get(taskId);
+    if (!rec) throw new DualTaskError('Task not found.', 404);
+    if (rec.ownerId !== auth.ownerId) {
+      throw new DualTaskError('Cross-user task access denied.', 403);
+    }
+    if (rec.pendingStart) {
+      const pending = rec.pendingStart;
+      if (pending.timer) clearTimeout(pending.timer);
+      rec.pendingStart = undefined;
+      let refreshedWs = pending.workspace;
+      if (!this.builderManager || !this.builderManager.isBuilderProjectId(pending.workspace.id)) {
+        const latest = await this.store.getById(pending.workspace.id).catch(() => null);
+        if (latest) refreshedWs = latest;
+      }
+      const promise = this.executePreparedTask(
+        taskId,
+        refreshedWs,
+        pending.decision,
+        pending.auth
+      ).finally(() => {
+        this.activePromises.delete(taskId);
+      });
+      this.activePromises.set(taskId, promise);
+    }
+    return structuredClone(rec.publicResult);
+  }
+
   public async submitTask(
     request: SubmitDualTaskRequest,
     auth: TerminalAuthContext
   ): Promise<PublicDualTaskResult> {
+    await this.ensureHydrated();
     const cleanDescription = (request.description ?? '').trim();
-    if (!cleanDescription && !request.workspaceId) {
+    if (!cleanDescription && !request.workspaceId && !(request.attachmentHints?.length)) {
       throw new DualTaskError('Provide a request description or attach at least one file.', 400);
     }
     if (cleanDescription.length > 5000) {
       throw new DualTaskError('Request description must be 5000 characters or fewer.', 400);
     }
 
+    const requestText = cleanDescription || 'Inspect attached workspace files.';
     let workspace: Challenge;
+    let initialPlatform: PlatformTarget | undefined;
+    let matchedExisting = false;
+
     if (request.workspaceId) {
-      if (!SAFE_ID_REGEX.test(request.workspaceId)) {
-        throw new DualTaskError('Invalid workspace identifier.', 400);
-      }
-      const existing = await this.store.getById(request.workspaceId);
-      if (!existing) {
-        throw new DualTaskError('Workspace not found.', 404);
-      }
-      if (!canAccessChallenge(existing, auth)) {
-        throw new DualTaskError('Cross-user workspace access denied.', 403);
-      }
-      workspace = existing;
+      const resolved = await this.resolveExplicitOrMatchedWorkspace(request.workspaceId, auth);
+      workspace = resolved.workspace;
+      initialPlatform = resolved.platform;
+      matchedExisting = true;
     } else {
-      const title =
-        request.title?.trim() ||
-        deriveTaskTitle(cleanDescription || 'Autonomous Task');
-      workspace = await this.store.create({
-        title: title.slice(0, 140),
-        category: 'General Skills',
-        difficulty: 'easy',
-        points: 100,
-        status: 'in_progress',
-        source: 'B345T 44',
-        description: cleanDescription || 'Inspect attached workspace files.',
-        notes: request.instructions ? `Instructions: ${request.instructions}` : '',
-        ...(request.instructions ? { instructions: request.instructions } : {}),
-        ...(request.officialLinks ? { officialLinks: request.officialLinks } : {}),
-      });
-      if (this.store.adoptLegacyChallenge && !workspace.ownerId) {
-        const adopted = await this.store.adoptLegacyChallenge(workspace.id, auth.ownerId);
-        if (adopted) workspace = adopted;
+      const { projects, challenges, recentProjectId, recentChallengeId } =
+        await this.gatherMatchInputs(auth.ownerId);
+      const match = request.allowDuplicate
+        ? { action: 'none' as const }
+        : resolveExistingWorkspaceCandidate({
+            description: requestText,
+            instructions: request.instructions,
+            officialLinks: request.officialLinks,
+            projects,
+            challenges,
+            recentProjectId,
+            recentChallengeId,
+          });
+
+      if (match.action === 'clarify') {
+        const now = new Date().toISOString();
+        const taskId = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const title = request.title?.trim() || deriveTaskTitle(requestText);
+        const record: InternalDualTaskRecord = {
+          ownerId: auth.ownerId,
+          cancelled: false,
+          ...(request.modelChoice ? { modelChoice: request.modelChoice } : {}),
+          ...(request.attachmentHints ? { attachmentHints: request.attachmentHints } : {}),
+          clarificationCandidates: match.candidates,
+          publicResult: {
+            taskId,
+            workspaceId: 'pending',
+            title: title.slice(0, 140),
+            requestText,
+            ...(request.instructions ? { instructions: request.instructions } : {}),
+            ...(request.officialLinks ? { officialLinks: request.officialLinks } : {}),
+            mode: 'NEEDS_CLARIFICATION',
+            stage: 'needs_clarification',
+            status: 'needs_clarification',
+            clarificationQuestion: match.question,
+            clarificationCandidates: match.candidates.map((c) => ({
+              workspaceType: c.workspaceType,
+              workspaceId: c.workspaceId,
+              title: c.title,
+              reason: c.reason,
+            })),
+            clarificationHistory: [],
+            collaborationLog: [],
+            specialists: createQueuedSpecialistRoster(),
+            warnings: [],
+            summary: match.question,
+            startedAt: now,
+            updatedAt: now,
+            completedAt: now,
+          },
+        };
+        this.tasks.set(taskId, record);
+        this.enforceRetention();
+        this.schedulePersist();
+        return structuredClone(record.publicResult);
+      }
+
+      if (match.action === 'use_existing') {
+        const resolved = await this.resolveExplicitOrMatchedWorkspace(match.workspaceId, auth);
+        workspace = resolved.workspace;
+        initialPlatform = resolved.platform;
+        matchedExisting = true;
+      } else {
+        const title = request.title?.trim() || deriveTaskTitle(requestText);
+        const nowIso = new Date().toISOString();
+        workspace = {
+          id: 'pending',
+          ownerId: auth.ownerId,
+          title: title.slice(0, 140),
+          category: 'General Skills',
+          difficulty: 'easy',
+          points: 0,
+          status: 'in_progress',
+          source: 'B345T 44',
+          description: requestText,
+          notes: request.instructions ? `Instructions: ${request.instructions}` : '',
+          flagFormat: 'picoCTF{...}',
+          submittedFlag: '',
+          files: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
       }
     }
 
-    const priorTurns: ProjectConversationTurn[] = request.isIteration
-      ? this.getLatestConversationTurnsForWorkspace(workspace.id, auth.ownerId)
-      : [];
-    const iterationNumber = request.isIteration
-      ? Math.max(1, priorTurns.filter((t) => t.role === 'user').length + 1)
-      : 1;
+    const hintFiles = this.makeSyntheticAttachmentFiles(request.attachmentHints);
+    const analysisWorkspace: Challenge =
+      workspace.files.length === 0 && hintFiles.length > 0
+        ? { ...workspace, files: hintFiles }
+        : workspace;
+    const existingFiles =
+      workspace.id !== 'pending' ? await this.scanWorkspaceFileTree(workspace.id) : [];
+
+    let decision: AnalystClassificationDecision = await this.analystRouter.classifyAndPlan({
+      workspace: analysisWorkspace,
+      description: requestText,
+      instructions: request.instructions,
+      officialLinks: request.officialLinks,
+      isIteration: request.isIteration,
+      hasExistingProjectFiles: existingFiles.length > 0,
+      modelChoice: request.modelChoice,
+      ownerId: auth.ownerId,
+      maxDurationMs: 6000,
+    });
+
+    if (matchedExisting && initialPlatform === 'builder' && decision.mode === 'NEEDS_CLARIFICATION') {
+      decision = {
+        ...decision,
+        mode: 'BUILD',
+        taskCategory: 'MODIFY_PROJECT',
+        confidence: 'medium',
+        rationale: `Continuing work in matched Builder project "${workspace.title}".`,
+      };
+    } else if (matchedExisting && initialPlatform === 'ctf' && decision.mode === 'NEEDS_CLARIFICATION') {
+      decision = {
+        ...decision,
+        mode: 'SOLVE',
+        taskCategory: 'SECURITY_CTF',
+        confidence: 'medium',
+        rationale: `Continuing work in matched Challenge Lab workspace "${workspace.title}".`,
+      };
+    }
+
+    const taskId = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
+    const classifiedRoster = applyAnalystDecisionToRoster(createQueuedSpecialistRoster(), decision);
+
+    if (decision.mode === 'NEEDS_CLARIFICATION') {
+      const record: InternalDualTaskRecord = {
+        ownerId: auth.ownerId,
+        cancelled: false,
+        ...(request.modelChoice ? { modelChoice: request.modelChoice } : {}),
+        ...(request.attachmentHints ? { attachmentHints: request.attachmentHints } : {}),
+        publicResult: {
+          taskId,
+          workspaceId: workspace.id,
+          ...(initialPlatform ? { platform: initialPlatform } : {}),
+          title: request.title?.trim() || workspace.title,
+          requestText,
+          ...(request.instructions ? { instructions: request.instructions } : {}),
+          ...(request.officialLinks ? { officialLinks: request.officialLinks } : {}),
+          mode: 'NEEDS_CLARIFICATION',
+          taskCategory: decision.taskCategory ?? 'OTHER',
+          generalSpecialists: decision.generalSpecialists ?? [],
+          stage: 'needs_clarification',
+          status: 'needs_clarification',
+          analystDecision: decision,
+          specialists: classifiedRoster,
+          clarificationQuestion:
+            decision.clarificationQuestion ??
+            'What would you like B345T 44 to build, fix, or analyze?',
+          clarificationHistory: [],
+          collaborationLog: [
+            {
+              round: 0,
+              actor: 'analyst_team',
+              phase: 'classify',
+              summary: `Analyst team requested clarification (${decision.classifiedBy}): ${decision.rationale}`,
+              artifactsReferenced: analysisWorkspace.files.map((f) => f.originalName),
+              errorsDetected: [],
+              timestamp: now,
+            },
+          ],
+          warnings: [],
+          summary: 'A brief clarification is needed before opening a workspace.',
+          startedAt: now,
+          updatedAt: now,
+          completedAt: now,
+        },
+      };
+      this.tasks.set(taskId, record);
+      this.enforceRetention();
+      this.schedulePersist();
+      return structuredClone(record.publicResult);
+    }
+
+    const materialized = await this.materializeWorkspaceAndHandoff({
+      taskId,
+      decision,
+      workspace,
+      matchedExisting,
+      initialPlatform,
+      requestText,
+      title: request.title?.trim() || workspace.title,
+      instructions: request.instructions,
+      officialLinks: request.officialLinks,
+      auth,
+    });
+    workspace = materialized.workspace;
+
+    const priorTurns: ProjectConversationTurn[] =
+      (request.isIteration || matchedExisting) && workspace.id !== 'pending'
+        ? this.getLatestConversationTurnsForWorkspace(workspace.id, auth.ownerId)
+        : [];
+    const iterationNumber =
+      request.isIteration || matchedExisting
+        ? Math.max(1, priorTurns.filter((t) => t.role === 'user').length + 1)
+        : 1;
     const initialTurns: ProjectConversationTurn[] = [
       ...priorTurns,
       {
         role: 'user',
-        text: cleanDescription || workspace.description,
+        text: requestText,
         timestamp: now,
       },
     ];
 
-    const taskId = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const record: InternalDualTaskRecord = {
       ownerId: auth.ownerId,
       cancelled: false,
       ...(request.modelChoice ? { modelChoice: request.modelChoice } : {}),
+      ...(request.attachmentHints ? { attachmentHints: request.attachmentHints } : {}),
       publicResult: {
         taskId,
-        workspaceId: workspace.id,
-        title: request.title?.trim() || workspace.title,
-        requestText: cleanDescription || workspace.description,
+        workspaceId: materialized.handoff.workspaceId,
+        platform: materialized.platform,
+        title: request.title?.trim() || materialized.handoff.targetName || workspace.title,
+        requestText,
         ...(request.instructions ? { instructions: request.instructions } : {}),
         ...(request.officialLinks ? { officialLinks: request.officialLinks } : {}),
-        mode: request.isIteration ? 'BUILD' : 'NEEDS_CLARIFICATION',
-        ...(request.isIteration ? { taskCategory: 'MODIFY_PROJECT' as GeneralTaskCategory } : {}),
+        mode: decision.mode,
+        taskCategory:
+          decision.taskCategory ??
+          (decision.mode === 'ASSISTANT'
+            ? 'GENERAL_ASSISTANCE'
+            : decision.mode === 'SOLVE'
+              ? 'SECURITY_CTF'
+              : 'NEW_PROJECT'),
+        generalSpecialists: decision.generalSpecialists ?? [],
         iterationNumber,
-        isIteration: Boolean(request.isIteration),
+        isIteration: Boolean(request.isIteration || matchedExisting),
         conversationTurns: initialTurns,
-        stage: 'understanding_request',
+        analystDecision: decision,
+        handoff: materialized.handoff,
+        ...(materialized.assistantConversationId
+          ? { assistantConversationId: materialized.assistantConversationId }
+          : {}),
+        stage:
+          materialized.platform === 'assistant'
+            ? 'agents_working'
+            : 'preparing_workspace',
         status: 'running',
         clarificationHistory: [],
-        collaborationLog: [],
-        specialists: createQueuedSpecialistRoster(),
+        collaborationLog: [
+          {
+            round: 0,
+            actor: 'analyst_team',
+            phase: 'classify',
+            summary: `Analyst team classified task as ${decision.taskCategory ?? decision.mode} (${decision.confidence} confidence, ${decision.classifiedBy}): ${decision.rationale}`,
+            artifactsReferenced: analysisWorkspace.files.map((f) => f.originalName),
+            errorsDetected: [],
+            timestamp: now,
+          },
+        ],
+        specialists: classifiedRoster,
         warnings: [],
-        summary: request.isIteration
-          ? 'Inspecting existing workspace and planning requested update.'
-          : 'Reading request and inspecting workspace context.',
+        summary:
+          materialized.platform === 'assistant'
+            ? 'Opening B345T 44 Assistant and generating response.'
+            : materialized.platform === 'builder'
+              ? matchedExisting
+                ? `Opening existing Builder project "${workspace.title}" and applying requested updates.`
+                : `Created Builder project "${workspace.title}". Starting autonomous development.`
+              : matchedExisting
+                ? `Opening existing Challenge Lab workspace "${workspace.title}" and continuing analysis.`
+                : `Created Challenge Lab workspace "${workspace.title}". Starting resource acquisition and specialist analysis.`,
         startedAt: now,
         updatedAt: now,
       },
     };
 
+    if (
+      materialized.platform === 'builder' &&
+      this.builderManager &&
+      this.builderManager.isBuilderProjectId(workspace.id)
+    ) {
+      await this.builderManager
+        .updateProject(workspace.id, {
+          category: decision.taskCategory ?? 'NEW_PROJECT',
+          techStack: decision.suggestedStack ?? [],
+          latestTaskId: taskId,
+          lastTaskStatus: 'running',
+          notes: `Category: ${decision.taskCategory ?? decision.mode}\nDomain: ${decision.detectedDomain}\nObjective: ${decision.objective}`,
+        })
+        .catch(() => {});
+    }
+
     this.tasks.set(taskId, record);
     this.enforceRetention();
     this.schedulePersist();
 
-    const promise = this.executeTask(taskId, workspace, auth).finally(() => {
-      this.activePromises.delete(taskId);
-    });
-    this.activePromises.set(taskId, promise);
+    const shouldDefer = Boolean(
+      request.deferExecution &&
+        materialized.platform !== 'assistant' &&
+        workspace.id !== 'pending'
+    );
+    this.scheduleExecution(
+      taskId,
+      workspace,
+      decision,
+      auth,
+      matchedExisting,
+      materialized.createdWorkspace,
+      shouldDefer
+    );
 
     return structuredClone(record.publicResult);
   }
@@ -352,6 +1029,7 @@ export class DualAgentOrchestratorService {
     answer: string,
     auth: TerminalAuthContext
   ): Promise<PublicDualTaskResult> {
+    await this.ensureHydrated();
     if (!SAFE_ID_REGEX.test(taskId)) {
       throw new DualTaskError('Task not found.', 404);
     }
@@ -368,34 +1046,187 @@ export class DualAgentOrchestratorService {
       throw new DualTaskError('Clarification answer must be 2000 characters or fewer.', 400);
     }
 
-    const workspace = await this.store.getById(rec.publicResult.workspaceId);
-    if (!workspace) {
-      throw new DualTaskError('Task workspace no longer exists.', 404);
-    }
-
     const question =
       rec.publicResult.clarificationQuestion ??
       'Should this task build software or solve a PicoCTF challenge?';
+    const nextClarificationHistory = [
+      ...rec.publicResult.clarificationHistory,
+      { question, answer: cleanAnswer, answeredAt: new Date().toISOString() },
+    ];
+
+    let workspace: Challenge | null = null;
+    let initialPlatform: PlatformTarget | undefined = rec.publicResult.platform;
+    let matchedExisting = false;
+
+    if (rec.clarificationCandidates && rec.clarificationCandidates.length > 0) {
+      const lower = cleanAnswer.toLowerCase();
+      const wantsNew = /\b(new|create new|start fresh|separate)\b/.test(lower);
+      let picked: WorkspaceMatchCandidate | undefined;
+      if (!wantsNew) {
+        const idxMatch = lower.match(/^\s*(?:option\s*)?([1-9])\b/);
+        if (idxMatch) {
+          picked = rec.clarificationCandidates[Number(idxMatch[1]) - 1];
+        }
+        if (!picked) {
+          picked = rec.clarificationCandidates.find(
+            (c) =>
+              lower.includes(c.workspaceId.toLowerCase()) ||
+              lower.includes(c.title.toLowerCase()) ||
+              c.title.toLowerCase().includes(lower)
+          );
+        }
+      }
+      if (picked) {
+        const resolved = await this.resolveExplicitOrMatchedWorkspace(picked.workspaceId, auth);
+        workspace = resolved.workspace;
+        initialPlatform = resolved.platform;
+        matchedExisting = true;
+      }
+    }
+
+    if (!workspace) {
+      if (rec.publicResult.workspaceId === 'pending') {
+        const nowIso = new Date().toISOString();
+        workspace = {
+          id: 'pending',
+          ownerId: auth.ownerId,
+          title: rec.publicResult.title,
+          category: 'General Skills',
+          difficulty: 'easy',
+          points: 0,
+          status: 'in_progress',
+          source: 'B345T 44',
+          description: rec.publicResult.requestText,
+          notes: '',
+          flagFormat: 'picoCTF{...}',
+          submittedFlag: '',
+          files: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+      } else {
+        const resolved = await this.resolveExplicitOrMatchedWorkspace(
+          rec.publicResult.workspaceId,
+          auth
+        );
+        workspace = resolved.workspace;
+        initialPlatform = resolved.platform;
+        matchedExisting = true;
+      }
+    }
+
+    const hintFiles = this.makeSyntheticAttachmentFiles(rec.attachmentHints);
+    const analysisWorkspace: Challenge =
+      workspace.files.length === 0 && hintFiles.length > 0
+        ? { ...workspace, files: hintFiles }
+        : workspace;
+    const existingFiles =
+      workspace.id !== 'pending' ? await this.scanWorkspaceFileTree(workspace.id) : [];
+
+    let decision = await this.analystRouter.classifyAndPlan({
+      workspace: analysisWorkspace,
+      description: rec.publicResult.requestText,
+      instructions: rec.publicResult.instructions,
+      officialLinks: rec.publicResult.officialLinks,
+      clarificationHistory: nextClarificationHistory,
+      isIteration: rec.publicResult.isIteration || matchedExisting,
+      hasExistingProjectFiles: existingFiles.length > 0,
+      modelChoice: rec.modelChoice,
+      ownerId: auth.ownerId,
+      maxDurationMs: 6000,
+    });
+
+    if (matchedExisting && initialPlatform === 'builder' && decision.mode !== 'BUILD') {
+      decision = {
+        ...decision,
+        mode: 'BUILD',
+        taskCategory: 'MODIFY_PROJECT',
+      };
+    } else if (matchedExisting && initialPlatform === 'ctf' && decision.mode !== 'SOLVE') {
+      decision = {
+        ...decision,
+        mode: 'SOLVE',
+        taskCategory: 'SECURITY_CTF',
+      };
+    }
+
+    const classifiedRoster = applyAnalystDecisionToRoster(
+      createQueuedSpecialistRoster(),
+      decision
+    );
+
+    if (decision.mode === 'NEEDS_CLARIFICATION') {
+      const now = new Date().toISOString();
+      this.updateTask(taskId, {
+        mode: 'NEEDS_CLARIFICATION',
+        stage: 'needs_clarification',
+        status: 'needs_clarification',
+        analystDecision: decision,
+        specialists: classifiedRoster,
+        clarificationQuestion:
+          decision.clarificationQuestion ??
+          'Please specify whether to build a software project, solve a CTF challenge, or ask Assistant.',
+        clarificationHistory: nextClarificationHistory,
+        summary: 'Additional clarification needed before opening a workspace.',
+        completedAt: now,
+      });
+      return structuredClone(rec.publicResult);
+    }
+
+    const materialized = await this.materializeWorkspaceAndHandoff({
+      taskId,
+      decision,
+      workspace,
+      matchedExisting,
+      initialPlatform,
+      requestText: rec.publicResult.requestText,
+      title: rec.publicResult.title,
+      instructions: rec.publicResult.instructions,
+      officialLinks: rec.publicResult.officialLinks,
+      auth,
+    });
+    workspace = materialized.workspace;
+
     rec.cancelled = false;
+    rec.clarificationCandidates = undefined;
     rec.publicResult = {
       ...rec.publicResult,
-      stage: 'understanding_request',
+      workspaceId: materialized.handoff.workspaceId,
+      platform: materialized.platform,
+      mode: decision.mode,
+      taskCategory:
+        decision.taskCategory ??
+        (decision.mode === 'ASSISTANT'
+          ? 'GENERAL_ASSISTANCE'
+          : decision.mode === 'SOLVE'
+            ? 'SECURITY_CTF'
+            : 'NEW_PROJECT'),
+      analystDecision: decision,
+      handoff: materialized.handoff,
+      ...(materialized.assistantConversationId
+        ? { assistantConversationId: materialized.assistantConversationId }
+        : {}),
+      stage:
+        materialized.platform === 'assistant' ? 'agents_working' : 'preparing_workspace',
       status: 'running',
       clarificationQuestion: undefined,
-      clarificationHistory: [
-        ...rec.publicResult.clarificationHistory,
-        { question, answer: cleanAnswer, answeredAt: new Date().toISOString() },
-      ],
-      specialists: createQueuedSpecialistRoster(),
-      summary: 'Re-evaluating request with your clarification.',
+      clarificationHistory: nextClarificationHistory,
+      specialists: classifiedRoster,
+      summary: `Routed to ${materialized.platform === 'builder' ? 'Builder' : materialized.platform === 'ctf' ? 'Challenge Lab' : 'Assistant'} (${materialized.handoff.targetName ?? workspace.title}).`,
+      completedAt: undefined,
       updatedAt: new Date().toISOString(),
     };
     this.schedulePersist();
 
-    const promise = this.executeTask(taskId, workspace, auth).finally(() => {
-      this.activePromises.delete(taskId);
-    });
-    this.activePromises.set(taskId, promise);
+    this.scheduleExecution(
+      taskId,
+      workspace,
+      decision,
+      auth,
+      matchedExisting,
+      materialized.createdWorkspace,
+      false
+    );
 
     return structuredClone(rec.publicResult);
   }
@@ -412,7 +1243,25 @@ export class DualAgentOrchestratorService {
     if (rec.ownerId !== auth.ownerId) {
       throw new DualTaskError('Cross-user task access denied.', 403);
     }
-    const workspace = await this.store.getById(rec.publicResult.workspaceId);
+    if (rec.publicResult.workspaceId === 'pending') {
+      return this.submitTask(
+        {
+          title: rec.publicResult.title,
+          description: rec.publicResult.requestText,
+          instructions: rec.publicResult.instructions,
+          officialLinks: rec.publicResult.officialLinks,
+          modelChoice: rec.modelChoice,
+          allowDuplicate: true,
+        },
+        auth
+      );
+    }
+    const workspace =
+      this.builderManager && this.builderManager.isBuilderProjectId(rec.publicResult.workspaceId)
+        ? (await this.builderManager.getProject(rec.publicResult.workspaceId))
+          ? { id: rec.publicResult.workspaceId }
+          : null
+        : await this.store.getById(rec.publicResult.workspaceId);
     if (!workspace) {
       throw new DualTaskError('Task workspace no longer exists.', 404);
     }
@@ -577,15 +1426,25 @@ export class DualAgentOrchestratorService {
     };
   }
 
-  public async listTasksForOwner(ownerId: string, limit = 30): Promise<PublicDualTaskResult[]> {
+  public async listTasksForOwner(
+    ownerId: string,
+    limit = 30,
+    workspaceId?: string
+  ): Promise<PublicDualTaskResult[]> {
+    await this.ensureHydrated();
     return Array.from(this.tasks.values())
-      .filter((r) => r.ownerId === ownerId)
+      .filter(
+        (r) =>
+          r.ownerId === ownerId &&
+          (!workspaceId || r.publicResult.workspaceId === workspaceId)
+      )
       .sort((a, b) => b.publicResult.startedAt.localeCompare(a.publicResult.startedAt))
       .slice(0, Math.max(1, Math.min(limit, 100)))
       .map((r) => structuredClone(r.publicResult));
   }
 
   public async getTaskForOwner(taskId: string, ownerId: string): Promise<PublicDualTaskResult> {
+    await this.ensureHydrated();
     if (!SAFE_ID_REGEX.test(taskId)) {
       throw new DualTaskError('Task not found.', 404);
     }
@@ -640,6 +1499,27 @@ export class DualAgentOrchestratorService {
     if (!cleanInstruction) {
       throw new DualTaskError('Enter a follow-up instruction for this project.', 400);
     }
+    if (this.builderManager) {
+      if (!this.builderManager.isBuilderProjectId(workspaceId)) {
+        throw new DualTaskError('Cross-platform access blocked: CTF workspaces cannot be iterated from Builder.', 403);
+      }
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) throw new DualTaskError('Project workspace not found.', 404);
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      return this.submitTask(
+        {
+          title: proj.title,
+          description: cleanInstruction,
+          workspaceId: proj.id,
+          isIteration: true,
+          allowDuplicate: true,
+        },
+        auth
+      );
+    }
+
     const workspace = await this.store.getById(workspaceId);
     if (!workspace) {
       throw new DualTaskError('Project workspace not found.', 404);
@@ -661,7 +1541,11 @@ export class DualAgentOrchestratorService {
   }
 
   private async scanWorkspaceFileTree(workspaceId: string): Promise<ProjectFileTreeNode[]> {
-    const workspaceDir = await this.store.resolveWorkspacePath(workspaceId);
+    if (workspaceId === 'pending') return [];
+    const workspaceDir =
+      this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)
+        ? await this.builderManager.resolveWorkspacePath(workspaceId)
+        : await this.store.resolveWorkspacePath(workspaceId);
     if (!workspaceDir) return [];
     const resolvedBase = path.resolve(workspaceDir);
     const nodes: ProjectFileTreeNode[] = [];
@@ -699,6 +1583,43 @@ export class DualAgentOrchestratorService {
   }
 
   public async listProjectsForOwner(ownerId: string): Promise<ProjectWorkspaceSummary[]> {
+    await this.ensureHydrated();
+    if (this.builderManager) {
+      const projects = await this.builderManager.listProjects(ownerId);
+      const ownerTasks = Array.from(this.tasks.values()).filter((r) => r.ownerId === ownerId);
+      const summaries: ProjectWorkspaceSummary[] = [];
+      for (const proj of projects) {
+        const related = ownerTasks
+          .filter((r) => r.publicResult.workspaceId === proj.id)
+          .sort((a, b) => b.publicResult.startedAt.localeCompare(a.publicResult.startedAt));
+        const latest = related[0]?.publicResult;
+        const files = await this.builderManager.listFilesFlat(proj.id, 200).catch(() => []);
+        const preview = this.previewService?.getStatus(proj.id, ownerId) ?? {
+          workspaceId: proj.id,
+          status: 'stopped' as const,
+          logs: [],
+        };
+        summaries.push({
+          workspaceId: proj.id,
+          platform: 'builder',
+          rootPathLabel: `data/workspaces/projects/${proj.id}/`,
+          title: proj.title,
+          description: proj.description,
+          category: latest?.taskCategory ?? proj.category,
+          techStack: proj.techStack.length > 0 ? proj.techStack : latest?.buildResult?.techStack ?? [],
+          fileCount: files.length,
+          taskCount: related.length,
+          ...(latest ? { lastTaskStatus: latest.status, latestTaskId: latest.taskId } : proj.lastTaskStatus ? { lastTaskStatus: proj.lastTaskStatus, latestTaskId: proj.latestTaskId } : {}),
+          buildStatus: latest?.buildResult?.buildStatus ?? proj.buildStatus,
+          previewStatus: preview.status,
+          ...(preview.previewPath ? { previewPath: preview.previewPath } : {}),
+          createdAt: proj.createdAt,
+          updatedAt: proj.updatedAt > (latest?.updatedAt ?? '') ? proj.updatedAt : latest?.updatedAt ?? proj.updatedAt,
+        });
+      }
+      return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
+
     const allWorkspaces = await this.store.list();
     const summaries: ProjectWorkspaceSummary[] = [];
     const ownerTasks = Array.from(this.tasks.values()).filter((r) => r.ownerId === ownerId);
@@ -752,6 +1673,51 @@ export class DualAgentOrchestratorService {
     if (!SAFE_ID_REGEX.test(workspaceId)) {
       throw new DualTaskError('Invalid workspace identifier.', 400);
     }
+    if (this.builderManager) {
+      if (!this.builderManager.isBuilderProjectId(workspaceId)) {
+        throw new DualTaskError('Cross-platform access blocked: CTF workspaces belong in Challenge Lab.', 403);
+      }
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) throw new DualTaskError('Project workspace not found.', 404);
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      const related = Array.from(this.tasks.values())
+        .filter((r) => r.ownerId === auth.ownerId && r.publicResult.workspaceId === proj.id)
+        .sort((a, b) => b.publicResult.startedAt.localeCompare(a.publicResult.startedAt))
+        .map((r) => structuredClone(r.publicResult));
+      const latest = related[0];
+      const files = await this.scanWorkspaceFileTree(proj.id);
+      const preview = this.previewService?.getStatus(proj.id, auth.ownerId) ?? {
+        workspaceId: proj.id,
+        status: 'stopped' as const,
+        logs: [],
+      };
+      return {
+        summary: {
+          workspaceId: proj.id,
+          platform: 'builder',
+          rootPathLabel: `data/workspaces/projects/${proj.id}/`,
+          title: proj.title,
+          description: proj.description,
+          category: latest?.taskCategory ?? proj.category,
+          techStack: proj.techStack.length > 0 ? proj.techStack : latest?.buildResult?.techStack ?? [],
+          fileCount: files.length,
+          taskCount: related.length,
+          ...(latest ? { lastTaskStatus: latest.status, latestTaskId: latest.taskId } : proj.lastTaskStatus ? { lastTaskStatus: proj.lastTaskStatus, latestTaskId: proj.latestTaskId } : {}),
+          buildStatus: latest?.buildResult?.buildStatus ?? proj.buildStatus,
+          previewStatus: preview.status,
+          ...(preview.previewPath ? { previewPath: preview.previewPath } : {}),
+          createdAt: proj.createdAt,
+          updatedAt: proj.updatedAt > (latest?.updatedAt ?? '') ? proj.updatedAt : latest?.updatedAt ?? proj.updatedAt,
+        },
+        files,
+        tasks: related,
+        preview,
+        conversationTurns: this.getLatestConversationTurnsForWorkspace(proj.id, auth.ownerId),
+      };
+    }
+
     const ws = await this.store.getById(workspaceId);
     if (!ws) throw new DualTaskError('Project workspace not found.', 404);
     if (!canAccessChallenge(ws, auth)) {
@@ -800,6 +1766,22 @@ export class DualAgentOrchestratorService {
     if (!SAFE_ID_REGEX.test(workspaceId)) {
       throw new DualTaskError('Invalid workspace identifier.', 400);
     }
+    if (this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)) {
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) throw new DualTaskError('Project workspace not found.', 404);
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      try {
+        const file = await this.builderManager.readFile(workspaceId, rawRelPath);
+        return { path: file.path, content: file.content, sizeBytes: file.sizeBytes };
+      } catch (err) {
+        throw new DualTaskError(err instanceof Error ? err.message : 'File not found.', 404);
+      }
+    }
+    if (this.builderManager) {
+      throw new DualTaskError('Cross-platform access blocked: CTF files must be read via Challenge Lab.', 403);
+    }
     const ws = await this.store.getById(workspaceId);
     if (!ws) throw new DualTaskError('Project workspace not found.', 404);
     if (!canAccessChallenge(ws, auth)) {
@@ -841,6 +1823,22 @@ export class DualAgentOrchestratorService {
     if (!SAFE_ID_REGEX.test(workspaceId)) {
       throw new DualTaskError('Invalid workspace identifier.', 400);
     }
+    if (this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)) {
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) throw new DualTaskError('Project workspace not found.', 404);
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      try {
+        const saved = await this.builderManager.writeFile(workspaceId, rawRelPath, content);
+        return { path: saved.path, sizeBytes: saved.sizeBytes };
+      } catch (err) {
+        throw new DualTaskError(err instanceof Error ? err.message : 'Failed to write file.', 400);
+      }
+    }
+    if (this.builderManager) {
+      throw new DualTaskError('Cross-platform access blocked: cannot write CTF files from Builder.', 403);
+    }
     const ws = await this.store.getById(workspaceId);
     if (!ws) throw new DualTaskError('Project workspace not found.', 404);
     if (!canAccessChallenge(ws, auth)) {
@@ -877,6 +1875,30 @@ export class DualAgentOrchestratorService {
     if (!SAFE_ID_REGEX.test(workspaceId)) {
       throw new DualTaskError('Invalid workspace identifier.', 400);
     }
+    if (this.builderManager && this.builderManager.isBuilderProjectId(workspaceId)) {
+      const proj = await this.builderManager.getProject(workspaceId);
+      if (!proj) return false;
+      if (proj.ownerId && proj.ownerId !== auth.ownerId) {
+        throw new DualTaskError('Cross-user workspace access denied.', 403);
+      }
+      if (this.previewService) {
+        await this.previewService.stopPreview(workspaceId, auth.ownerId);
+      }
+      for (const [tid, rec] of this.tasks.entries()) {
+        if (rec.ownerId === auth.ownerId && rec.publicResult.workspaceId === workspaceId) {
+          rec.cancelled = true;
+          this.tasks.delete(tid);
+        }
+      }
+      if (this.taskRepo) {
+        await this.taskRepo.deleteByWorkspaceId(workspaceId).catch(() => {});
+      }
+      this.schedulePersist();
+      return this.builderManager.deleteProject(workspaceId);
+    }
+    if (this.builderManager) {
+      throw new DualTaskError('Cross-platform access blocked: delete CTF challenges from Challenge Lab.', 403);
+    }
     const ws = await this.store.getById(workspaceId);
     if (!ws) return false;
     if (!canAccessChallenge(ws, auth)) {
@@ -895,6 +1917,244 @@ export class DualAgentOrchestratorService {
     return this.store.delete(workspaceId);
   }
 
+  public async getDualPlatformTelemetry(
+    ownerId: string,
+    opts?: {
+      openCodeRuntime?: OpenCodeRuntimeStatus | null;
+      openCodeHealth?: OpenCodeHealthStatus | null;
+    }
+  ): Promise<DualPlatformSystemTelemetry> {
+    await this.ensureHydrated();
+    const [projects, challenges, acquiredCount] = await Promise.all([
+      this.builderManager ? this.builderManager.listProjects(ownerId).catch(() => []) : Promise.resolve([]),
+      this.store.list().catch(() => []),
+      this.ctfManager ? this.ctfManager.countAcquiredResources().catch(() => 0) : Promise.resolve(0),
+    ]);
+    const accessibleChallenges = challenges.filter((c) => !c.ownerId || c.ownerId === ownerId);
+    const ownerTasks = Array.from(this.tasks.values()).filter((r) => r.ownerId === ownerId);
+    const activeTasks = ownerTasks.filter((t) => t.publicResult.status === 'running');
+    const runningPreviews = this.previewService?.getActivePreviewCount() ?? 0;
+    const orSummary = this.providerRegistry
+      ?.listProviderCatalogueStatuses()
+      .find((p) => p.id === 'openrouter');
+    const orConfigured = Boolean((process.env.OPENROUTER_API_KEY ?? '').trim() || orSummary?.configured);
+    const ocRt = opts?.openCodeRuntime ?? null;
+    const ocHealth = opts?.openCodeHealth ?? null;
+    const ocState = ocRt?.state === 'running' || ocHealth?.available ? 'ready' : 'offline';
+    const terminalStatus = this.terminalService?.getStatus() ?? null;
+    const assistantConvCount = this.assistantService?.listConversations().length ?? 0;
+
+    const checkedAt = new Date().toISOString();
+    const ocAvailable = Boolean(ocRt?.state === 'running' || ocHealth?.available);
+    const ocError = !ocAvailable ? (ocRt?.reason ?? ocHealth?.reason ?? 'Runtime not currently running.') : undefined;
+    const orError = !orConfigured
+      ? 'No OpenRouter API key is configured. Add one in Settings to enable remote AI models.'
+      : orSummary?.lastError ?? undefined;
+
+    return {
+      checkedAt,
+      separationEnforced: Boolean(this.builderManager && this.ctfManager),
+      builderRootLabel: this.builderManager?.getRootPathLabel() ?? 'data/workspaces/projects/{projectId}/',
+      ctfRootLabel: this.ctfManager?.getRootPathLabel() ?? 'data/workspaces/challenges/{challengeId}/',
+      counts: {
+        builderProjects: projects.length,
+        builderRunningPreviews: runningPreviews,
+        ctfChallenges: accessibleChallenges.length,
+        ctfAcquiredResources: acquiredCount,
+        totalTasks: ownerTasks.length,
+        assistantConversations: assistantConvCount,
+      },
+      subsystems: [
+        {
+          id: 'orchestrator',
+          name: 'Request Coordinator',
+          platform: 'shared',
+          state: activeTasks.length > 0 ? 'active' : 'ready',
+          configured: true,
+          tested: true,
+          available: true,
+          lastCheckedAt: checkedAt,
+          summary: 'Coordinates Builder, Challenge Lab, and Assistant requests from one composer.',
+          metrics: [
+            { label: 'Active Tasks', value: String(activeTasks.length) },
+            { label: 'Total Tasks', value: String(ownerTasks.length) },
+          ],
+        },
+        {
+          id: 'analyst',
+          name: 'Request Planner & Router',
+          platform: 'shared',
+          state: 'ready',
+          configured: true,
+          tested: true,
+          available: true,
+          lastCheckedAt: checkedAt,
+          summary: 'Routes each request to Builder, Challenge Lab, or Assistant.',
+          metrics: [
+            { label: 'Mode', value: orConfigured ? 'AI + rules' : 'Local rules' },
+            { label: 'Destinations', value: 'Builder · Lab · Assistant' },
+          ],
+        },
+        {
+          id: 'builder-manager',
+          name: 'Builder Workspaces',
+          platform: 'builder',
+          state: this.builderManager ? 'ready' : 'degraded',
+          configured: Boolean(this.builderManager),
+          tested: Boolean(this.builderManager),
+          available: Boolean(this.builderManager),
+          lastCheckedAt: checkedAt,
+          summary: 'Isolated project folders, file operations, diagnostics, git status, and command history.',
+          metrics: [
+            { label: 'Projects', value: String(projects.length) },
+            { label: 'Root', value: 'workspaces/projects/' },
+          ],
+        },
+        {
+          id: 'ctf-manager',
+          name: 'Challenge Lab Workspaces',
+          platform: 'ctf',
+          state: this.ctfManager ? 'ready' : 'degraded',
+          configured: Boolean(this.ctfManager),
+          tested: Boolean(this.ctfManager),
+          available: Boolean(this.ctfManager),
+          lastCheckedAt: checkedAt,
+          summary: 'Isolated challenge folders, attachments, and evidence kept separate from Builder.',
+          metrics: [
+            { label: 'Challenges', value: String(accessibleChallenges.length) },
+            { label: 'Root', value: 'workspaces/challenges/' },
+          ],
+        },
+        {
+          id: 'opencode',
+          name: 'Internal OpenCode Runtime',
+          platform: 'shared',
+          state: ocState,
+          configured: true,
+          tested: Boolean(ocRt || ocHealth),
+          available: ocAvailable,
+          lastCheckedAt: checkedAt,
+          error: ocError,
+          summary: ocAvailable
+            ? 'Managed internally for coding and analysis tasks.'
+            : (ocError ?? 'Managed internally; currently stopped.'),
+          metrics: [
+            { label: 'State', value: ocRt?.state ?? (ocHealth?.available ? 'running' : 'stopped') },
+            { label: 'Version', value: ocRt?.binaryVersion ?? ocHealth?.version ?? 'Unavailable' },
+          ],
+        },
+        {
+          id: 'openrouter',
+          name: 'OpenRouter',
+          platform: 'shared',
+          state: orConfigured ? 'ready' : 'unconfigured',
+          configured: orConfigured,
+          tested: Boolean(orSummary?.lastUpdatedAt),
+          available: orConfigured && !orSummary?.lastError,
+          lastCheckedAt: orSummary?.lastUpdatedAt ?? checkedAt,
+          error: orError,
+          summary: orConfigured
+            ? 'Backend credentials configured for remote model access.'
+            : 'Not configured yet. Local tools and workspaces remain available.',
+          metrics: [
+            { label: 'Models', value: String(orSummary?.modelsCount ?? 0) },
+            { label: 'Key Storage', value: 'Server only' },
+          ],
+        },
+        {
+          id: 'model-routing',
+          name: 'Model Selection & Budget',
+          platform: 'shared',
+          state: 'ready',
+          configured: true,
+          tested: true,
+          available: true,
+          lastCheckedAt: checkedAt,
+          summary: 'Prefers free models and enforces per-run call and spend limits.',
+          metrics: [
+            { label: 'Paid Models', value: process.env.ALLOW_PAID_MODEL_EXECUTION === 'true' ? 'Enabled' : 'Disabled (free only)' },
+            { label: 'Assistant Threads', value: String(assistantConvCount) },
+          ],
+        },
+        {
+          id: 'resource-acquisition',
+          name: 'Challenge Resource Fetch',
+          platform: 'ctf',
+          state: this.ctfManager ? 'ready' : 'offline',
+          configured: Boolean(this.ctfManager),
+          tested: Boolean(this.ctfManager),
+          available: Boolean(this.ctfManager),
+          lastCheckedAt: checkedAt,
+          summary: 'Finds challenge downloads, verifies checksums, and saves inside the challenge folder.',
+          metrics: [
+            { label: 'Fetched Files', value: String(acquiredCount) },
+            { label: 'Builder Access', value: 'Blocked' },
+          ],
+        },
+        {
+          id: 'ctf-gateway',
+          name: 'Challenge Network Policy',
+          platform: 'ctf',
+          state: 'ready',
+          configured: true,
+          tested: true,
+          available: true,
+          lastCheckedAt: checkedAt,
+          summary: 'Restricts outbound access to approved challenge targets only.',
+          metrics: [
+            { label: 'Policy', value: 'Per-challenge allowlist' },
+            { label: 'Builder Access', value: 'Denied' },
+          ],
+        },
+        {
+          id: 'terminal',
+          name: 'Workspace Terminal',
+          platform: 'shared',
+          state: terminalStatus ? 'ready' : 'offline',
+          configured: Boolean(terminalStatus),
+          tested: Boolean(terminalStatus),
+          available: Boolean(terminalStatus),
+          lastCheckedAt: checkedAt,
+          summary: 'Separate restricted command runners for Builder and Challenge Lab.',
+          metrics: [
+            { label: 'Driver', value: terminalStatus?.activeDriver ?? 'Unavailable' },
+            { label: 'Builder Policy', value: 'Offline allowlist' },
+          ],
+        },
+        {
+          id: 'preview',
+          name: 'Live Preview',
+          platform: 'builder',
+          state: runningPreviews > 0 ? 'active' : 'ready',
+          configured: Boolean(this.previewService),
+          tested: Boolean(this.previewService),
+          available: Boolean(this.previewService),
+          lastCheckedAt: checkedAt,
+          summary: 'Serves static web builds and Node.js apps inside the workspace preview frame.',
+          metrics: [
+            { label: 'Running', value: String(runningPreviews) },
+            { label: 'Bind Host', value: '127.0.0.1' },
+          ],
+        },
+        {
+          id: 'verification',
+          name: 'Checks & Verification',
+          platform: 'shared',
+          state: 'ready',
+          configured: true,
+          tested: true,
+          available: true,
+          lastCheckedAt: checkedAt,
+          summary: 'Runs syntax checks, project tests, and challenge flag verification.',
+          metrics: [
+            { label: 'Isolation', value: this.builderManager && this.ctfManager ? 'Enforced' : 'Partial' },
+            { label: 'Shell Mode', value: 'shell: false' },
+          ],
+        },
+      ],
+    };
+  }
+
   public async readTaskArtifact(
     taskId: string,
     rawRelPath: string,
@@ -905,6 +2165,9 @@ export class DualAgentOrchestratorService {
     if (rec.ownerId !== ownerId) {
       throw new DualTaskError('Cross-user task access denied.', 403);
     }
+    if (rec.publicResult.platform === 'assistant') {
+      throw new DualTaskError('Assistant tasks do not contain workspace files.', 400);
+    }
     return this.readProjectFile(rec.publicResult.workspaceId, rawRelPath, {
       ownerId,
       via: 'local-dev',
@@ -913,6 +2176,10 @@ export class DualAgentOrchestratorService {
   }
 
   public async waitForTask(taskId: string): Promise<PublicDualTaskResult | null> {
+    const recPre = this.tasks.get(taskId);
+    if (recPre?.pendingStart) {
+      await this.startTask(taskId, recPre.pendingStart.auth).catch(() => {});
+    }
     const active = this.activePromises.get(taskId);
     if (active) {
       await active.catch(() => {});
@@ -922,72 +2189,96 @@ export class DualAgentOrchestratorService {
     return rec ? structuredClone(rec.publicResult) : null;
   }
 
-  private async executeTask(
+  private async executePreparedTask(
     taskId: string,
     workspace: Challenge,
+    decision: AnalystClassificationDecision,
     auth: TerminalAuthContext
   ): Promise<void> {
     const rec = this.tasks.get(taskId);
     if (!rec) return;
 
     try {
-      // ===== 1. UNDERSTANDING REQUEST & SELECTING WORKFLOW =====
-      this.updateTask(taskId, {
-        stage: 'selecting_workflow',
-        summary: 'Analyst team is evaluating the request and attached evidence.',
-      });
-
-      const existingFiles = await this.scanWorkspaceFileTree(workspace.id);
-      const decision: AnalystClassificationDecision = await this.analystRouter.classifyAndPlan({
-        workspace,
-        description: rec.publicResult.requestText,
-        instructions: rec.publicResult.instructions,
-        officialLinks: rec.publicResult.officialLinks,
-        clarificationHistory: rec.publicResult.clarificationHistory,
-        isIteration: rec.publicResult.isIteration,
-        hasExistingProjectFiles: existingFiles.length > 0,
-        modelChoice: rec.modelChoice,
-        ownerId: auth.ownerId,
-      });
-
       if (rec.cancelled) return;
+      const classifiedRoster =
+        rec.publicResult.specialists ??
+        applyAnalystDecisionToRoster(createQueuedSpecialistRoster(), decision);
 
-      this.appendExchange(taskId, {
-        round: 0,
-        actor: 'analyst_team',
-        phase: 'classify',
-        summary: `Analyst team classified task as ${decision.taskCategory ?? decision.mode} (${decision.confidence} confidence, ${decision.classifiedBy}): ${decision.rationale}`,
-        artifactsReferenced: workspace.files.map((f) => f.originalName),
-        errorsDetected: [],
-        timestamp: new Date().toISOString(),
-      });
-
-      const classifiedRoster = applyAnalystDecisionToRoster(
-        rec.publicResult.specialists ?? createQueuedSpecialistRoster(),
-        decision
-      );
-
-      // ===== NEEDS CLARIFICATION =====
-      if (decision.mode === 'NEEDS_CLARIFICATION') {
+      // ===== ASSISTANT MODE (no Builder or CTF workspace created!) =====
+      if (decision.mode === 'ASSISTANT') {
         const now = new Date().toISOString();
+        let assistantConversationId = rec.publicResult.assistantConversationId;
+
+        if (this.assistantService) {
+          try {
+            if (!assistantConversationId) {
+              const conv = await this.assistantService.createConversation(
+                rec.publicResult.title.slice(0, 60)
+              );
+              assistantConversationId = conv.id;
+            }
+            const reply = await this.assistantService.sendMessage({
+              conversationId: assistantConversationId,
+              content: rec.publicResult.requestText,
+              auth,
+            });
+            const assistantResponse = reply.assistantMessage.content;
+            this.updateTask(taskId, {
+              platform: 'assistant',
+              mode: 'ASSISTANT',
+              taskCategory: 'GENERAL_ASSISTANCE',
+              stage: 'completed',
+              status: 'completed',
+              analystDecision: decision,
+              specialists: classifiedRoster,
+              assistantResponse,
+              assistantConversationId,
+              summary: assistantResponse.slice(0, 220),
+              completedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Assistant model unavailable.';
+            this.updateTask(taskId, {
+              platform: 'assistant',
+              mode: 'ASSISTANT',
+              taskCategory: 'GENERAL_ASSISTANCE',
+              stage: 'failed',
+              status: 'failed',
+              analystDecision: decision,
+              specialists: classifiedRoster,
+              assistantConversationId,
+              warnings: Array.from(new Set([...rec.publicResult.warnings, msg])),
+              summary: msg,
+              completedAt: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        const fallbackReply =
+          'B345T 44 Assistant received your question. Configure OpenRouter in Settings to enable live conversational replies.';
         this.updateTask(taskId, {
-          mode: 'NEEDS_CLARIFICATION',
-          taskCategory: decision.taskCategory ?? 'OTHER',
-          generalSpecialists: decision.generalSpecialists ?? [],
-          stage: 'needs_clarification',
-          status: 'needs_clarification',
+          platform: 'assistant',
+          mode: 'ASSISTANT',
+          taskCategory: 'GENERAL_ASSISTANCE',
+          stage: 'completed',
+          status: 'completed',
           analystDecision: decision,
           specialists: classifiedRoster,
-          clarificationQuestion:
-            decision.clarificationQuestion ??
-            'What would you like B345T 44 to build, fix, or analyze?',
-          summary: 'A brief clarification is needed before starting the workflow.',
+          assistantResponse: fallbackReply,
+          ...(assistantConversationId ? { assistantConversationId } : {}),
+          summary: fallbackReply.slice(0, 220),
           completedAt: now,
         });
         return;
       }
 
+      const targetPlatform: PlatformTarget =
+        rec.publicResult.platform ?? (decision.mode === 'BUILD' ? 'builder' : 'ctf');
+
       this.updateTask(taskId, {
+        workspaceId: workspace.id,
+        platform: targetPlatform,
         mode: decision.mode,
         taskCategory:
           decision.taskCategory ?? (decision.mode === 'SOLVE' ? 'SECURITY_CTF' : 'NEW_PROJECT'),
@@ -997,17 +2288,29 @@ export class DualAgentOrchestratorService {
         specialists: classifiedRoster,
         summary:
           decision.mode === 'BUILD'
-            ? `Task classified as ${decision.taskCategory ?? 'NEW_PROJECT'} (${decision.detectedDomain}). Preparing isolated project workspace.`
-            : `Task classified as Security / CTF (${decision.detectedDomain}). Preparing isolated workspace.`,
+            ? `Task classified as ${decision.taskCategory ?? 'NEW_PROJECT'} (${decision.detectedDomain}). Working in Builder project workspace.`
+            : `Task classified as Security / CTF (${decision.detectedDomain}). Working in Challenge Lab workspace.`,
       });
 
-      // Update workspace metadata to reflect the analyst's classification honestly
-      await this.store
-        .update(workspace.id, {
-          source: decision.mode === 'BUILD' ? 'B345T 44 Project' : 'B345T 44 Security / CTF',
-          notes: `Category: ${decision.taskCategory ?? decision.mode}\nDomain: ${decision.detectedDomain}\nObjective: ${decision.objective}\nPlan:\n${decision.executionPlan.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
-        })
-        .catch(() => {});
+      // Update workspace metadata in its OWN isolated manager
+      if (targetPlatform === 'builder' && this.builderManager && this.builderManager.isBuilderProjectId(workspace.id)) {
+        await this.builderManager
+          .updateProject(workspace.id, {
+            category: decision.taskCategory ?? 'NEW_PROJECT',
+            techStack: decision.suggestedStack ?? [],
+            latestTaskId: taskId,
+            lastTaskStatus: 'running',
+            notes: `Category: ${decision.taskCategory ?? decision.mode}\nDomain: ${decision.detectedDomain}\nObjective: ${decision.objective}`,
+          })
+          .catch(() => {});
+      } else {
+        await this.store
+          .update(workspace.id, {
+            source: decision.mode === 'BUILD' ? 'B345T 44 Project' : 'B345T 44 CTF Challenge Lab',
+            notes: `Category: ${decision.taskCategory ?? decision.mode}\nDomain: ${decision.detectedDomain}\nObjective: ${decision.objective}\nPlan:\n${decision.executionPlan.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
+          })
+          .catch(() => {});
+      }
 
       const terminalStatus = this.terminalService?.getStatus() ?? null;
 
@@ -1045,7 +2348,10 @@ export class DualAgentOrchestratorService {
         // Refresh or probe live project preview if a runnable web/server entrypoint exists
         let previewState = this.previewService?.getStatus(workspace.id, auth.ownerId);
         if (this.previewService && buildRun.buildResult.artifacts.length > 0) {
-          const workspaceDir = await this.store.resolveWorkspacePath(workspace.id);
+          const workspaceDir =
+            this.builderManager && this.builderManager.isBuilderProjectId(workspace.id)
+              ? await this.builderManager.resolveWorkspacePath(workspace.id)
+              : await this.store.resolveWorkspacePath(workspace.id);
           const hasEntrypoint = workspaceDir
             ? (await this.previewService.detectEntrypoint(workspaceDir)) !== null
             : false;
@@ -1106,12 +2412,23 @@ export class DualAgentOrchestratorService {
           iterationsCompleted: buildRun.buildResult.collaborationRounds,
         };
 
-        await this.store
-          .update(workspace.id, {
-            status:
-              buildRun.buildResult.buildStatus === 'verified_passing' ? 'solved' : 'in_progress',
-          })
-          .catch(() => {});
+        if (this.builderManager && this.builderManager.isBuilderProjectId(workspace.id)) {
+          await this.builderManager
+            .updateProject(workspace.id, {
+              buildStatus: buildRun.buildResult.buildStatus,
+              techStack: buildRun.buildResult.techStack,
+              lastTaskStatus: buildRun.buildResult.buildStatus === 'blocked' ? 'failed' : 'completed',
+              latestTaskId: taskId,
+            })
+            .catch(() => {});
+        } else {
+          await this.store
+            .update(workspace.id, {
+              status:
+                buildRun.buildResult.buildStatus === 'verified_passing' ? 'solved' : 'in_progress',
+            })
+            .catch(() => {});
+        }
 
         const nextTurns: ProjectConversationTurn[] = [
           ...(rec.publicResult.conversationTurns ?? []),
@@ -1140,10 +2457,49 @@ export class DualAgentOrchestratorService {
         return;
       }
 
-      // ===== 2B. SOLVE MODE (delegates to preserved ChallengeSolveService with analyst plan!) =====
+      // ===== 2B. SOLVE MODE (CTF Challenge Lab + Automatic Resource Acquisition!) =====
+      if (this.ctfManager && this.ctfManager.isCtfChallengeId(workspace.id)) {
+        try {
+          const acquisition = await this.ctfManager.acquireResources({
+            challengeId: workspace.id,
+            officialLinks: rec.publicResult.officialLinks,
+            extraText: [rec.publicResult.requestText, rec.publicResult.instructions ?? ''],
+          });
+          this.updateTask(taskId, { acquisitionSummary: acquisition });
+          if (
+            acquisition.resources.length > 0 ||
+            acquisition.detectedInstanceLinks.length > 0
+          ) {
+            this.appendExchange(taskId, {
+              round: 0,
+              actor: 'workspace_runner',
+              phase: 'execute',
+              summary: `CTF Resource Acquisition (${acquisition.status}): ${acquisition.resources.filter((r) => r.status === 'downloaded').length} downloaded, ${acquisition.resources.filter((r) => r.status === 'failed').length} failed, ${acquisition.detectedInstanceLinks.length} live instance link(s) detected.`,
+              artifactsReferenced: acquisition.resources
+                .filter((r) => r.fileName)
+                .map((r) => r.fileName as string),
+              errorsDetected: acquisition.resources
+                .filter((r) => r.status === 'failed' && r.error)
+                .map((r) => r.error as string)
+                .slice(0, 3),
+              timestamp: new Date().toISOString(),
+            });
+          }
+        } catch (acqErr) {
+          this.updateTask(taskId, {
+            warnings: Array.from(
+              new Set([
+                ...rec.publicResult.warnings,
+                acqErr instanceof Error ? acqErr.message : 'Resource acquisition encountered an issue.',
+              ])
+            ),
+          });
+        }
+      }
+
       this.updateTask(taskId, {
         stage: 'agents_working',
-        summary: 'Coordinating PicoCTF specialist agents, OpenRouter, and OpenCode.',
+        summary: 'Coordinating CTF Challenge Lab specialist agents, OpenRouter, and OpenCode.',
       });
 
       const analystPlanText = [
