@@ -12,6 +12,7 @@ import type {
   OpenCodeProposal,
   OpenCodeRuntimeEnvironment,
   OpenCodeSession,
+  OpenCodeToolCallSummary,
   OpenCodeWorkspaceResponse,
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
@@ -27,18 +28,66 @@ import {
   measureWorkspaceBytes,
   resolveConfinedWorkspacePath,
 } from '../terminal/workspacePathGuard.js';
-import type { OpenCodeRuntimeManager } from './OpenCodeRuntimeManager.js';
+import { OpenCodeRuntimeManager } from './OpenCodeRuntimeManager.js';
 import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_PROMPT_CHARS = 8_000;
+const MAX_PROMPT_CHARS = 12_000;
 const MAX_CONTEXT_FILE_CHARS = 3_500;
 const MAX_TOTAL_CONTEXT_CHARS = 12_000;
 const MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const MAX_WORKSPACE_BYTES = 100 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 2_500;
-const OPENCODE_CALL_TIMEOUT_MS = 45_000;
+const DEFAULT_OPENCODE_CALL_TIMEOUT_MS = 120_000;
+
+function getOpenCodeCallTimeoutMs(): number {
+  const raw = Number(process.env.OPENCODE_CALL_TIMEOUT_MS ?? '');
+  if (Number.isFinite(raw) && raw >= 5_000 && raw <= 300_000) return raw;
+  return DEFAULT_OPENCODE_CALL_TIMEOUT_MS;
+}
+
+export interface OpenCodePermissionRule {
+  permission: string;
+  pattern: string;
+  action: 'allow' | 'ask' | 'deny';
+}
+
+/**
+ * Per-session native OpenCode permission rulesets matching v1.19.6 OpenAPI schema.
+ * Builder unlocks native workspace file tools directly inside the isolated project dir.
+ * CTF stays read-only/human-approval strictly separated from Builder.
+ */
+export function buildSessionPermissionRuleset(isBuildProject: boolean): OpenCodePermissionRule[] {
+  if (isBuildProject) {
+    return [
+      { permission: 'read', pattern: '*', action: 'allow' },
+      { permission: 'glob', pattern: '*', action: 'allow' },
+      { permission: 'grep', pattern: '*', action: 'allow' },
+      { permission: 'list', pattern: '*', action: 'allow' },
+      { permission: 'todowrite', pattern: '*', action: 'allow' },
+      { permission: 'edit', pattern: '*', action: 'allow' },
+      { permission: 'write', pattern: '*', action: 'allow' },
+      { permission: 'patch', pattern: '*', action: 'allow' },
+      { permission: 'bash', pattern: '*', action: 'deny' },
+      { permission: 'webfetch', pattern: '*', action: 'deny' },
+      { permission: 'external_directory', pattern: '*', action: 'deny' },
+    ];
+  }
+  return [
+    { permission: 'read', pattern: '*', action: 'allow' },
+    { permission: 'glob', pattern: '*', action: 'allow' },
+    { permission: 'grep', pattern: '*', action: 'allow' },
+    { permission: 'list', pattern: '*', action: 'allow' },
+    { permission: 'todowrite', pattern: '*', action: 'allow' },
+    { permission: 'edit', pattern: '*', action: 'ask' },
+    { permission: 'write', pattern: '*', action: 'ask' },
+    { permission: 'patch', pattern: '*', action: 'ask' },
+    { permission: 'bash', pattern: '*', action: 'deny' },
+    { permission: 'webfetch', pattern: '*', action: 'deny' },
+    { permission: 'external_directory', pattern: '*', action: 'deny' },
+  ];
+}
 
 export class OpenCodeServiceError extends Error {
   public readonly statusCode: number;
@@ -293,16 +342,72 @@ function extractFileBlocksFromReply(replyText: string): ParsedFileBlock[] {
   return blocks;
 }
 
+function extractToolCallsFromParts(parts: unknown[]): OpenCodeToolCallSummary[] {
+  const out: OpenCodeToolCallSummary[] = [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    const p = part as Record<string, unknown>;
+    if (p.type !== 'tool') continue;
+    const tool = typeof p.tool === 'string' ? p.tool : 'tool';
+    const callId = typeof p.callID === 'string' ? p.callID : typeof p.id === 'string' ? p.id : 'call';
+    const state = p.state && typeof p.state === 'object' ? (p.state as Record<string, unknown>) : null;
+    const rawStatus = typeof state?.status === 'string' ? state.status : 'completed';
+    const status: OpenCodeToolCallSummary['status'] =
+      rawStatus === 'pending' || rawStatus === 'running' || rawStatus === 'error'
+        ? rawStatus
+        : 'completed';
+    const title = typeof state?.title === 'string' ? redactAllSecrets(state.title).slice(0, 120) : undefined;
+    const inputSummary =
+      state?.input !== undefined
+        ? redactAllSecrets(
+            typeof state.input === 'string' ? state.input : JSON.stringify(state.input)
+          ).slice(0, 180)
+        : undefined;
+    const outputRaw =
+      typeof state?.output === 'string'
+        ? state.output
+        : typeof state?.error === 'string'
+          ? state.error
+          : undefined;
+    const outputSummary = outputRaw ? redactAllSecrets(outputRaw).slice(0, 240) : undefined;
+    out.push({
+      tool,
+      callId,
+      status,
+      ...(title ? { title } : {}),
+      ...(inputSummary ? { inputSummary } : {}),
+      ...(outputSummary ? { outputSummary } : {}),
+    });
+  }
+  return out;
+}
+
+function extractAssistantError(info: Record<string, unknown> | null): string | undefined {
+  if (!info || !info.error || typeof info.error !== 'object') return undefined;
+  const errObj = info.error as Record<string, unknown>;
+  const name = typeof errObj.name === 'string' ? errObj.name : 'OpenCodeError';
+  const data = errObj.data && typeof errObj.data === 'object' ? (errObj.data as Record<string, unknown>) : null;
+  const msg =
+    typeof data?.message === 'string'
+      ? data.message
+      : typeof errObj.message === 'string'
+        ? errObj.message
+        : '';
+  return redactAllSecrets(msg ? `${name}: ${msg}` : name).slice(0, 300);
+}
+
 function extractTextFromOpenCodePayload(payload: unknown): {
   text: string;
   structuredPatches: ParsedFileBlock[];
+  toolCalls: OpenCodeToolCallSummary[];
+  assistantError?: string;
   model?: string;
 } {
   if (typeof payload === 'string') {
-    return { text: payload, structuredPatches: [] };
+    return { text: payload, structuredPatches: [], toolCalls: [] };
   }
   if (!payload || typeof payload !== 'object') {
-    return { text: '', structuredPatches: [] };
+    return { text: '', structuredPatches: [], toolCalls: [] };
   }
 
   const obj = payload as Record<string, unknown>;
@@ -320,11 +425,14 @@ function extractTextFromOpenCodePayload(payload: unknown): {
   }
 
   const partsText: string[] = [];
+  const toolCalls = Array.isArray(obj.parts) ? extractToolCallsFromParts(obj.parts) : [];
   if (Array.isArray(obj.parts)) {
     for (const part of obj.parts) {
       if (part && typeof part === 'object') {
         const p = part as Record<string, unknown>;
-        if (typeof p.text === 'string' && p.text.trim()) {
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          partsText.push(p.text);
+        } else if (!p.type && typeof p.text === 'string' && p.text.trim()) {
           partsText.push(p.text);
         } else if (typeof p.content === 'string' && p.content.trim()) {
           partsText.push(p.content);
@@ -340,16 +448,21 @@ function extractTextFromOpenCodePayload(payload: unknown): {
     (typeof obj.message === 'string' ? obj.message : '');
 
   const info = obj.info && typeof obj.info === 'object' ? (obj.info as Record<string, unknown>) : null;
+  const assistantError = extractAssistantError(info);
   const model =
     typeof obj.model === 'string'
       ? obj.model
-      : info && typeof info.modelID === 'string'
-        ? info.modelID
-        : undefined;
+      : info && typeof info.providerID === 'string' && typeof info.modelID === 'string'
+        ? `${info.providerID}/${info.modelID}`
+        : info && typeof info.modelID === 'string'
+          ? info.modelID
+          : undefined;
 
   return {
     text: directText,
     structuredPatches,
+    toolCalls,
+    ...(assistantError ? { assistantError } : {}),
     ...(model ? { model } : {}),
   };
 }
@@ -425,9 +538,10 @@ export class OpenCodeService {
         serverUrl: managed.serverUrl,
         password: managed.password,
         cliPath: explicitCli || managed.cliPath || '',
-        defaultModel,
+        defaultModel: defaultModel || managed.openRouterModel,
         managedInternally: true,
         openRouterProviderConnected: managed.openRouterProviderConnected,
+        openRouterModel: managed.openRouterModel,
       };
     }
 
@@ -443,9 +557,10 @@ export class OpenCodeService {
       serverUrl: explicitUrl,
       password: explicitPassword,
       cliPath: explicitCli || managed?.cliPath || '',
-      defaultModel,
+      defaultModel: defaultModel || managed?.openRouterModel,
       managedInternally: this.isInternalRuntimePreferred(),
       openRouterProviderConnected: false,
+      openRouterModel: managed?.openRouterModel,
     };
   }
 
@@ -481,10 +596,6 @@ export class OpenCodeService {
   }
 
   public async getHealthStatus(forceRefresh = false): Promise<OpenCodeHealthStatus> {
-    if (!forceRefresh && this.cachedHealth && Date.now() - this.cachedAtMs < 15_000) {
-      return this.cachedHealth;
-    }
-
     // Auto-start or await internal runtime if preferred and not yet active
     if (this.isInternalRuntimePreferred() && this.runtimeManager) {
       const currentManaged = this.runtimeManager.getManagedConnection();
@@ -494,6 +605,21 @@ export class OpenCodeService {
     }
 
     const cfg = this.getConfig();
+    const activeSafeUrl = cfg.serverUrl ? sanitizeServerUrlForStatus(cfg.serverUrl) : undefined;
+    const cachedUrlMismatch =
+      this.cachedHealth !== null &&
+      this.cachedHealth.available &&
+      this.cachedHealth.mode === 'http-server' &&
+      this.cachedHealth.serverUrl !== activeSafeUrl;
+    if (
+      !forceRefresh &&
+      !cachedUrlMismatch &&
+      this.cachedHealth &&
+      Date.now() - this.cachedAtMs < 15_000
+    ) {
+      return this.cachedHealth;
+    }
+
     const checkedAt = new Date().toISOString();
     const connectionMode = classifyOpenCodeConnectionMode(cfg.serverUrl);
     const runtimeEnvironment = detectRuntimeEnvironment();
@@ -573,6 +699,7 @@ export class OpenCodeService {
               managedInternally: cfg.managedInternally,
               apiCompatible: true,
               openRouterProviderConnected: cfg.openRouterProviderConnected,
+              ...(cfg.openRouterModel ? { openRouterModel: cfg.openRouterModel } : {}),
             };
             this.cachedAtMs = Date.now();
             return this.cachedHealth;
@@ -587,8 +714,8 @@ export class OpenCodeService {
       }
     }
 
-    // 2. Probe local OpenCode CLI binary cleanly with stripped env
-    if (cfg.cliPath) {
+    // 2. Probe local OpenCode CLI binary ONLY when NOT using internal managed HTTP server
+    if (cfg.cliPath && !cfg.managedInternally) {
       const cliCheck = await this.cliRunner({
         bin: cfg.cliPath,
         args: ['--version'],
@@ -618,7 +745,26 @@ export class OpenCodeService {
     }
 
     let unavailableReason: string;
-    if (cfg.serverUrl) {
+    if (cfg.managedInternally && this.runtimeManager && !cfg.serverUrl) {
+      const rt = await this.runtimeManager.getStatus(false).catch(() => null);
+      if (rt?.state === 'not_installed') {
+        unavailableReason =
+          rt.lastError ||
+          'OpenCode executable was not found. Install the pinned opencode-ai package or configure OPENCODE_SERVER_URL in Settings.';
+      } else if (rt?.state === 'starting' || rt?.state === 'bootstrapping') {
+        unavailableReason =
+          'Internal OpenCode runtime is still starting up. Retry shortly or check Settings → Internal Runtime.';
+      } else if (rt?.state === 'crashed' || rt?.state === 'unavailable') {
+        unavailableReason =
+          rt.lastError ||
+          rt.reason ||
+          'Internal OpenCode runtime failed to start or crashed. Check Settings → Internal Runtime for diagnostics.';
+      } else {
+        unavailableReason =
+          rt?.reason ||
+          'Internal OpenCode runtime is currently stopped. Restart it from Settings → Internal Runtime.';
+      }
+    } else if (cfg.serverUrl) {
       const safeUrl = sanitizeServerUrlForStatus(cfg.serverUrl) ?? cfg.serverUrl;
       if (lastHttpAuthStatus === 401 || lastHttpAuthStatus === 403) {
         unavailableReason = !cfg.password
@@ -753,6 +899,8 @@ export class OpenCodeService {
     auth: TerminalAuthContext;
     title?: string;
     model?: string;
+    agent?: 'build' | 'plan';
+    taskId?: string;
   }): Promise<OpenCodeSession> {
     const { challenge, workspaceDir } = await this.authorizeChallenge(
       params.challengeId,
@@ -765,6 +913,18 @@ export class OpenCodeService {
       params.title?.trim().slice(0, 120) || `OpenCode · ${challenge.title.slice(0, 60)}`;
     const model = params.model?.trim() || cfg.defaultModel;
 
+    const isBuildProject =
+      challenge.source === 'B345T 44 Project' ||
+      challenge.source === 'B345T 44 AI Studio Builder' ||
+      Boolean(this.builderManager?.isBuilderProjectId(challenge.id));
+    const effectiveAgent: 'build' | 'plan' =
+      params.agent === 'build' || params.agent === 'plan'
+        ? params.agent
+        : isBuildProject
+          ? 'build'
+          : 'plan';
+    const modelRef = OpenCodeRuntimeManager.splitOpenCodeModelRef(model);
+
     let remoteSessionId: string | undefined;
     if (status.available && status.mode === 'http-server' && cfg.serverUrl) {
       const headers: Record<string, string> = {
@@ -776,12 +936,21 @@ export class OpenCodeService {
         headers.Authorization = `Basic ${basicAuth}`;
       }
       try {
+        // OpenCode v1.19.6 POST /session expects model: { id, providerID } and PermissionRule[]
+        const sessionPayload: Record<string, unknown> = {
+          title: cleanTitle,
+          agent: effectiveAgent,
+          permission: buildSessionPermissionRuleset(isBuildProject),
+          ...(modelRef
+            ? { model: { id: modelRef.modelID, providerID: modelRef.providerID } }
+            : {}),
+        };
         const res = await this.fetchFn(
           `${cfg.serverUrl}/session?directory=${encodeURIComponent(workspaceDir)}`,
           {
             method: 'POST',
             headers,
-            body: JSON.stringify({ title: cleanTitle }),
+            body: JSON.stringify(sessionPayload),
             signal: AbortSignal.timeout(10_000),
           }
         );
@@ -792,7 +961,7 @@ export class OpenCodeService {
           }
         }
       } catch {
-        // Proceed with local session wrapper; message call can retry or fall back cleanly
+        // Proceed with local wrapper; sendMessage retries session creation and surfaces exact error
       }
     }
 
@@ -800,12 +969,14 @@ export class OpenCodeService {
     const session: OpenCodeSession = {
       sessionId: `oc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       challengeId: challenge.id,
+      ...(params.taskId ? { taskId: params.taskId } : {}),
       title: cleanTitle,
       ...(remoteSessionId ? { remoteSessionId } : {}),
       ...(model ? { model } : {}),
       status: status.available ? 'active' : 'fallback',
       workspaceScope: `/workspace (isolated: ${challenge.id})`,
       secretsExcluded: true,
+      initialPlanSent: false,
       messages: [],
       proposals: [],
       createdAt: now,
@@ -820,9 +991,81 @@ export class OpenCodeService {
     return session;
   }
 
+  public async markSessionInitialPlanSent(params: {
+    challengeId: string;
+    sessionId: string;
+    auth: TerminalAuthContext;
+    taskId: string;
+    planHash: string;
+  }): Promise<void> {
+    await this.authorizeChallenge(params.challengeId, params.auth);
+    const now = new Date().toISOString();
+    await this.openCodeStore.mutateRecord(params.auth.ownerId, params.challengeId, (rec) => {
+      const target = rec.sessions.find((s) => s.sessionId === params.sessionId);
+      if (target) {
+        target.taskId = params.taskId;
+        target.initialPlanSent = true;
+        target.initialPlanHash = params.planHash;
+        target.initialPlanSentAt = now;
+        target.updatedAt = now;
+      }
+    });
+  }
+
+  public async deleteSession(params: {
+    challengeId: string;
+    sessionId: string;
+    auth: TerminalAuthContext;
+  }): Promise<{ deleted: boolean; sessionId: string; remoteDeleted: boolean }> {
+    const { challenge, workspaceDir } = await this.authorizeChallenge(
+      params.challengeId,
+      params.auth
+    );
+    const record = await this.openCodeStore.getRecord(params.auth.ownerId, challenge.id);
+    const target = record.sessions.find((s) => s.sessionId === params.sessionId);
+    if (!target) {
+      throw new OpenCodeServiceError('OpenCode session not found in this challenge.', 404);
+    }
+
+    let remoteDeleted = false;
+    const cfg = this.getConfig();
+    if (target.remoteSessionId && cfg.enabled && cfg.serverUrl) {
+      const headers: Record<string, string> = {
+        'x-opencode-directory': workspaceDir,
+      };
+      if (cfg.password) {
+        const basicAuth = Buffer.from(`opencode:${cfg.password}`).toString('base64');
+        headers.Authorization = `Basic ${basicAuth}`;
+      }
+      try {
+        const res = await this.fetchFn(
+          `${cfg.serverUrl}/session/${encodeURIComponent(target.remoteSessionId)}?directory=${encodeURIComponent(workspaceDir)}`,
+          {
+            method: 'DELETE',
+            headers,
+            signal: AbortSignal.timeout(5_000),
+          }
+        );
+        remoteDeleted = res.ok || res.status === 404;
+      } catch {
+        remoteDeleted = false;
+      }
+    }
+
+    await this.openCodeStore.mutateRecord(params.auth.ownerId, challenge.id, (rec) => {
+      rec.sessions = rec.sessions.filter((s) => s.sessionId !== params.sessionId);
+      if (rec.activeSessionId === params.sessionId) {
+        rec.activeSessionId = rec.sessions[rec.sessions.length - 1]?.sessionId;
+      }
+    });
+
+    return { deleted: true, sessionId: params.sessionId, remoteDeleted };
+  }
+
   private async buildBoundedWorkspaceContext(
     challenge: Challenge,
-    workspaceDir: string
+    workspaceDir: string,
+    useNativeTools = false
   ): Promise<{ promptPrefix: string; includedFiles: string[] }> {
     const includedFiles: string[] = [];
     const snippets: string[] = [];
@@ -855,19 +1098,22 @@ export class OpenCodeService {
       snippets.push(`--- /workspace/${entry.name} ---\n${safeText}`);
     }
 
-    const isBuildProject = challenge.source === 'B345T 44 Project';
+    const isBuildProject =
+      challenge.source === 'B345T 44 Project' ||
+      challenge.source === 'B345T 44 AI Studio Builder' ||
+      Boolean(this.builderManager?.isBuilderProjectId(challenge.id));
     const promptPrefix = [
       isBuildProject
-        ? 'You are OpenCode operating as B345T 44’s internal workspace software engineering agent.'
-        : 'You are OpenCode operating as B345T 44’s internal workspace security & CTF analysis agent.',
+        ? 'You are OpenCode operating as B345T 44’s primary autonomous software engineering agent.'
+        : 'You are OpenCode operating as B345T 44’s isolated workspace security & CTF analysis agent.',
       'Security invariants:',
-      '- Scope strictly limited to the active isolated workspace.',
-      '- Do NOT suggest accessing environment variables, host paths outside /workspace, or external networks.',
-      '- To propose a file creation or edit inside /workspace, output explicit blocks formatted as:',
-      '  FILE: relative/path/file.ext',
-      '  ```language',
-      '  <full proposed file contents>',
-      '  ```',
+      '- Scope strictly limited to the active isolated workspace directory.',
+      '- Do NOT access environment variables, host paths outside the workspace, or external networks.',
+      useNativeTools && isBuildProject
+        ? '- Use your native file and search tools (read, glob, grep, list, write, edit, patch) to inspect, create, and update project files directly in the active workspace.'
+        : useNativeTools
+          ? '- Use your native read-only inspection tools (read, glob, grep, list) to examine challenge files directly in the active workspace.\n- To propose a solve script or file change inside the workspace (human approval required), output explicit blocks formatted as:\n  FILE: relative/path/file.ext\n  ```language\n  <full proposed file contents>\n  ```'
+          : '- To propose a file creation or edit inside the workspace (human approval required), output explicit blocks formatted as:\n  FILE: relative/path/file.ext\n  ```language\n  <full proposed file contents>\n  ```',
       '',
       `${isBuildProject ? 'Project' : 'Challenge'} Title: ${redactAllSecrets(challenge.title)}`,
       `Category: ${challenge.category} | Difficulty: ${challenge.difficulty}`,
@@ -876,9 +1122,11 @@ export class OpenCodeService {
         ? `Instance Detection: ${challenge.instanceDetection.status}${challenge.instanceDetection.hostname && challenge.instanceDetection.port ? ` (${challenge.instanceDetection.protocol ?? 'tcp'}://${challenge.instanceDetection.hostname}:${challenge.instanceDetection.port}, terminalAllowed=${Boolean(challenge.instance?.allowedInNetworkPolicy)})` : ''}. Never invent remote endpoints or credentials.`
         : '',
       challenge.notes ? `Execution Context:\n${redactAllSecrets(challenge.notes).slice(0, 1000)}` : '',
-      snippets.length > 0
+      !useNativeTools && snippets.length > 0
         ? `Bounded Workspace Files (${snippets.length}):\n${snippets.join('\n\n')}`
-        : 'Workspace has no readable text files yet.',
+        : includedFiles.length > 0
+          ? `Workspace files currently present (${includedFiles.length}): ${includedFiles.join(', ')}`
+          : 'Workspace has no readable text files yet.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -980,6 +1228,7 @@ export class OpenCodeService {
     auth: TerminalAuthContext;
     prompt: string;
     model?: string;
+    agent?: 'build' | 'plan';
     onChunk?: (chunk: string) => void;
   }): Promise<{
     session: OpenCodeSession;
@@ -1019,66 +1268,196 @@ export class OpenCodeService {
     const cfg = this.getConfig();
     const shouldForceRefresh = Boolean(cfg.enabled && cfg.serverUrl && !this.cachedHealth?.available);
     const status = await this.getHealthStatus(shouldForceRefresh);
+    const isBuildProject =
+      challenge.source === 'B345T 44 Project' ||
+      challenge.source === 'B345T 44 AI Studio Builder' ||
+      Boolean(this.builderManager?.isBuilderProjectId(challenge.id));
+    const effectiveAgent: 'build' | 'plan' =
+      params.agent === 'build' || params.agent === 'plan'
+        ? params.agent
+        : isBuildProject
+          ? 'build'
+          : 'plan';
+    const useNativeTools = status.available && status.mode === 'http-server';
+
     const { promptPrefix, includedFiles } = await this.buildBoundedWorkspaceContext(
       challenge,
-      workspaceDir
+      workspaceDir,
+      useNativeTools
     );
     const combinedPrompt = `${promptPrefix}\n\nOperator Request:\n${cleanPrompt}`;
 
     let replyText = '';
     let parsedBlocks: ParsedFileBlock[] = [];
+    let toolCalls: OpenCodeToolCallSummary[] = [];
+    const modifiedFiles: string[] = [];
+    let streamedAnyChunk = false;
     let resolvedModel = params.model?.trim() || existingSession.model || cfg.defaultModel;
+    const modelRef = OpenCodeRuntimeManager.splitOpenCodeModelRef(resolvedModel);
     let nextRemoteSessionId = existingSession.remoteSessionId;
     const warnings: string[] = [];
+    const callTimeoutMs = getOpenCodeCallTimeoutMs();
 
     if (status.available && status.mode === 'http-server' && cfg.serverUrl) {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-opencode-directory': workspaceDir,
+      const buildHeaders = (password?: string): Record<string, string> => {
+        const h: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'x-opencode-directory': workspaceDir,
+        };
+        if (password) {
+          const basicAuth = Buffer.from(`opencode:${password}`).toString('base64');
+          h.Authorization = `Basic ${basicAuth}`;
+        }
+        return h;
       };
-      if (cfg.password) {
-        const basicAuth = Buffer.from(`opencode:${cfg.password}`).toString('base64');
-        headers.Authorization = `Basic ${basicAuth}`;
-      }
 
-      const createRemoteSession = async (): Promise<string | undefined> => {
+      const createRemoteSession = async (
+        serverUrl: string,
+        headers: Record<string, string>
+      ): Promise<string> => {
+        // OpenCode v1.19.6 POST /session expects model: { id, providerID } and PermissionRule[]
+        const sessionPayload: Record<string, unknown> = {
+          title: existingSession.title,
+          agent: effectiveAgent,
+          permission: buildSessionPermissionRuleset(isBuildProject),
+          ...(modelRef
+            ? { model: { id: modelRef.modelID, providerID: modelRef.providerID } }
+            : {}),
+        };
         const createRes = await this.fetchFn(
-          `${cfg.serverUrl}/session?directory=${encodeURIComponent(workspaceDir)}`,
+          `${serverUrl}/session?directory=${encodeURIComponent(workspaceDir)}`,
           {
             method: 'POST',
             headers,
-            body: JSON.stringify({ title: existingSession.title }),
+            body: JSON.stringify(sessionPayload),
             signal: AbortSignal.timeout(10_000),
           }
         );
-        if (createRes.ok) {
-          const createdJson = (await createRes.json()) as { id?: unknown };
-          if (typeof createdJson.id === 'string' && createdJson.id.trim()) {
-            return createdJson.id.trim();
-          }
+        if (createRes.status === 401 || createRes.status === 403) {
+          throw new Error(
+            `OpenCode authentication failed (HTTP ${createRes.status}) while creating a session.`
+          );
         }
-        return undefined;
+        if (!createRes.ok) {
+          const errBody = await createRes.text().catch(() => '');
+          throw new Error(
+            `OpenCode session creation failed (HTTP ${createRes.status}): ${redactAllSecrets(errBody).slice(0, 180)}`
+          );
+        }
+        const createdJson = (await createRes.json()) as { id?: unknown };
+        if (typeof createdJson.id === 'string' && createdJson.id.trim()) {
+          return createdJson.id.trim();
+        }
+        throw new Error('OpenCode session creation returned an invalid response without a session id.');
+      };
+
+      // Best-effort SSE listener during execution to stream real events and reject disallowed permissions
+      const eventAbort = new AbortController();
+      const startEventWatcher = (serverUrl: string, headers: Record<string, string>) => {
+        void (async () => {
+          try {
+            const evRes = await this.fetchFn(
+              `${serverUrl}/event?directory=${encodeURIComponent(workspaceDir)}`,
+              {
+                method: 'GET',
+                headers: { ...headers, Accept: 'text/event-stream' },
+                signal: eventAbort.signal,
+              }
+            );
+            if (!evRes.ok || !evRes.body) return;
+            const reader = evRes.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            while (!eventAbort.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split('\n');
+              buf = lines.pop() ?? '';
+              for (const line of lines) {
+                if (!line.startsWith('data:')) continue;
+                const raw = line.slice(5).trim();
+                if (!raw) continue;
+                try {
+                  const ev = JSON.parse(raw) as {
+                    type?: string;
+                    properties?: Record<string, unknown>;
+                  };
+                  const evType = ev.type ?? '';
+                  const props = ev.properties ?? {};
+                  // Auto-reject disallowed permissions so OpenCode never hangs
+                  if (
+                    (evType === 'permission.asked' || evType === 'permission.updated') &&
+                    typeof props.id === 'string'
+                  ) {
+                    const perm = typeof props.permission === 'string' ? props.permission : '';
+                    const isDisallowed =
+                      perm === 'bash' || perm === 'webfetch' || perm === 'external_directory';
+                    if (isDisallowed) {
+                      void this.fetchFn(
+                        `${serverUrl}/permission/${encodeURIComponent(props.id)}/reply?directory=${encodeURIComponent(workspaceDir)}`,
+                        {
+                          method: 'POST',
+                          headers,
+                          body: JSON.stringify({
+                            reply: 'reject',
+                            message: 'Blocked by B345T 44 workspace security policy.',
+                          }),
+                          signal: AbortSignal.timeout(5_000),
+                        }
+                      ).catch(() => {});
+                    }
+                  } else if (
+                    evType === 'message.part.updated' &&
+                    params.onChunk &&
+                    typeof (props.part as { text?: unknown } | undefined)?.text === 'string' &&
+                    props.sessionID === nextRemoteSessionId
+                  ) {
+                    streamedAnyChunk = true;
+                    params.onChunk(
+                      redactAllSecrets(String((props.part as { text: string }).text)).slice(-160)
+                    );
+                  }
+                } catch {
+                  // Ignore malformed SSE event payloads
+                }
+              }
+            }
+          } catch {
+            // Stream closed or aborted
+          }
+        })();
       };
 
       const sendWithReconnection = async (): Promise<Response> => {
         for (let attempt = 0; attempt < 2; attempt += 1) {
+          const liveCfg = attempt === 0 ? cfg : this.getConfig();
+          const activeUrl = liveCfg.serverUrl || cfg.serverUrl;
+          const headers = buildHeaders(attempt === 0 ? cfg.password : liveCfg.password || cfg.password);
           try {
             if (!nextRemoteSessionId) {
-              nextRemoteSessionId = await createRemoteSession();
+              nextRemoteSessionId = await createRemoteSession(activeUrl, headers);
             }
 
-            const targetPath = nextRemoteSessionId
-              ? `${cfg.serverUrl}/session/${encodeURIComponent(nextRemoteSessionId)}/message?directory=${encodeURIComponent(workspaceDir)}`
-              : `${cfg.serverUrl}/session/message?directory=${encodeURIComponent(workspaceDir)}`;
+            if (attempt === 0) {
+              startEventWatcher(activeUrl, headers);
+            }
+
+            const targetPath = `${activeUrl}/session/${encodeURIComponent(nextRemoteSessionId)}/message?directory=${encodeURIComponent(workspaceDir)}`;
+            // OpenCode v1.19.6 POST /session/{id}/message strictly requires model: { providerID, modelID }
+            const msgPayload: Record<string, unknown> = {
+              agent: effectiveAgent,
+              ...(modelRef
+                ? { model: { providerID: modelRef.providerID, modelID: modelRef.modelID } }
+                : {}),
+              parts: [{ type: 'text', text: combinedPrompt }],
+            };
 
             const msgRes = await this.fetchFn(targetPath, {
               method: 'POST',
               headers,
-              body: JSON.stringify({
-                ...(resolvedModel ? { model: resolvedModel } : {}),
-                parts: [{ type: 'text', text: combinedPrompt }],
-              }),
-              signal: AbortSignal.timeout(OPENCODE_CALL_TIMEOUT_MS),
+              body: JSON.stringify(msgPayload),
+              signal: AbortSignal.timeout(callTimeoutMs),
             });
 
             // Sidecar restart can invalidate in-memory remote session IDs (404/410); recreate once
@@ -1097,7 +1476,14 @@ export class OpenCodeService {
 
             return msgRes;
           } catch (err) {
-            if (attempt === 0) {
+            const errMsg = err instanceof Error ? err.message : '';
+            if (attempt === 0 && !/authentication failed|HTTP 401|HTTP 403/i.test(errMsg)) {
+              // Refresh managed internal runtime once if it restarted on a new port
+              if (this.isInternalRuntimePreferred() && this.runtimeManager) {
+                this.resetCache();
+                await this.getHealthStatus(true).catch(() => null);
+                nextRemoteSessionId = undefined;
+              }
               if (this.retryDelayMs > 0) {
                 await new Promise((r) => setTimeout(r, this.retryDelayMs));
               }
@@ -1114,12 +1500,13 @@ export class OpenCodeService {
 
         if (!msgRes.ok) {
           const errBody = await msgRes.text().catch(() => '');
-          throw new Error(`OpenCode HTTP ${msgRes.status}: ${errBody.slice(0, 200)}`);
+          throw new Error(`OpenCode HTTP ${msgRes.status}: ${redactAllSecrets(errBody).slice(0, 220)}`);
         }
 
         const json = (await msgRes.json()) as unknown;
         const extracted = extractTextFromOpenCodePayload(json);
         replyText = redactAllSecrets(extracted.text).trim();
+        toolCalls = extracted.toolCalls;
         parsedBlocks = [
           ...extracted.structuredPatches,
           ...extractFileBlocksFromReply(replyText),
@@ -1127,15 +1514,51 @@ export class OpenCodeService {
         if (extracted.model) {
           resolvedModel = extracted.model;
         }
+        if (extracted.assistantError) {
+          warnings.push(`OpenCode provider/agent error: ${extracted.assistantError}`);
+        }
+
+        // Fetch real native workspace file diffs recorded by OpenCode on disk
+        if (nextRemoteSessionId) {
+          const diffHeaders = buildHeaders(cfg.password);
+          try {
+            const diffRes = await this.fetchFn(
+              `${cfg.serverUrl}/session/${encodeURIComponent(nextRemoteSessionId)}/diff?directory=${encodeURIComponent(workspaceDir)}`,
+              {
+                method: 'GET',
+                headers: diffHeaders,
+                signal: AbortSignal.timeout(5_000),
+              }
+            );
+            if (diffRes.ok) {
+              const diffs = (await diffRes.json()) as Array<{ file?: unknown }>;
+              if (Array.isArray(diffs)) {
+                const seen = new Set<string>();
+                for (const d of diffs) {
+                  if (typeof d?.file !== 'string') continue;
+                  const check = validateProposedRelativePath(d.file);
+                  if (check.ok && !seen.has(check.relativePath)) {
+                    seen.add(check.relativePath);
+                    modifiedFiles.push(check.relativePath);
+                  }
+                }
+              }
+            }
+          } catch {
+            // Non-fatal; workspace inspection remains authoritative
+          }
+        }
       } catch (err) {
         this.resetCache();
         const msg = err instanceof Error ? err.message : 'OpenCode HTTP request failed.';
         warnings.push(`OpenCode server call fell back gracefully: ${redactAllSecrets(msg)}`);
+      } finally {
+        eventAbort.abort();
       }
-    } else if (status.available && status.mode === 'cli' && cfg.cliPath) {
+    } else if (status.available && status.mode === 'cli' && cfg.cliPath && !cfg.managedInternally) {
       const cliArgs = ['run', '--format', 'json'];
-      if (resolvedModel) {
-        cliArgs.push('--model', resolvedModel);
+      if (modelRef) {
+        cliArgs.push('--model', `${modelRef.providerID}/${modelRef.modelID}`);
       }
       cliArgs.push(combinedPrompt);
 
@@ -1144,7 +1567,7 @@ export class OpenCodeService {
         args: cliArgs,
         cwd: workspaceDir,
         env: buildSanitizedCliEnv(),
-        timeoutMs: OPENCODE_CALL_TIMEOUT_MS,
+        timeoutMs: callTimeoutMs,
       });
 
       if (cliRes.exitCode === 0 && cliRes.stdout.trim()) {
@@ -1163,6 +1586,9 @@ export class OpenCodeService {
               if (extracted.text) {
                 textChunks.push(extracted.text);
               }
+              if (extracted.toolCalls.length > 0) {
+                toolCalls.push(...extracted.toolCalls);
+              }
             } catch {
               textChunks.push(trimmed);
             }
@@ -1172,6 +1598,7 @@ export class OpenCodeService {
 
         const extracted = extractTextFromOpenCodePayload(parsedCli);
         replyText = redactAllSecrets(extracted.text || cliRes.stdout).trim();
+        toolCalls = [...toolCalls, ...extracted.toolCalls];
         parsedBlocks = [
           ...extracted.structuredPatches,
           ...extractFileBlocksFromReply(replyText),
@@ -1183,7 +1610,7 @@ export class OpenCodeService {
       }
     }
 
-    if (!replyText) {
+    if (!replyText && modifiedFiles.length === 0 && toolCalls.length === 0) {
       warnings.push(
         status.available
           ? 'OpenCode returned an empty response; displaying bounded local guidance.'
@@ -1196,9 +1623,11 @@ export class OpenCodeService {
         '',
         'You can inspect Runtime Diagnostics in Settings -> Internal Runtime Status or restart the internal OpenCode runtime from there if a transient issue occurred.',
       ].join('\n');
+    } else if (!replyText && modifiedFiles.length > 0) {
+      replyText = `OpenCode updated ${modifiedFiles.length} workspace file(s) using native tools: ${modifiedFiles.join(', ')}.`;
     }
 
-    if (params.onChunk) {
+    if (params.onChunk && !streamedAnyChunk) {
       const chunkSize = 80;
       for (let i = 0; i < replyText.length; i += chunkSize) {
         params.onChunk(replyText.slice(i, i + chunkSize));
@@ -1226,6 +1655,8 @@ export class OpenCodeService {
       content: replyText,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       proposalIds: createdProposals.map((p) => p.proposalId),
+      ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      ...(modifiedFiles.length > 0 ? { modifiedFiles, nativeDiffCount: modifiedFiles.length } : {}),
       warnings,
       createdAt: new Date().toISOString(),
     };

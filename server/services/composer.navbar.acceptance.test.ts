@@ -65,13 +65,14 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
     const html = renderToStaticMarkup(React.createElement(App));
 
     assert.doesNotMatch(html, /New Challenge/);
-    assert.match(html, />Home</);
+    assert.match(html, />CLI Workspace</);
+    assert.match(html, />Auto Task</);
     assert.match(html, />Projects</);
     assert.match(html, />History</);
     assert.match(html, />Settings</);
-    assert.match(html, />Technical Details</);
+    assert.match(html, />Diagnostics</);
     assert.match(html, />New Task</);
-    assert.match(html, /What do you want to build today\?/);
+    assert.match(html, /OpenRouter Chat/);
   });
 
   it('renders simplified HeroComposer with description input, file attach, Solve button, and validation states without manual selectors', () => {

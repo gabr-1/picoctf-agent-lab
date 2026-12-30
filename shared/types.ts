@@ -1339,6 +1339,7 @@ export interface OpenCodeHealthStatus {
   managedInternally?: boolean;
   apiCompatible?: boolean;
   openRouterProviderConnected?: boolean;
+  openRouterModel?: string;
 }
 
 export type OpenCodeRuntimeState =
@@ -1400,6 +1401,10 @@ export interface OpenCodeRuntimeStatus {
   apiCompatible: boolean;
   apiProbes: OpenCodeApiProbeSummary;
   openRouterProviderConnected: boolean;
+  openRouterModel?: string;
+  openRouterConfigWritten?: boolean;
+  nativeCatalogFreeCount?: number;
+  nativeCatalogToolcallFreeCount?: number;
   restartCount: number;
   maxAutoRestarts: number;
   credentialRotatedAt?: string;
@@ -1500,6 +1505,15 @@ export interface OpenCodeProposal {
   decisionNote?: string;
 }
 
+export interface OpenCodeToolCallSummary {
+  tool: string;
+  callId: string;
+  status: 'pending' | 'running' | 'completed' | 'error';
+  title?: string;
+  inputSummary?: string;
+  outputSummary?: string;
+}
+
 export interface OpenCodeMessage {
   id: string;
   sessionId: string;
@@ -1508,6 +1522,9 @@ export interface OpenCodeMessage {
   content: string;
   model?: string;
   proposalIds: string[];
+  toolCalls?: OpenCodeToolCallSummary[];
+  modifiedFiles?: string[];
+  nativeDiffCount?: number;
   warnings: string[];
   createdAt: string;
 }
@@ -1515,12 +1532,16 @@ export interface OpenCodeMessage {
 export interface OpenCodeSession {
   sessionId: string;
   challengeId: string;
+  taskId?: string;
   title: string;
   remoteSessionId?: string;
   model?: string;
   status: 'active' | 'fallback';
   workspaceScope: string;
   secretsExcluded: true;
+  initialPlanSent?: boolean;
+  initialPlanHash?: string;
+  initialPlanSentAt?: string;
   messages: OpenCodeMessage[];
   proposals: OpenCodeProposal[];
   createdAt: string;
@@ -1834,6 +1855,73 @@ export interface BuildProjectResult {
   usdCeiling: number | null;
 }
 
+export interface ImplementationPlanStep {
+  step: number;
+  description: string;
+  expectedResult: string;
+}
+
+export interface ImplementationPlan {
+  taskId: string;
+  workspaceId: string;
+  workspaceType: 'builder' | 'ctf';
+  originalRequest: string;
+  taskClassification: string;
+  projectContext: {
+    existingProject: boolean;
+    projectName: string;
+    workspacePath: string;
+  };
+  analysis: {
+    requirements: string[];
+    assumptions: string[];
+    technicalDecisions: string[];
+    risks: string[];
+  };
+  architecture: {
+    frontend: string[];
+    backend: string[];
+    database: string[];
+    integrations: string[];
+  };
+  implementationPlan: ImplementationPlanStep[];
+  dependencies: string[];
+  acceptanceCriteria: string[];
+  testingPlan: string[];
+  securityRequirements: string[];
+  completionRequirements: string[];
+}
+
+export interface PlanValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  planHash: string;
+  refined: boolean;
+}
+
+export interface PlanningSpecialistContribution {
+  specialist: string;
+  status: 'completed' | 'skipped' | 'failed';
+  summary: string;
+  modelUsed?: string;
+}
+
+export interface OpenCodeHandoffRecord {
+  taskId: string;
+  workspaceId: string;
+  sessionId?: string;
+  remoteSessionId?: string;
+  planHash: string;
+  initialMessageDelivered: boolean;
+  duplicatePrevented: boolean;
+  configuredModel?: string;
+  nativeFilesModified?: string[];
+  toolCalls?: OpenCodeToolCallSummary[];
+  deliveredAt?: string;
+  error?: string;
+}
+
 export interface DualTaskTechnicalDetails {
   workspace: {
     workspaceId: string;
@@ -1842,6 +1930,25 @@ export interface DualTaskTechnicalDetails {
     terminalDriver: TerminalDriverKind | 'unavailable';
     terminalConnected: boolean;
     networkMode: NetworkPolicyMode | 'offline';
+  };
+  planning?: {
+    status:
+      | 'completed'
+      | 'unconfigured'
+      | 'auth_failed'
+      | 'no_eligible_model'
+      | 'invalid_plan'
+      | 'timeout'
+      | 'failed'
+      | 'deterministic_fallback';
+    source: 'openrouter_ai' | 'deterministic_fallback' | 'none';
+    validationPassed: boolean;
+    validationErrors: string[];
+    planHash?: string;
+    specialistsConsulted: string[];
+    modelsUsed: string[];
+    refined: boolean;
+    error?: string;
   };
   openRouter: {
     configured: boolean;
@@ -1862,6 +1969,10 @@ export interface DualTaskTechnicalDetails {
     mode: OpenCodeHealthStatus['mode'];
     connectionMode?: OpenCodeConnectionMode;
     sessionId?: string;
+    remoteSessionId?: string;
+    configuredModel?: string;
+    initialPlanDelivered?: boolean;
+    duplicatePrevented?: boolean;
     proposedFilesCount: number;
     appliedFilesCount: number;
     statusReason: string;
@@ -2006,6 +2117,9 @@ export interface PublicDualTaskResult {
   stage: DualTaskProgressStage;
   status: 'running' | 'completed' | 'needs_clarification' | 'failed' | 'cancelled';
   analystDecision?: AnalystClassificationDecision;
+  implementationPlan?: ImplementationPlan;
+  planValidation?: PlanValidationResult;
+  openCodeHandoff?: OpenCodeHandoffRecord;
   clarificationQuestion?: string;
   clarificationCandidates?: Array<{
     workspaceType: 'builder' | 'ctf';

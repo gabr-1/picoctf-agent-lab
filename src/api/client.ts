@@ -1101,7 +1101,7 @@ export async function fetchOpenCodeWorkspace(
 
 export async function createOpenCodeSession(
   challengeId: string,
-  payload: { title?: string; model?: string } = {}
+  payload: { title?: string; model?: string; agent?: 'build' | 'plan' } = {}
 ): Promise<OpenCodeSession> {
   const res = await authorizedFetch(`/api/opencode/${encodeURIComponent(challengeId)}/sessions`, {
     method: 'POST',
@@ -1110,6 +1110,17 @@ export async function createOpenCodeSession(
   });
   const data = await parseJsonResponse<{ session: OpenCodeSession }>(res);
   return data.session;
+}
+
+export async function deleteOpenCodeSession(
+  challengeId: string,
+  sessionId: string
+): Promise<{ deleted: boolean; sessionId: string; remoteDeleted: boolean }> {
+  const res = await authorizedFetch(
+    `/api/opencode/${encodeURIComponent(challengeId)}/sessions/${encodeURIComponent(sessionId)}`,
+    { method: 'DELETE' }
+  );
+  return parseJsonResponse<{ deleted: boolean; sessionId: string; remoteDeleted: boolean }>(res);
 }
 
 export interface OpenCodeMessageOutcome {
@@ -1122,7 +1133,7 @@ export interface OpenCodeMessageOutcome {
 export async function sendOpenCodeMessage(
   challengeId: string,
   sessionId: string,
-  payload: { prompt: string; model?: string }
+  payload: { prompt: string; model?: string; agent?: 'build' | 'plan' }
 ): Promise<OpenCodeMessageOutcome> {
   const res = await authorizedFetch(
     `/api/opencode/${encodeURIComponent(challengeId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
@@ -1138,7 +1149,7 @@ export async function sendOpenCodeMessage(
 export async function streamOpenCodeMessage(
   challengeId: string,
   sessionId: string,
-  payload: { prompt: string; model?: string },
+  payload: { prompt: string; model?: string; agent?: 'build' | 'plan' },
   onChunk: (chunk: string) => void
 ): Promise<OpenCodeMessageOutcome> {
   const res = await authorizedFetch(

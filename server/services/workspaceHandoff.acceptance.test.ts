@@ -291,12 +291,116 @@ async function createAcceptanceHarness(options?: {
   });
   await solveService.init();
 
+  const mockExecutionService = {
+    handoffValidatedPlan: async (params: {
+      plan: { taskId: string; workspaceId: string; workspaceType: 'builder' | 'ctf'; originalRequest: string };
+      validation: { planHash: string };
+      autoApplySafeFiles: boolean;
+    }) => {
+      if (options?.failExecution) {
+        return {
+          used: false,
+          health: {
+            enabled: true,
+            available: false,
+            mode: 'managed' as const,
+            connectionMode: 'internal' as const,
+            reason: 'Simulated execution failure.',
+            checkedAt: new Date().toISOString(),
+          },
+          handoff: {
+            taskId: params.plan.taskId,
+            workspaceId: params.plan.workspaceId,
+            planHash: params.validation.planHash,
+            initialMessageDelivered: false,
+            duplicatePrevented: false,
+            error: 'Simulated execution failure.',
+          },
+          responseText: '',
+          proposals: [],
+          proposedFilesCount: 0,
+          appliedFiles: [],
+          error: 'Simulated execution failure.',
+          warnings: ['Simulated execution failure.'],
+        };
+      }
+      const appliedFiles: string[] = [];
+      if (params.plan.workspaceType === 'builder' && params.autoApplySafeFiles) {
+        const wsDir = builderManager.isBuilderProjectId(params.plan.workspaceId)
+          ? await builderManager.resolveWorkspacePath(params.plan.workspaceId)
+          : await store.resolveWorkspacePath(params.plan.workspaceId);
+        if (wsDir) {
+          await fs.mkdir(wsDir, { recursive: true });
+          const darkMode = /dark mode/i.test(params.plan.originalRequest);
+          await fs.writeFile(
+            path.join(wsDir, 'index.html'),
+            darkMode
+              ? '<!doctype html><html><body><h1>SaaS Pricing</h1><button id="theme-toggle">Dark Mode</button><script src="app.js"></script></body></html>\n'
+              : '<!doctype html><html><body><h1>SaaS Pricing</h1><script src="app.js"></script></body></html>\n',
+            'utf-8'
+          );
+          await fs.writeFile(
+            path.join(wsDir, 'app.js'),
+            darkMode
+              ? "console.log('pricing ready with dark mode toggle');\n"
+              : "console.log('pricing ready');\n",
+            'utf-8'
+          );
+          appliedFiles.push('index.html', 'app.js');
+        }
+      }
+      return {
+        used: true,
+        health: {
+          enabled: true,
+          available: true,
+          mode: 'managed' as const,
+          connectionMode: 'internal' as const,
+          reason: 'Mocked OpenCode ready.',
+          checkedAt: new Date().toISOString(),
+        },
+        sessionId: `oc_${params.plan.taskId}`,
+        handoff: {
+          taskId: params.plan.taskId,
+          workspaceId: params.plan.workspaceId,
+          sessionId: `oc_${params.plan.taskId}`,
+          planHash: params.validation.planHash,
+          initialMessageDelivered: true,
+          duplicatePrevented: false,
+          deliveredAt: new Date().toISOString(),
+        },
+        responseText: 'OpenCode executed validated plan.',
+        proposals: [],
+        proposedFilesCount: appliedFiles.length,
+        appliedFiles,
+        warnings: [],
+      };
+    },
+    sendCorrectionMessage: async () => ({
+      used: true,
+      health: null,
+      handoff: {
+        taskId: 'corr',
+        workspaceId: 'ws',
+        planHash: 'corr',
+        initialMessageDelivered: true,
+        duplicatePrevented: false,
+      },
+      responseText: 'No corrections needed.',
+      proposals: [],
+      proposedFilesCount: 0,
+      appliedFiles: [],
+      warnings: [],
+    }),
+  } as unknown as import('./OpenCodeExecutionService.js').OpenCodeExecutionService;
+
   const analystRouter = new AnalystRouterService({ store, registry, usageLedger });
   const buildAgent = new BuildAgentService({
     store,
     stage5Store,
     registry,
     openCodeService,
+    executionService: mockExecutionService,
     terminalService,
     usageLedger,
     builderManager,
@@ -332,6 +436,7 @@ async function createAcceptanceHarness(options?: {
     buildAgent,
     solveService,
     providerRegistry: registry,
+    executionService: mockExecutionService,
     terminalService,
     previewService,
     builderManager,
@@ -565,7 +670,7 @@ describe('Automatic Workspace Opening & Task Handoff Acceptance Suite', () => {
       assert.equal(s5Started.mode, 'ASSISTANT');
       assert.ok(s5Started.handoff);
       assert.equal(s5Started.handoff.workspaceType, 'assistant');
-      assert.match(s5Started.handoff.route, /^\/assistant\/conversations\/conv_/);
+      assert.match(s5Started.handoff.route, /^\/assistant\/conversations\/chat_/);
       const convId = s5Started.handoff.conversationId!;
 
       const s5Done = await h.dualOrchestrator.waitForTask(s5Started.taskId);
@@ -636,7 +741,8 @@ describe('Automatic Workspace Opening & Task Handoff Acceptance Suite', () => {
 
       // App SSR check
       const appHtml = renderToStaticMarkup(React.createElement(App));
-      assert.match(appHtml, /What do you want to build today\?/);
+      assert.match(appHtml, /CLI Workspace/);
+      assert.match(appHtml, /OpenRouter Chat/);
     } finally {
       await h.cleanup();
     }

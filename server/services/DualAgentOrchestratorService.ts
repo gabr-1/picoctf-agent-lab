@@ -52,6 +52,11 @@ import {
   buildHandoffPayload,
 } from '../../shared/workspaceRoutes.js';
 import type { ProjectPreviewService } from './ProjectPreviewService.js';
+import type { OpenCodeExecutionService } from './OpenCodeExecutionService.js';
+import {
+  OpenRouterPlanningService,
+  type PlanningRunResult,
+} from './OpenRouterPlanningService.js';
 import {
   resolveExistingWorkspaceCandidate,
   type WorkspaceMatchCandidate,
@@ -135,6 +140,8 @@ export interface DualAgentOrchestratorDeps {
   buildAgent: BuildAgentService;
   solveService: ChallengeSolveService;
   providerRegistry?: ProviderRegistry;
+  planningService?: OpenRouterPlanningService;
+  executionService?: OpenCodeExecutionService;
   terminalService?: SandboxTerminalService;
   previewService?: ProjectPreviewService;
   builderManager?: BuilderWorkspaceManager;
@@ -150,6 +157,8 @@ export class DualAgentOrchestratorService {
   private readonly buildAgent: BuildAgentService;
   private readonly solveService: ChallengeSolveService;
   private readonly providerRegistry?: ProviderRegistry;
+  private readonly planningService?: OpenRouterPlanningService;
+  private readonly executionService?: OpenCodeExecutionService;
   private readonly terminalService?: SandboxTerminalService;
   private readonly previewService?: ProjectPreviewService;
   private readonly builderManager?: BuilderWorkspaceManager;
@@ -170,6 +179,12 @@ export class DualAgentOrchestratorService {
     this.buildAgent = deps.buildAgent;
     this.solveService = deps.solveService;
     this.providerRegistry = deps.providerRegistry;
+    this.planningService =
+      deps.planningService ??
+      (deps.providerRegistry
+        ? new OpenRouterPlanningService({ registry: deps.providerRegistry })
+        : undefined);
+    this.executionService = deps.executionService;
     this.terminalService = deps.terminalService;
     this.previewService = deps.previewService;
     this.builderManager = deps.builderManager;
@@ -518,7 +533,7 @@ export class DualAgentOrchestratorService {
     let createdWorkspace = false;
 
     if (decision.mode === 'ASSISTANT') {
-      let convId = `conv_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      let convId = `chat_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       let convTitle = title.slice(0, 60);
       if (this.assistantService) {
         const conv = await this.assistantService.createConversation(convTitle);
@@ -2041,6 +2056,21 @@ export class DualAgentOrchestratorService {
           metrics: [
             { label: 'State', value: ocRt?.state ?? (ocHealth?.available ? 'running' : 'stopped') },
             { label: 'Version', value: ocRt?.binaryVersion ?? ocHealth?.version ?? 'Unavailable' },
+            {
+              label: 'Coding Model',
+              value: ocRt?.openRouterModel ?? ocHealth?.openRouterModel ?? (orConfigured ? 'Auto (free)' : 'Unset'),
+            },
+            {
+              label: 'OpenRouter Config',
+              value: ocRt?.openRouterConfigWritten ? 'Env-ref ready' : 'Pending',
+            },
+            {
+              label: 'Native Free Models',
+              value:
+                typeof ocRt?.nativeCatalogToolcallFreeCount === 'number'
+                  ? `${ocRt.nativeCatalogToolcallFreeCount} tool-call / ${ocRt.nativeCatalogFreeCount ?? ocRt.nativeCatalogToolcallFreeCount} free`
+                  : 'Pending probe',
+            },
           ],
         },
         {
@@ -2368,7 +2398,14 @@ export class DualAgentOrchestratorService {
 
         const now = new Date().toISOString();
         const configured =
-          this.providerRegistry?.listProviderSummaries().some((p) => p.configured) ?? false;
+          this.providerRegistry
+            ?.listProviderSummaries()
+            .some(
+              (p) =>
+                p.configured &&
+                p.id !== 'gemini-api' &&
+                Boolean(this.providerRegistry?.getProvider(p.id))
+            ) ?? false;
         const techDetails: DualTaskTechnicalDetails = {
           workspace: {
             workspaceId: workspace.id,
@@ -2395,6 +2432,21 @@ export class DualAgentOrchestratorService {
             freeOnlyDefault: buildRun.buildResult.freeOnlyMode,
             ...(buildRun.openRouterError ? { error: buildRun.openRouterError } : {}),
           },
+          ...(buildRun.planningRun
+            ? {
+                planning: {
+                  status: buildRun.planningRun.status,
+                  source: buildRun.planningRun.source,
+                  validationPassed: buildRun.planningRun.validation.valid,
+                  validationErrors: buildRun.planningRun.validation.errors,
+                  planHash: buildRun.planningRun.validation.planHash,
+                  specialistsConsulted: buildRun.planningRun.specialistsConsulted,
+                  modelsUsed: buildRun.planningRun.modelsUsed,
+                  refined: buildRun.planningRun.validation.refined,
+                  ...(buildRun.planningRun.error ? { error: buildRun.planningRun.error } : {}),
+                },
+              }
+            : {}),
           openCode: {
             enabled: buildRun.openCodeHealth?.enabled ?? false,
             available: buildRun.openCodeHealth?.available ?? false,
@@ -2403,6 +2455,16 @@ export class DualAgentOrchestratorService {
               ? { connectionMode: buildRun.openCodeHealth.connectionMode }
               : {}),
             ...(buildRun.openCodeSessionId ? { sessionId: buildRun.openCodeSessionId } : {}),
+            ...(buildRun.openCodeHandoff?.remoteSessionId
+              ? { remoteSessionId: buildRun.openCodeHandoff.remoteSessionId }
+              : {}),
+            ...(buildRun.openCodeHandoff?.configuredModel
+              ? { configuredModel: buildRun.openCodeHandoff.configuredModel }
+              : buildRun.openCodeHealth?.openRouterModel
+                ? { configuredModel: buildRun.openCodeHealth.openRouterModel }
+                : {}),
+            initialPlanDelivered: buildRun.openCodeHandoff?.initialMessageDelivered ?? false,
+            duplicatePrevented: buildRun.openCodeHandoff?.duplicatePrevented ?? false,
             proposedFilesCount: buildRun.openCodeProposedFilesCount,
             appliedFilesCount: buildRun.openCodeAppliedFilesCount,
             statusReason: buildRun.buildResult.openCodeStatusReason,
@@ -2446,6 +2508,9 @@ export class DualAgentOrchestratorService {
           status:
             buildRun.buildResult.buildStatus === 'blocked' ? 'failed' : 'completed',
           buildResult: buildRun.buildResult,
+          ...(buildRun.implementationPlan ? { implementationPlan: buildRun.implementationPlan } : {}),
+          ...(buildRun.planValidation ? { planValidation: buildRun.planValidation } : {}),
+          ...(buildRun.openCodeHandoff ? { openCodeHandoff: buildRun.openCodeHandoff } : {}),
           specialists: buildRun.specialists,
           ...(previewState ? { preview: previewState } : {}),
           conversationTurns: nextTurns,
@@ -2499,14 +2564,101 @@ export class DualAgentOrchestratorService {
 
       this.updateTask(taskId, {
         stage: 'agents_working',
-        summary: 'Coordinating CTF Challenge Lab specialist agents, OpenRouter, and OpenCode.',
+        summary: 'Planning the CTF investigation.',
       });
+
+      // Produce a validated CTF investigation plan via OpenRouter Intelligence Team
+      // and transmit it as OpenCode CLI's initial message (strictly isolated, no auto-apply).
+      let ctfPlanningRun: PlanningRunResult | undefined;
+      let ctfHandoff: PublicDualTaskResult['openCodeHandoff'] | undefined;
+      if (this.planningService) {
+        try {
+          const ctfFiles = (workspace.files ?? []).map((f) => f.originalName);
+          ctfPlanningRun = await this.planningService.createValidatedPlan({
+            taskId,
+            workspace,
+            workspaceType: 'ctf',
+            workspacePathLabel: `workspaces/challenges/${workspace.id}`,
+            requestText: rec.publicResult.requestText,
+            instructions: rec.publicResult.instructions,
+            decision,
+            existingFiles: ctfFiles,
+            modelChoice: rec.modelChoice,
+            ownerId: auth.ownerId,
+          });
+          this.appendExchange(taskId, {
+            round: 1,
+            actor: 'openrouter',
+            phase: 'plan',
+            summary:
+              ctfPlanningRun.source === 'openrouter_ai'
+                ? `CTF planning team (${ctfPlanningRun.specialistsConsulted.join(', ')}) produced a validated plan (${ctfPlanningRun.validation.planHash}).`
+                : `OpenRouter CTF planning skipped (${ctfPlanningRun.status}); prepared validated baseline plan (${ctfPlanningRun.validation.planHash}) for OpenCode.`,
+            artifactsReferenced: ctfFiles.slice(0, 8),
+            errorsDetected: ctfPlanningRun.error ? [ctfPlanningRun.error] : [],
+            timestamp: new Date().toISOString(),
+          });
+
+          if (this.executionService) {
+            const codingModelId = this.planningService.selectEligibleModelId({
+              workspace,
+              prompt: `${rec.publicResult.requestText}\n${decision.objective}`,
+              preferredModel: rec.modelChoice,
+            });
+            const ctfExec = await this.executionService.handoffValidatedPlan({
+              plan: ctfPlanningRun.plan,
+              validation: ctfPlanningRun.validation,
+              auth,
+              title: `CTF · ${workspace.title.slice(0, 48)}`,
+              codingModelId,
+              autoApplySafeFiles: false,
+            });
+            ctfHandoff = ctfExec.handoff;
+            this.appendExchange(taskId, {
+              round: 1,
+              actor: 'opencode',
+              phase: 'execute',
+              summary: ctfExec.handoff.duplicatePrevented
+                ? 'CTF investigation plan already delivered to this OpenCode session (duplicate prevented).'
+                : ctfExec.handoff.initialMessageDelivered
+                  ? 'Delivered validated CTF investigation plan to OpenCode (human approval required for any file changes).'
+                  : `OpenCode CTF handoff skipped: ${ctfExec.error ?? 'runtime unavailable'}.`,
+              artifactsReferenced: ctfFiles.slice(0, 8),
+              errorsDetected: ctfExec.error ? [ctfExec.error] : [],
+              timestamp: new Date().toISOString(),
+            });
+          }
+
+          this.updateTask(taskId, {
+            implementationPlan: ctfPlanningRun.plan,
+            planValidation: ctfPlanningRun.validation,
+            ...(ctfHandoff ? { openCodeHandoff: ctfHandoff } : {}),
+            summary: 'Starting CTF specialist analysis.',
+          });
+        } catch (planErr) {
+          const msg =
+            planErr instanceof Error ? planErr.message : 'CTF planning/handoff encountered an issue.';
+          this.updateTask(taskId, {
+            warnings: Array.from(new Set([...rec.publicResult.warnings, msg])),
+          });
+        }
+      }
 
       const analystPlanText = [
         `Analyst Objective: ${decision.objective}`,
         `Detected Domain: ${decision.detectedDomain}`,
-        'Execution Plan:',
-        ...decision.executionPlan.map((step, i) => `${i + 1}. ${step}`),
+        ...(ctfPlanningRun
+          ? [
+              `Validated Plan Hash: ${ctfPlanningRun.validation.planHash}`,
+              'Execution Plan:',
+              ...ctfPlanningRun.plan.implementationPlan.map(
+                (step) => `${step.step}. ${step.description}`
+              ),
+            ]
+          : [
+              'Execution Plan:',
+              ...decision.executionPlan.map((step, i) => `${i + 1}. ${step}`),
+            ]),
         rec.publicResult.instructions ? `\nUser Instructions:\n${rec.publicResult.instructions}` : '',
       ]
         .filter(Boolean)
@@ -2628,6 +2780,21 @@ export class DualAgentOrchestratorService {
                 ? { error: finalSolve.technicalDetails.openRouter.error }
                 : {}),
             },
+            ...(ctfPlanningRun
+              ? {
+                  planning: {
+                    status: ctfPlanningRun.status,
+                    source: ctfPlanningRun.source,
+                    validationPassed: ctfPlanningRun.validation.valid,
+                    validationErrors: ctfPlanningRun.validation.errors,
+                    planHash: ctfPlanningRun.validation.planHash,
+                    specialistsConsulted: ctfPlanningRun.specialistsConsulted,
+                    modelsUsed: ctfPlanningRun.modelsUsed,
+                    refined: ctfPlanningRun.validation.refined,
+                    ...(ctfPlanningRun.error ? { error: ctfPlanningRun.error } : {}),
+                  },
+                }
+              : {}),
             openCode: {
               enabled: finalSolve.technicalDetails.openCode.enabled,
               available: finalSolve.technicalDetails.openCode.available,
@@ -2635,9 +2802,19 @@ export class DualAgentOrchestratorService {
               ...(finalSolve.technicalDetails.openCode.connectionMode
                 ? { connectionMode: finalSolve.technicalDetails.openCode.connectionMode }
                 : {}),
-              ...(finalSolve.technicalDetails.openCode.sessionId
-                ? { sessionId: finalSolve.technicalDetails.openCode.sessionId }
+              ...(ctfHandoff?.sessionId
+                ? { sessionId: ctfHandoff.sessionId }
+                : finalSolve.technicalDetails.openCode.sessionId
+                  ? { sessionId: finalSolve.technicalDetails.openCode.sessionId }
+                  : {}),
+              ...(ctfHandoff?.remoteSessionId
+                ? { remoteSessionId: ctfHandoff.remoteSessionId }
                 : {}),
+              ...(ctfHandoff?.configuredModel
+                ? { configuredModel: ctfHandoff.configuredModel }
+                : {}),
+              initialPlanDelivered: ctfHandoff?.initialMessageDelivered ?? false,
+              duplicatePrevented: ctfHandoff?.duplicatePrevented ?? false,
               proposedFilesCount: finalSolve.technicalDetails.openCode.proposedFilesCount,
               appliedFilesCount: 0,
               statusReason: finalSolve.technicalDetails.openCode.statusReason,

@@ -115,8 +115,8 @@ export function ProjectsView({
     <section className="mx-auto w-full max-w-6xl py-4">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-cyan-500/20 pb-5">
         <div>
-          <div className="font-mono text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">
-            Platform A · AI Studio Builder
+          <div className="text-xs font-medium text-slate-400">
+            Software Projects
           </div>
           <h1 className="mt-1 font-display text-2xl font-semibold tracking-tight text-slate-50">
             Projects

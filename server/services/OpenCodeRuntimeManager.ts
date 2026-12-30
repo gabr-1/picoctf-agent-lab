@@ -157,6 +157,11 @@ export class OpenCodeRuntimeManager {
   private restartCount = 0;
   private stderrTail = '';
   private lastSyncedOpenRouterKeyHash = '';
+  private openRouterModel: string | undefined;
+  private openRouterConfigWritten = false;
+  private lastNativeCatalogFreeCount = 0;
+  private lastNativeCatalogToolcallFreeCount = 0;
+  private lastNativeFreeToolModels: Array<{ id: string; context: number; name: string }> = [];
 
   constructor(options: OpenCodeRuntimeManagerOptions) {
     this.rootDir = path.resolve(options.rootDir);
@@ -235,6 +240,7 @@ export class OpenCodeRuntimeManager {
     cliPath?: string;
     version?: string;
     openRouterProviderConnected: boolean;
+    openRouterModel?: string;
   } {
     const active =
       this.state === 'running' &&
@@ -246,7 +252,134 @@ export class OpenCodeRuntimeManager {
       ...(this.resolvedBinary ? { cliPath: this.resolvedBinary.binPath } : {}),
       ...(this.binaryVersion ? { version: this.binaryVersion } : {}),
       openRouterProviderConnected: this.lastOpenRouterProviderConnected,
+      ...(this.openRouterModel ? { openRouterModel: this.openRouterModel } : {}),
     };
+  }
+
+  public getConfiguredOpenRouterModel(): string | undefined {
+    return this.openRouterModel;
+  }
+
+  /**
+   * Formats a verified OpenRouter model ID into OpenCode's native provider/model format.
+   * Rejects empty values and accidental secret strings.
+   */
+  public static formatOpenCodeModelId(rawModelId: string | undefined): string | undefined {
+    const trimmed = (rawModelId ?? '').trim();
+    if (!trimmed || trimmed.length > 160) return undefined;
+    if (/^sk-or-v1-|^Bearer\s+/i.test(trimmed)) return undefined;
+    const lowered = trimmed.toLowerCase();
+    if (lowered === 'auto' || lowered === 'openrouter/auto') return undefined;
+    if (trimmed.startsWith('openrouter/')) return trimmed;
+    return `openrouter/${trimmed}`;
+  }
+
+  /**
+   * Splits a model identifier into OpenCode's native `{ providerID, modelID }` structure.
+   * Rejects empty strings, "auto", "openrouter/auto", and accidental secret tokens.
+   */
+  public static splitOpenCodeModelRef(
+    rawModelId: string | undefined
+  ): { providerID: string; modelID: string } | undefined {
+    const trimmed = (rawModelId ?? '').trim();
+    if (!trimmed || trimmed.length > 160) return undefined;
+    if (/^sk-or-v1-|^Bearer\s+/i.test(trimmed)) return undefined;
+    const lowered = trimmed.toLowerCase();
+    if (lowered === 'auto' || lowered === 'openrouter/auto') return undefined;
+    if (trimmed.startsWith('openrouter/')) {
+      const modelID = trimmed.slice('openrouter/'.length).trim();
+      if (!modelID || modelID.toLowerCase() === 'auto') return undefined;
+      return { providerID: 'openrouter', modelID };
+    }
+    return { providerID: 'openrouter', modelID: trimmed };
+  }
+
+  public getVerifiedFreeNativeModels(): Array<{ id: string; context: number; name: string }> {
+    return [...this.lastNativeFreeToolModels];
+  }
+
+  /**
+   * Selects a verified zero-cost (`input: 0, output: 0`) tool-calling model from
+   * OpenCode's own native `/provider` OpenRouter catalog, never falling back to a paid default.
+   */
+  public selectVerifiedFreeOpenRouterModel(): string | undefined {
+    if (this.lastNativeFreeToolModels.length === 0) return undefined;
+    // Prefer largest context window among concrete verified zero-cost tool-calling models
+    // (skip meta-routers like "openrouter/auto" which could route to paid models).
+    const sorted = [...this.lastNativeFreeToolModels].sort((a, b) => b.context - a.context);
+    for (const candidate of sorted) {
+      const formatted = OpenCodeRuntimeManager.formatOpenCodeModelId(candidate.id);
+      if (formatted) return formatted;
+    }
+    return undefined;
+  }
+
+  private async writeManagedOpenCodeConfig(): Promise<void> {
+    const configDir = path.join(this.runtimeHomeDir, 'config', 'opencode');
+    const configPath = path.join(configDir, 'opencode.jsonc');
+    await fs.mkdir(configDir, { recursive: true });
+
+    const explicitEnvModel = OpenCodeRuntimeManager.formatOpenCodeModelId(
+      this.targetEnv.OPENCODE_MODEL
+    );
+    const effectiveModel = explicitEnvModel ?? this.openRouterModel;
+    const hasOpenRouterKey = Boolean((this.targetEnv.OPENROUTER_API_KEY ?? '').trim());
+
+    // Reference OPENROUTER_API_KEY via OpenCode's native env substitution syntax so
+    // the raw secret is NEVER written to disk in opencode.jsonc or any project file.
+    // Global permissions stay restrictive; per-session rulesets unlock native workspace
+    // edits solely for isolated Builder project sessions.
+    const config: Record<string, unknown> = {
+      $schema: 'https://opencode.ai/config.json',
+      permission: {
+        edit: 'ask',
+        bash: 'deny',
+        webfetch: 'deny',
+        external_directory: 'deny',
+      },
+      provider: {
+        openrouter: {
+          options: {
+            ...(hasOpenRouterKey ? { apiKey: '{env:OPENROUTER_API_KEY}' } : {}),
+          },
+        },
+      },
+    };
+    if (effectiveModel) {
+      config.model = effectiveModel;
+      config.small_model = effectiveModel;
+    }
+
+    await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+    this.openRouterConfigWritten = true;
+    this.openRouterModel = effectiveModel;
+  }
+
+  /**
+   * Dynamically configures OpenCode's native OpenRouter coding model without user file edits.
+   * Restarts the managed server only if the active model changed while running.
+   */
+  public async configureOpenRouterModel(
+    rawModelId: string | undefined,
+    options?: { restartIfRunning?: boolean }
+  ): Promise<boolean> {
+    const formatted = OpenCodeRuntimeManager.formatOpenCodeModelId(rawModelId);
+    if (!formatted) return false;
+    const changed = formatted !== this.openRouterModel;
+    this.openRouterModel = formatted;
+    await this.writeManagedOpenCodeConfig().catch(() => {});
+    if (
+      changed &&
+      (options?.restartIfRunning ?? false) &&
+      this.state === 'running' &&
+      !this.isExternalUrlConfigured()
+    ) {
+      await this.restart().catch(() => {});
+    }
+    return changed;
   }
 
   public async probeHostingCapabilities(): Promise<HostingCapabilitiesReport> {
@@ -461,6 +594,7 @@ export class OpenCodeRuntimeManager {
       fs.mkdir(path.join(this.runtimeHomeDir, 'cache'), { recursive: true }),
       fs.mkdir(path.join(this.dataDir, 'workspaces'), { recursive: true }),
     ]);
+    await this.writeManagedOpenCodeConfig().catch(() => {});
   }
 
   public async start(): Promise<OpenCodeRuntimeStatus> {
@@ -562,6 +696,11 @@ export class OpenCodeRuntimeManager {
     this.lastError = undefined;
     this.lastSyncedOpenRouterKeyHash = this.hashKey(this.targetEnv.OPENROUTER_API_KEY);
 
+    if (this.shuttingDown) {
+      this.state = 'stopped';
+      return this.getStatus(false);
+    }
+
     const workspaceCwd = path.join(this.dataDir, 'workspaces');
     const child = spawn(
       resolved.binPath,
@@ -651,6 +790,7 @@ export class OpenCodeRuntimeManager {
         void this.start().catch(() => {});
       }
     }, delay);
+    this.restartTimer.unref?.();
   }
 
   private async probeRunningServer(): Promise<OpenCodeApiProbeSummary> {
@@ -742,13 +882,58 @@ export class OpenCodeRuntimeManager {
           const ctype = (r.headers.get('content-type') ?? '').toLowerCase();
           if (r.ok && ctype.includes('application/json')) {
             probes.provider = true;
-            const json = (await r.json()) as { connected?: unknown };
+            const json = (await r.json()) as {
+              connected?: unknown;
+              all?: Array<{
+                id?: unknown;
+                models?: Record<
+                  string,
+                  {
+                    name?: unknown;
+                    status?: unknown;
+                    cost?: { input?: unknown; output?: unknown };
+                    limit?: { context?: unknown };
+                    capabilities?: { toolcall?: unknown };
+                    tool_call?: unknown;
+                  }
+                >;
+              }>;
+            };
             const connectedList = Array.isArray(json.connected)
               ? json.connected.filter((item): item is string => typeof item === 'string')
               : [];
             this.lastOpenRouterProviderConnected =
               Boolean((this.targetEnv.OPENROUTER_API_KEY ?? '').trim()) &&
               connectedList.includes('openrouter');
+
+            // Discover verified zero-cost OpenRouter models from OpenCode's own native catalog
+            const orProvider = Array.isArray(json.all)
+              ? json.all.find((p) => p?.id === 'openrouter')
+              : undefined;
+            if (orProvider?.models && typeof orProvider.models === 'object') {
+              let freeCount = 0;
+              const freeToolModels: Array<{ id: string; context: number; name: string }> = [];
+              for (const [modelId, meta] of Object.entries(orProvider.models)) {
+                if (!meta || meta.status === 'deprecated') continue;
+                const loweredId = modelId.toLowerCase();
+                if (loweredId === 'auto' || loweredId === 'openrouter/auto') continue;
+                const inputCost = meta.cost?.input;
+                const outputCost = meta.cost?.output;
+                if (inputCost === 0 && outputCost === 0) {
+                  freeCount += 1;
+                  if (meta.capabilities?.toolcall === true || meta.tool_call === true) {
+                    freeToolModels.push({
+                      id: modelId,
+                      context: typeof meta.limit?.context === 'number' ? meta.limit.context : 0,
+                      name: typeof meta.name === 'string' ? meta.name : modelId,
+                    });
+                  }
+                }
+              }
+              this.lastNativeCatalogFreeCount = freeCount;
+              this.lastNativeCatalogToolcallFreeCount = freeToolModels.length;
+              this.lastNativeFreeToolModels = freeToolModels;
+            }
           } else {
             this.lastOpenRouterProviderConnected = false;
           }
@@ -917,6 +1102,10 @@ export class OpenCodeRuntimeManager {
       apiCompatible,
       apiProbes: { ...this.lastApiProbes },
       openRouterProviderConnected: this.lastOpenRouterProviderConnected,
+      ...(this.openRouterModel ? { openRouterModel: this.openRouterModel } : {}),
+      openRouterConfigWritten: this.openRouterConfigWritten,
+      nativeCatalogFreeCount: this.lastNativeCatalogFreeCount,
+      nativeCatalogToolcallFreeCount: this.lastNativeCatalogToolcallFreeCount,
       restartCount: this.restartCount,
       maxAutoRestarts: this.maxAutoRestarts,
       ...(this.credentialRotatedAt ? { credentialRotatedAt: this.credentialRotatedAt } : {}),

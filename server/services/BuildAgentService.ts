@@ -10,9 +10,12 @@ import type {
   Challenge,
   CollaborationExchangeRecord,
   EvidenceNotebookEntry,
+  ImplementationPlan,
+  OpenCodeHandoffRecord,
   OpenCodeHealthStatus,
   OrchestratorLogicalRoleId,
   OrchestratorSpecialistTelemetry,
+  PlanValidationResult,
 } from '../../shared/types.js';
 import type { ChallengeStore } from '../interfaces/storage.js';
 import type { ProviderRegistry } from '../providers/ProviderRegistry.js';
@@ -21,7 +24,15 @@ import { Stage5WorkspaceStore } from '../storage/Stage5WorkspaceStore.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 import { IntelligentModelRouter, RoutingError } from './IntelligentModelRouter.js';
 import { calculateUsageCosts, type ModelUsageLedger } from './ModelUsageLedger.js';
+import {
+  formatCorrectionMessage,
+  OpenCodeExecutionService,
+} from './OpenCodeExecutionService.js';
 import type { OpenCodeService } from './OpenCodeService.js';
+import {
+  OpenRouterPlanningService,
+  type PlanningRunResult,
+} from './OpenRouterPlanningService.js';
 import type { BuilderWorkspaceManager } from './BuilderWorkspaceManager.js';
 import {
   applyAnalystDecisionToRoster,
@@ -29,15 +40,9 @@ import {
   createQueuedSpecialistRoster,
   updateSpecialistInRoster,
 } from './orchestratorRoster.js';
-import {
-  formatGeneralSpecialistDirective,
-  getTaskCategoryLabel,
-} from './specialists/GeneralSpecialists.js';
+import { getTaskCategoryLabel } from './specialists/GeneralSpecialists.js';
 
 const MAX_BUILD_ROUNDS = 3;
-const MAX_FILES_PER_PLAN = 16;
-const MAX_SINGLE_FILE_BYTES = 128 * 1024;
-const MAX_WORKSPACE_WRITE_BYTES = 1024 * 1024;
 const MAX_COMMANDS_PER_ROUND = 4;
 
 const ALLOWED_FILE_EXT = new Set([
@@ -246,29 +251,6 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-interface ProposedBuildFile {
-  path: string;
-  content: string;
-}
-
-function parseProposedFiles(raw: unknown): ProposedBuildFile[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ProposedBuildFile[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (out.length >= MAX_FILES_PER_PLAN) break;
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as { path?: unknown; content?: unknown };
-    if (typeof obj.path !== 'string' || typeof obj.content !== 'string') continue;
-    const safePath = sanitizeBuildRelativePath(obj.path);
-    if (!safePath || seen.has(safePath)) continue;
-    if (Buffer.byteLength(obj.content, 'utf-8') > MAX_SINGLE_FILE_BYTES) continue;
-    seen.add(safePath);
-    out.push({ path: safePath, content: obj.content });
-  }
-  return out;
-}
-
 function parseProposedCommands(raw: unknown): Array<{ command: string; purpose: string }> {
   if (!Array.isArray(raw)) return [];
   const out: Array<{ command: string; purpose: string }> = [];
@@ -333,6 +315,10 @@ export interface BuildAgentRunResult {
   openCodeSessionId?: string;
   openCodeProposedFilesCount: number;
   openCodeAppliedFilesCount: number;
+  implementationPlan?: ImplementationPlan;
+  planValidation?: PlanValidationResult;
+  openCodeHandoff?: OpenCodeHandoffRecord;
+  planningRun?: PlanningRunResult;
   openRouterError?: string;
   openCodeError?: string;
   warnings: string[];
@@ -345,6 +331,8 @@ export interface BuildAgentServiceDeps {
   stage5Store: Stage5WorkspaceStore;
   registry: ProviderRegistry;
   openCodeService?: OpenCodeService;
+  planningService?: OpenRouterPlanningService;
+  executionService?: OpenCodeExecutionService;
   terminalService?: SandboxTerminalService;
   usageLedger?: ModelUsageLedger;
   builderManager?: BuilderWorkspaceManager;
@@ -354,7 +342,8 @@ export class BuildAgentService {
   private readonly store: ChallengeStore;
   private readonly stage5Store: Stage5WorkspaceStore;
   private readonly registry: ProviderRegistry;
-  private readonly openCodeService?: OpenCodeService;
+  private readonly planningService: OpenRouterPlanningService;
+  private readonly executionService?: OpenCodeExecutionService;
   private readonly terminalService?: SandboxTerminalService;
   private readonly usageLedger?: ModelUsageLedger;
   private readonly builderManager?: BuilderWorkspaceManager;
@@ -363,66 +352,20 @@ export class BuildAgentService {
     this.store = deps.store;
     this.stage5Store = deps.stage5Store;
     this.registry = deps.registry;
-    this.openCodeService = deps.openCodeService;
     this.terminalService = deps.terminalService;
     this.usageLedger = deps.usageLedger;
     this.builderManager = deps.builderManager;
-  }
-
-  private async writeWorkspaceFiles(
-    workspaceDir: string,
-    files: ProposedBuildFile[],
-    appliedBy: 'openrouter' | 'opencode',
-    artifactMap: Map<string, BuildProjectFileSummary>
-  ): Promise<{ applied: string[]; rejected: string[] }> {
-    const resolvedBase = path.resolve(workspaceDir);
-    const applied: string[] = [];
-    const rejected: string[] = [];
-    let totalBytes = Array.from(artifactMap.values()).reduce((sum, f) => sum + f.sizeBytes, 0);
-
-    for (const file of files) {
-      const safeRel = sanitizeBuildRelativePath(file.path);
-      if (!safeRel) {
-        rejected.push(file.path);
-        continue;
-      }
-      const byteSize = Buffer.byteLength(file.content, 'utf-8');
-      if (byteSize > MAX_SINGLE_FILE_BYTES || totalBytes + byteSize > MAX_WORKSPACE_WRITE_BYTES) {
-        rejected.push(`${safeRel} (exceeds size limit)`);
-        continue;
-      }
-      const targetPath = path.resolve(resolvedBase, safeRel);
-      if (!targetPath.startsWith(resolvedBase + path.sep)) {
-        rejected.push(`${safeRel} (outside workspace)`);
-        continue;
-      }
-
-      // Check existing target is not a symlink
-      let existed: boolean;
-      try {
-        const stat = await fs.lstat(targetPath);
-        if (stat.isSymbolicLink()) {
-          rejected.push(`${safeRel} (symlink blocked)`);
-          continue;
-        }
-        existed = stat.isFile();
-      } catch {
-        existed = false;
-      }
-
-      await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.writeFile(targetPath, file.content, 'utf-8');
-      const prevSize = artifactMap.get(safeRel)?.sizeBytes ?? 0;
-      totalBytes = totalBytes - prevSize + byteSize;
-      artifactMap.set(safeRel, {
-        path: safeRel,
-        sizeBytes: byteSize,
-        action: existed ? 'modified' : 'created',
-        appliedBy,
+    this.planningService =
+      deps.planningService ??
+      new OpenRouterPlanningService({
+        registry: deps.registry,
+        usageLedger: deps.usageLedger,
       });
-      applied.push(safeRel);
-    }
-    return { applied, rejected };
+    this.executionService =
+      deps.executionService ??
+      (deps.openCodeService
+        ? new OpenCodeExecutionService({ openCodeService: deps.openCodeService })
+        : undefined);
   }
 
   private async listWorkspaceFiles(workspaceDir: string, maxFiles = 24): Promise<string[]> {
@@ -542,7 +485,7 @@ export class BuildAgentService {
     let openCodeAppliedFilesCount = 0;
 
     let projectSummary = '';
-    let techStack = decision.suggestedStack?.length ? [...decision.suggestedStack] : ['Node.js', 'JavaScript (ESM)'];
+    const techStack = decision.suggestedStack?.length ? [...decision.suggestedStack] : ['Node.js', 'JavaScript (ESM)'];
     let collaborationRounds: number;
     let latestCommands: Array<{ command: string; purpose: string }> = [];
 
@@ -578,7 +521,14 @@ export class BuildAgentService {
 
     const existingWorkspaceFiles = await this.listWorkspaceFiles(workspaceDir);
 
-    const hasConfiguredProvider = this.registry.listProviderSummaries().some((p) => p.configured);
+    const executableProviders = this.registry
+      .listProviderSummaries()
+      .filter((p) => p.id !== 'gemini-api' && Boolean(this.registry.getProvider(p.id)));
+    const hasConfiguredProvider = executableProviders.some((p) => p.configured);
+    if (!hasConfiguredProvider) {
+      openRouterStatusReason =
+        'OpenRouter API key is missing. Add OPENROUTER_API_KEY in Settings → A. OpenRouter (or backend environment) to enable AI planning and review.';
+    }
     const router = new IntelligentModelRouter(this.registry, {
       maxAttempts: 2,
       maxTotalDurationMs: 45_000,
@@ -591,7 +541,9 @@ export class BuildAgentService {
       maxOutputTokens = 2800
     ): Promise<Record<string, unknown> | null> => {
       if (!hasConfiguredProvider) {
-        openRouterStatusReason = 'No OpenRouter API key is configured. Add one in Settings → A. OpenRouter.';
+        openRouterStatusReason =
+          'OpenRouter API key is missing. Add OPENROUTER_API_KEY in Settings → A. OpenRouter (or backend environment) to enable AI planning and review.';
+        warnings.push(`OpenRouter ${roleLabel} step skipped: ${openRouterStatusReason}`);
         return null;
       }
       if (totalModelCalls >= budget.maxModelCalls) {
@@ -683,144 +635,6 @@ export class BuildAgentService {
         executionErrors.push(`OpenRouter (${roleLabel}): ${msg}`);
         warnings.push(`OpenRouter ${roleLabel} step skipped: ${msg}`);
         return null;
-      }
-    };
-
-    // Prepare OpenCode session once if available (mutual fault isolation!)
-    const ensureOpenCodeSession = async (): Promise<string | null> => {
-      if (!this.openCodeService) {
-        openCodeStatusReason = 'OpenCode service is not attached.';
-        return null;
-      }
-      try {
-        const cachedAvailable = this.openCodeService.getCachedHealthStatus().available;
-        const health = await this.openCodeService.getHealthStatus(!cachedAvailable);
-        openCodeHealth = health;
-        openCodeStatusReason = health.reason;
-        if (!health.enabled || !health.available) {
-          return null;
-        }
-        const ws = await this.openCodeService.getWorkspace(workspace.id, auth, false);
-        const session =
-          ws.sessions[ws.sessions.length - 1] ??
-          (await this.openCodeService.createSession({
-            challengeId: workspace.id,
-            auth,
-            title: `Build · ${workspace.title.slice(0, 48)}`,
-          }));
-        openCodeSessionId = session.sessionId;
-        return session.sessionId;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to reach OpenCode service.';
-        openCodeError = msg;
-        openCodeStatusReason = msg;
-        executionErrors.push(`OpenCode: ${msg}`);
-        return null;
-      }
-    };
-
-    const runOpenCodeRound = async (
-      round: number,
-      phase: 'execute' | 'improve',
-      prompt: string
-    ): Promise<{ applied: string[]; text: string }> => {
-      const sessionId = openCodeSessionId ?? (await ensureOpenCodeSession());
-      if (!sessionId || !this.openCodeService) {
-        return { applied: [], text: '' };
-      }
-      try {
-        const msgResult = await this.openCodeService.sendMessage({
-          challengeId: workspace.id,
-          sessionId,
-          auth,
-          prompt,
-        });
-        const degradedWarning = msgResult.assistantMessage.warnings.find((w) =>
-          /fell back gracefully|exited with code|returned an empty response/i.test(w)
-        );
-        if (msgResult.session.status === 'fallback' || degradedWarning) {
-          const msg = degradedWarning ?? 'OpenCode server fell back without a live response.';
-          openCodeError = msg;
-          openCodeStatusReason = msg;
-          executionErrors.push(`OpenCode: ${msg}`);
-          warnings.push(msg);
-          return { applied: [], text: '' };
-        }
-
-        openCodeUsed = true;
-        const text = msgResult.assistantMessage.content.trim();
-        if (text) {
-          openCodeNotes.push(`Round ${round}: ${text.slice(0, 320)}`);
-        }
-
-        const applied: string[] = [];
-        for (const proposal of msgResult.createdProposals) {
-          openCodeProposedFilesCount += proposal.changes.length;
-          // Auto-apply ONLY strictly workspace-confined, allowlisted project files for BUILD mode
-          const allSafe = proposal.changes.every((c) => sanitizeBuildRelativePath(c.filePath) !== null);
-          if (allSafe && proposal.changes.length > 0) {
-            try {
-              const approvalRes = await this.openCodeService.approveProposal({
-                challengeId: workspace.id,
-                proposalId: proposal.proposalId,
-                auth,
-                decisionNote: 'Routine workspace-confined BUILD mode operation approved by policy.',
-              });
-              openCodeAppliedFilesCount += approvalRes.appliedFiles.length;
-              for (const rel of approvalRes.appliedFiles) {
-                const safeRel = sanitizeBuildRelativePath(rel) ?? rel;
-                const full = path.resolve(workspaceDir, safeRel);
-                const stat = await fs.stat(full).catch(() => null);
-                artifactMap.set(safeRel, {
-                  path: safeRel,
-                  sizeBytes: stat?.size ?? 0,
-                  action: 'modified',
-                  appliedBy: 'opencode',
-                });
-                applied.push(safeRel);
-              }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : 'Failed to apply OpenCode file change.';
-              warnings.push(msg);
-            }
-          } else if (proposal.changes.length > 0) {
-            warnings.push(
-              `Skipped OpenCode proposal "${proposal.title}" because one or more paths are outside the allowed build policy.`
-            );
-          }
-        }
-
-        emitExchange({
-          round,
-          actor: 'opencode',
-          phase,
-          summary:
-            applied.length > 0
-              ? `OpenCode executed and applied ${applied.length} workspace file(s).`
-              : text
-                ? `OpenCode responded with workspace analysis (${text.slice(0, 140)}).`
-                : 'OpenCode completed round with no file changes.',
-          artifactsReferenced: applied,
-          errorsDetected: [],
-        });
-
-        await this.recordSharedEvidence(
-          auth.ownerId,
-          workspace.id,
-          'specialist_agent',
-          `OpenCode BUILD round ${round} (${phase}): ${text.slice(0, 500) || 'Applied workspace changes.'}`,
-          applied.length > 0 ? `Applied: ${applied.join(', ')}` : 'No direct file writes.',
-          'unverified_hypothesis'
-        );
-
-        return { applied, text };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'OpenCode execution failed.';
-        openCodeError = msg;
-        openCodeStatusReason = msg;
-        executionErrors.push(`OpenCode: ${msg}`);
-        warnings.push(`OpenCode round ${round} skipped: ${msg}`);
-        return { applied: [], text: '' };
       }
     };
 
@@ -946,67 +760,16 @@ export class BuildAgentService {
       return roundRecords;
     };
 
-    // ===== COLLABORATION ROUND 1: OpenRouter Plans -> OpenCode Executes -> Workspace Verifies =====
+    // ===== COLLABORATION ROUND 1: OpenRouter Intelligence Team Plans -> Validated Plan -> OpenCode CLI Initial Message =====
     const taskCategoryLabel = getTaskCategoryLabel(decision.taskCategory);
-    const specialistDirectives = formatGeneralSpecialistDirective(
-      decision.generalSpecialists ?? []
-    );
     const isExplainOnly = decision.taskCategory === 'EXPLAIN_CODE' && !params.isIteration;
-    const conversationDigest =
-      params.conversationHistory && params.conversationHistory.length > 0
-        ? params.conversationHistory
-            .slice(-6)
-            .map((turn) => `${turn.role === 'user' ? 'User' : 'B345T 44'}: ${turn.text.slice(0, 400)}`)
-            .join('\n')
-        : '';
-
-    callbacks?.onStage?.(
-      'agents_working',
-      isExplainOnly
-        ? 'Analyzing workspace files to explain the codebase.'
-        : params.isIteration
-          ? 'OpenRouter is planning targeted edits to the existing project.'
-          : 'OpenRouter is planning project architecture and generating code.'
-    );
-    collaborationRounds = 1;
-
-    const planSystemPrompt = isExplainOnly
-      ? [
-          'You are B345T 44 — Code Explanation & Review Analyst.',
-          'Read the user request and workspace files, then return ONLY a valid JSON object:',
-          '{ "projectSummary": "clear, structured explanation referencing actual files", "techStack": ["detected stack"], "files": [], "verificationCommands": [], "openCodeInstructions": "" }',
-        ].join('\n')
-      : [
-          'You are the Lead Software Architect (OpenRouter) inside B345T 44 collaborating with OpenCode in an isolated project workspace.',
-          `Task Category: ${taskCategoryLabel} (${decision.taskCategory ?? 'NEW_PROJECT'}).`,
-          `Active Specialists:\n${specialistDirectives}`,
-          params.isIteration
-            ? 'This is a follow-up modification on an EXISTING project. Preserve all working features and modify ONLY what the user requested.'
-            : 'Design complete, modular, runnable project files with clean UI/UX and automated tests.',
-          'No external network installs are guaranteed; prefer clean, zero-dependency, production-grade code (e.g., HTML5/CSS3/ESM JS with index.html for web apps so the live preview works immediately, Node.js ESM + node:test, or Python 3 + unittest).',
-          'Return ONLY a single valid JSON object with this schema:',
-          '{',
-          '  "projectSummary": "concise summary of what was built or updated",',
-          '  "techStack": ["array of technologies"],',
-          '  "files": [{ "path": "relative/file.ext", "content": "complete file contents" }],',
-          '  "verificationCommands": [{ "command": "node --test tests/app.test.mjs", "purpose": "Run automated tests" }],',
-          '  "openCodeInstructions": "specific implementation or review instructions for OpenCode"',
-          '}',
-          'Allowed commands ONLY: node --check <file>, node --test <files>, python3 -m py_compile <files>, python3 -m unittest, npm test, npm run build, npx tsc --noEmit.',
-          'Never include .env files, secrets, or shell chaining (&&, |, ;).',
-        ].join('\n');
-
-    const planUserPrompt = [
-      `User Request:\n${requestText.slice(0, 4000)}`,
-      conversationDigest ? `Conversation History:\n${conversationDigest}` : '',
-      instructions ? `Instructions:\n${instructions.slice(0, 1500)}` : '',
-      `Analyst Team Decision:\n- Category: ${taskCategoryLabel}\n- Domain: ${decision.detectedDomain}\n- Objective: ${decision.objective}\n- Suggested Stack: ${(decision.suggestedStack ?? []).join(', ')}\n- Execution Plan:\n${decision.executionPlan.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}`,
+    const workspacePathLabel = isBuilderWorkspace
+      ? `workspaces/projects/${workspace.id}`
+      : `workspaces/challenges/${workspace.id}`;
+    const workspaceSnapshot =
       existingWorkspaceFiles.length > 0
-        ? `Existing Workspace Files:\n${existingWorkspaceFiles.join(', ')}\n\n${await this.readWorkspaceSnapshot(workspaceDir, existingWorkspaceFiles)}`
-        : 'Existing Workspace Files: none (fresh project workspace).',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+        ? await this.readWorkspaceSnapshot(workspaceDir, existingWorkspaceFiles)
+        : '';
 
     const selectedEngineeringRoles = (decision.generalSpecialists ?? []).filter(
       (role): role is 'frontend_developer' | 'backend_developer' | 'database_engineer' | 'ui_ux_specialist' | 'documentation_specialist' =>
@@ -1016,126 +779,237 @@ export class BuildAgentService {
         role === 'ui_ux_specialist' ||
         role === 'documentation_specialist'
     );
-    setSpecialist('software_architect', {
-      status: 'running',
-      outputSummary: 'Designing project architecture and file structure.',
-    });
-    for (const engRole of selectedEngineeringRoles) {
-      setSpecialist(engRole, {
+
+    callbacks?.onStage?.(
+      'agents_working',
+      isExplainOnly ? 'Understanding your request.' : 'Planning the implementation.'
+    );
+    collaborationRounds = 1;
+
+    let planningRun: PlanningRunResult | undefined;
+    let implementationPlan: ImplementationPlan | undefined;
+    let planValidation: PlanValidationResult | undefined;
+    let openCodeHandoff: OpenCodeHandoffRecord | undefined;
+    let lastRoundCommands: BuildCommandRecord[] = [];
+
+    if (isExplainOnly) {
+      setSpecialist('software_architect', {
         status: 'running',
-        outputSummary: 'Co-authoring solution specification.',
+        outputSummary: 'Analyzing workspace files to explain the codebase.',
       });
-    }
-
-    const planJson = await callOpenRouterJson('plan', planSystemPrompt, planUserPrompt, 3500);
-    let openCodeBrief = `Implement the following software project inside the workspace and propose complete, tested files:\n${requestText}\n\nAnalyst plan:\n${decision.executionPlan.join('\n')}`;
-    const latestPlanModel = Array.from(modelsUsed)[0];
-
-    if (planJson) {
-      if (typeof planJson.projectSummary === 'string' && planJson.projectSummary.trim()) {
-        projectSummary = planJson.projectSummary.trim().slice(0, 600);
-      }
-      if (Array.isArray(planJson.techStack)) {
-        const parsedStack = planJson.techStack
-          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-          .map((s) => s.trim().slice(0, 40))
-          .slice(0, 8);
-        if (parsedStack.length > 0) techStack = parsedStack;
-      }
-
-      const proposedFiles = parseProposedFiles(planJson.files);
-      const { applied, rejected } = await this.writeWorkspaceFiles(
-        workspaceDir,
-        proposedFiles,
-        'openrouter',
-        artifactMap
+      const explainJson = await callOpenRouterJson(
+        'explain',
+        [
+          'You are B345T 44 — Code Explanation & Review Analyst.',
+          'Read the user request and workspace files, then return ONLY a valid JSON object:',
+          '{ "projectSummary": "clear, structured explanation referencing actual files", "techStack": ["detected stack"] }',
+        ].join('\n'),
+        [
+          `User Request:\n${requestText.slice(0, 4000)}`,
+          existingWorkspaceFiles.length > 0
+            ? `Existing Workspace Files:\n${existingWorkspaceFiles.join(', ')}\n\n${workspaceSnapshot}`
+            : 'Existing Workspace Files: none.',
+        ].join('\n\n'),
+        2200
       );
-      if (rejected.length > 0) {
-        warnings.push(`Rejected unsafe/oversized build file paths: ${rejected.join(', ')}`);
-      }
-      latestCommands = parseProposedCommands(planJson.verificationCommands ?? planJson.commands);
-
-      if (typeof planJson.openCodeInstructions === 'string' && planJson.openCodeInstructions.trim()) {
-        openCodeBrief = planJson.openCodeInstructions.trim().slice(0, 1800);
-      }
-
-      openRouterNotes.push(
-        `Round 1 plan generated ${applied.length} file(s): ${projectSummary || 'Project scaffolded.'}`
-      );
-      emitExchange({
-        round: 1,
-        actor: 'openrouter',
-        phase: 'plan',
-        summary: `OpenRouter planned architecture (${techStack.join(', ')}) and wrote ${applied.length} workspace file(s).`,
-        artifactsReferenced: applied,
-        errorsDetected: [],
-      });
-
-      setSpecialist('software_architect', {
-        status: 'completed',
-        ...(latestPlanModel ? { modelUsed: latestPlanModel } : {}),
-        artifacts: applied,
-        outputSummary: `Planned ${techStack.join(', ')} (${applied.length} initial file(s)).`,
-      });
-      for (const engRole of selectedEngineeringRoles) {
-        setSpecialist(engRole, {
+      if (explainJson && typeof explainJson.projectSummary === 'string' && explainJson.projectSummary.trim()) {
+        projectSummary = explainJson.projectSummary.trim().slice(0, 600);
+        setSpecialist('software_architect', {
           status: 'completed',
-          ...(latestPlanModel ? { modelUsed: latestPlanModel } : {}),
-          artifacts: applied,
-          outputSummary: `Contributed implementation structure (${applied.length} file(s)).`,
+          modelUsed: Array.from(modelsUsed)[0],
+          outputSummary: 'Completed code explanation from workspace files.',
         });
-      }
-
-      await this.recordSharedEvidence(
-        auth.ownerId,
-        workspace.id,
-        'specialist_agent',
-        `OpenRouter BUILD round 1 plan: ${projectSummary || 'Generated initial project files.'}`,
-        `Files: ${applied.join(', ') || 'none'}`,
-        'unverified_hypothesis'
-      );
-    } else {
-      setSpecialist('software_architect', {
-        status: 'skipped',
-        outputSummary: openRouterStatusReason,
-      });
-      for (const engRole of selectedEngineeringRoles) {
-        setSpecialist(engRole, {
+      } else {
+        setSpecialist('software_architect', {
           status: 'skipped',
           outputSummary: openRouterStatusReason,
         });
       }
-    }
+      setSpecialist('opencode_executor', {
+        status: 'skipped',
+        outputSummary: 'Read-only code explanation request.',
+      });
+      setSpecialist('testing_qa', {
+        status: 'skipped',
+        outputSummary: 'Read-only code explanation request.',
+      });
+    } else {
+      // Step 1: OpenRouter Intelligence Team produces a strictly validated ImplementationPlan (never writes files!)
+      setSpecialist('software_architect', {
+        status: 'running',
+        outputSummary: 'OpenRouter planning specialists are designing a validated implementation plan.',
+      });
+      for (const engRole of selectedEngineeringRoles) {
+        setSpecialist(engRole, {
+          status: 'running',
+          outputSummary: 'Contributing domain specifications to implementation plan.',
+        });
+      }
 
-    if (callbacks?.isCancelled?.()) {
-      throw new Error('Build task cancelled.');
-    }
+      planningRun = await this.planningService.createValidatedPlan({
+        taskId: params.taskId,
+        workspace,
+        workspaceType: 'builder',
+        workspacePathLabel,
+        requestText,
+        instructions,
+        decision,
+        existingFiles: existingWorkspaceFiles,
+        workspaceSnapshot,
+        conversationHistory: params.conversationHistory,
+        modelChoice: params.modelChoice,
+        ownerId: auth.ownerId,
+      });
 
-    let lastRoundCommands: BuildCommandRecord[] = [];
-    if (!isExplainOnly) {
-      // OpenCode executes / reviews / refines in Round 1
+      implementationPlan = planningRun.plan;
+      planValidation = planningRun.validation;
+      totalModelCalls += planningRun.totalModelCalls;
+      actualTotalTokens += planningRun.actualTotalTokens;
+      planningRun.modelsUsed.forEach((m) => modelsUsed.add(m));
+      if (planningRun.providerReportedCostUsd !== null) {
+        providerReportedCostUsd = (providerReportedCostUsd ?? 0) + planningRun.providerReportedCostUsd;
+      }
+      if (planningRun.estimatedCostUsd !== null) {
+        estimatedCostUsd = (estimatedCostUsd ?? 0) + planningRun.estimatedCostUsd;
+      }
+      warnings.push(...planningRun.warnings);
+
+      if (planningRun.source === 'openrouter_ai') {
+        openRouterUsed = true;
+        const planModel = planningRun.modelsUsed[0];
+        openRouterStatusReason = `Planned via ${planModel ?? 'OpenRouter'} (${planningRun.specialistsConsulted.length} specialists).`;
+        openRouterNotes.push(
+          `Round 1 validated plan (${planningRun.validation.planHash}): ${planningRun.plan.implementationPlan.length} step(s), ${planningRun.plan.acceptanceCriteria.length} acceptance criteria.`
+        );
+        emitExchange({
+          round: 1,
+          actor: 'openrouter',
+          phase: 'plan',
+          summary: `OpenRouter planning team (${planningRun.specialistsConsulted.join(', ')}) produced a validated ${planningRun.plan.implementationPlan.length}-step plan (hash ${planningRun.validation.planHash}).`,
+          artifactsReferenced: [],
+          errorsDetected: [],
+        });
+        setSpecialist('software_architect', {
+          status: 'completed',
+          ...(planModel ? { modelUsed: planModel } : {}),
+          outputSummary: `Validated ${planningRun.plan.implementationPlan.length}-step plan (${planningRun.validation.planHash}).`,
+        });
+        for (const engRole of selectedEngineeringRoles) {
+          setSpecialist(engRole, {
+            status: 'completed',
+            ...(planModel ? { modelUsed: planModel } : {}),
+            outputSummary: 'Contributed to validated implementation plan.',
+          });
+        }
+      } else {
+        openRouterError = planningRun.error;
+        openRouterStatusReason = planningRun.error ?? openRouterStatusReason;
+        if (planningRun.error) {
+          executionErrors.push(`OpenRouter (plan): ${planningRun.error}`);
+        }
+        emitExchange({
+          round: 1,
+          actor: 'openrouter',
+          phase: 'plan',
+          summary: `OpenRouter planning skipped (${planningRun.status}); prepared validated baseline plan (${planningRun.validation.planHash}) for OpenCode.`,
+          artifactsReferenced: [],
+          errorsDetected: planningRun.error ? [planningRun.error] : [],
+        });
+        setSpecialist('software_architect', {
+          status: 'skipped',
+          outputSummary: openRouterStatusReason,
+        });
+        for (const engRole of selectedEngineeringRoles) {
+          setSpecialist(engRole, {
+            status: 'skipped',
+            outputSummary: openRouterStatusReason,
+          });
+        }
+      }
+
+      if (callbacks?.isCancelled?.()) {
+        throw new Error('Build task cancelled.');
+      }
+
+      // Step 2: Transmit the COMPLETE validated plan as OpenCode CLI's initial message
+      callbacks?.onStage?.('agents_working', 'Starting development.');
       setSpecialist('opencode_executor', {
         status: 'running',
-        outputSummary: 'Executing workspace code generation and inspection via internal OpenCode runtime.',
+        outputSummary: 'Delivering validated implementation plan as initial message to OpenCode CLI.',
       });
-      const ocRound1Prompt = [
-        'BUILD MODE — Collaborative Round 1 (Execute & Inspect).',
-        `User Request: ${requestText.slice(0, 2000)}`,
-        `Analyst Classification: BUILD (${decision.detectedDomain})`,
-        `Execution Plan:\n${decision.executionPlan.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
-        `OpenRouter Handoff:\n${openCodeBrief}`,
-        artifactMap.size > 0
-          ? `Files currently in workspace: ${Array.from(artifactMap.keys()).join(', ')}. Inspect them for bugs, missing features, or missing tests, and propose concrete file updates using fenced file blocks.`
-          : 'OpenRouter did not write files yet. Generate the complete modular project files and tests directly inside the workspace using fenced file blocks.',
-      ].join('\n\n');
 
-      const ocRound1Res = await runOpenCodeRound(1, 'execute', ocRound1Prompt);
+      const codingModelId = this.planningService.selectEligibleModelId({
+        workspace,
+        prompt: `${requestText}\n${decision.objective}`,
+        preferredModel: params.modelChoice,
+      });
+
+      if (this.executionService) {
+        const execResult = await this.executionService.handoffValidatedPlan({
+          plan: planningRun.plan,
+          validation: planningRun.validation,
+          auth,
+          title: `Build · ${workspace.title.slice(0, 48)}`,
+          codingModelId,
+          autoApplySafeFiles: true,
+          sanitizeFilePath: sanitizeBuildRelativePath,
+        });
+
+        openCodeHealth = execResult.health;
+        openCodeSessionId = execResult.sessionId;
+        openCodeHandoff = execResult.handoff;
+        openCodeProposedFilesCount += execResult.proposedFilesCount;
+        openCodeAppliedFilesCount += execResult.appliedFiles.length;
+        warnings.push(...execResult.warnings);
+
+        if (execResult.used) {
+          openCodeUsed = true;
+          openCodeStatusReason =
+            execResult.health?.reason ??
+            `Delivered validated plan to OpenCode session ${execResult.sessionId ?? ''}.`;
+          if (execResult.responseText) {
+            openCodeNotes.push(`Round 1: ${execResult.responseText.slice(0, 320)}`);
+          }
+          for (const rel of execResult.appliedFiles) {
+            const full = path.resolve(workspaceDir, rel);
+            const stat = await fs.stat(full).catch(() => null);
+            artifactMap.set(rel, {
+              path: rel,
+              sizeBytes: stat?.size ?? 0,
+              action: 'modified',
+              appliedBy: 'opencode',
+            });
+          }
+          if (execResult.appliedFiles.length > 0) {
+            callbacks?.onStage?.('agents_working', 'Updating project files.');
+          }
+          emitExchange({
+            round: 1,
+            actor: 'opencode',
+            phase: 'execute',
+            summary: execResult.handoff.duplicatePrevented
+              ? 'Initial plan already delivered to this OpenCode session (duplicate prevented).'
+              : `OpenCode received initial plan and applied ${execResult.appliedFiles.length} workspace file(s).`,
+            artifactsReferenced: execResult.appliedFiles,
+            errorsDetected: [],
+          });
+        } else {
+          openCodeError = execResult.error;
+          openCodeStatusReason = execResult.error ?? openCodeHealth?.reason ?? openCodeStatusReason;
+          if (execResult.error) {
+            executionErrors.push(`OpenCode: ${execResult.error}`);
+          }
+        }
+      } else {
+        openCodeStatusReason = 'OpenCode execution service is not attached.';
+      }
+
       setSpecialist('opencode_executor', {
         status: openCodeUsed ? 'completed' : openCodeError ? 'failed' : 'skipped',
-        artifacts: ocRound1Res.applied,
+        artifacts: Array.from(artifactMap.keys()),
         ...(openCodeError ? { error: openCodeError } : {}),
         outputSummary: openCodeUsed
-          ? `Applied ${ocRound1Res.applied.length} file update(s) via internal OpenCode runtime.`
+          ? `Executed initial plan and applied ${openCodeAppliedFilesCount} file update(s) via OpenCode.`
           : openCodeStatusReason,
       });
 
@@ -1143,15 +1017,18 @@ export class BuildAgentService {
         throw new Error('Build task cancelled.');
       }
 
-      // Run real verification commands inside workspace
-      callbacks?.onStage?.('testing_verification', 'Running workspace tests and build verification.');
+      // Step 3: Run real verification commands inside the isolated workspace
+      callbacks?.onStage?.('testing_verification', 'Running tests.');
       setSpecialist('testing_qa', {
         status: 'running',
         outputSummary: 'Executing workspace syntax, build, and automated test commands.',
       });
       const allCurrentFiles = await this.listWorkspaceFiles(workspaceDir);
-      if (latestCommands.length === 0) {
-        latestCommands = inferDefaultCommands(allCurrentFiles);
+      latestCommands = inferDefaultCommands(allCurrentFiles);
+      if (planningRun.plan.testingPlan.length > 0 && latestCommands.length === 0) {
+        latestCommands = parseProposedCommands(
+          planningRun.plan.testingPlan.map((cmd) => ({ command: cmd, purpose: 'Planned test check' }))
+        );
       }
       lastRoundCommands = await runWorkspaceCommands(1, latestCommands);
       const r1Failed = lastRoundCommands.filter((c) => c.status === 'failed');
@@ -1168,115 +1045,141 @@ export class BuildAgentService {
             : 'No runnable test/check commands detected yet.',
         ...(r1Failed.length > 0 ? { error: r1Failed.map((f) => f.command).join(', ') } : {}),
       });
-    } else {
-      setSpecialist('opencode_executor', {
-        status: 'skipped',
-        outputSummary: 'Read-only code explanation request.',
-      });
-      setSpecialist('testing_qa', {
-        status: 'skipped',
-        outputSummary: 'Read-only code explanation request.',
-      });
     }
 
-    // ===== COLLABORATION ROUNDS 2..3: OpenRouter Reviews -> OpenCode Improves -> Re-Verify =====
+    // ===== COLLABORATION ROUNDS 2..3: OpenRouter Independent Review -> OpenCode Applies Corrections -> Re-Verify =====
     let debugInvoked = false;
     for (let round = 2; round <= MAX_BUILD_ROUNDS; round += 1) {
       if (callbacks?.isCancelled?.()) break;
+      if (isExplainOnly) break;
       const failedCmds = lastRoundCommands.filter((c) => c.status === 'failed');
       const noCommandsYet = lastRoundCommands.length === 0 && artifactMap.size > 0;
       const shouldImprove = failedCmds.length > 0 || noCommandsYet;
       if (!shouldImprove) break;
-      if (!hasConfiguredProvider && !openCodeUsed) break;
-      if (totalModelCalls >= budget.maxModelCalls && !openCodeUsed) break;
+      if (!openCodeSessionId || !this.executionService) break;
 
       debugInvoked = true;
       collaborationRounds = round;
       setSpecialist('debugging_specialist', {
         status: 'running',
-        outputSummary: `Round ${round}: Diagnosing ${failedCmds.length || 'untested'} issue(s) from workspace verification output.`,
+        outputSummary: `Round ${round}: Reviewing ${failedCmds.length || 'untested'} issue(s) and sending corrections to OpenCode.`,
       });
-      callbacks?.onStage?.(
-        'agents_working',
-        `Round ${round}: OpenRouter reviewing errors and OpenCode applying targeted fixes.`
-      );
+      callbacks?.onStage?.('agents_working', 'Reviewing the changes.');
 
-      const snapshot = await this.readWorkspaceSnapshot(workspaceDir, Array.from(artifactMap.keys()));
+      const currentFiles = await this.listWorkspaceFiles(workspaceDir);
+      const snapshot = await this.readWorkspaceSnapshot(workspaceDir, currentFiles);
       const errorDigest =
         failedCmds.length > 0
           ? failedCmds
               .map((c) => `Command: ${c.command}\nExit: ${c.exitCode}\nOutput:\n${c.outputPreview}`)
               .join('\n\n')
-          : 'No verification commands executed yet. Add runnable tests and verification commands.';
+          : 'No verification commands executed yet. Add runnable tests (node --test or python3 -m unittest).';
 
+      // OpenRouter Reviewer NEVER writes files directly — returns findings for OpenCode!
       const reviewJson = await callOpenRouterJson(
         `review_r${round}`,
         [
-          'You are reviewing real workspace test/build results for a software project.',
-          'Diagnose concrete defects strictly from the terminal output and source files below.',
-          'Return ONLY a valid JSON object:',
+          'You are the OpenRouter Independent Reviewer inside B345T 44.',
+          'Review real workspace files and test output. NEVER rewrite or apply files directly.',
+          'Return ONLY a valid JSON object containing findings and correction instructions for OpenCode CLI:',
           '{',
           '  "diagnosis": "root cause summary",',
-          '  "files": [{ "path": "relative/file.ext", "content": "complete corrected file" }],',
+          '  "findings": ["specific defect to fix"],',
           '  "verificationCommands": [{ "command": "node --test ...", "purpose": "Verify fix" }],',
           '  "openCodeInstructions": "targeted fix instructions for OpenCode"',
           '}',
         ].join('\n'),
         [
           `Original Request: ${requestText.slice(0, 1500)}`,
+          `Task Category: ${taskCategoryLabel}`,
           `Round ${round - 1} Test/Build Results:\n${errorDigest}`,
           `Current Workspace Files:\n${snapshot}`,
         ].join('\n\n'),
-        3000
+        2200
       );
 
-      let improvementNotes = errorDigest;
+      const diagnosis =
+        reviewJson && typeof reviewJson.diagnosis === 'string' && reviewJson.diagnosis.trim()
+          ? reviewJson.diagnosis.trim().slice(0, 600)
+          : failedCmds.length > 0
+            ? `Verification failed on: ${failedCmds.map((f) => `${f.command} (exit ${f.exitCode})`).join(', ')}.`
+            : 'Workspace files exist without passing automated verification commands.';
+      const findings =
+        reviewJson && Array.isArray(reviewJson.findings)
+          ? reviewJson.findings
+              .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+              .map((f) => f.trim().slice(0, 300))
+              .slice(0, 8)
+          : [];
+      const correctionInstructions =
+        reviewJson && typeof reviewJson.openCodeInstructions === 'string' && reviewJson.openCodeInstructions.trim()
+          ? reviewJson.openCodeInstructions.trim()
+          : 'Inspect the failing output and apply minimal fixes preserving existing working features.';
+
       if (reviewJson) {
-        const diagnosis =
-          typeof reviewJson.diagnosis === 'string' && reviewJson.diagnosis.trim()
-            ? reviewJson.diagnosis.trim().slice(0, 500)
-            : 'Proposed corrective updates based on command output.';
         openRouterNotes.push(`Round ${round} review: ${diagnosis}`);
-        const fixedFiles = parseProposedFiles(reviewJson.files);
-        const { applied } = await this.writeWorkspaceFiles(
-          workspaceDir,
-          fixedFiles,
-          'openrouter',
-          artifactMap
-        );
         const nextCmds = parseProposedCommands(
           reviewJson.verificationCommands ?? reviewJson.commands
         );
         if (nextCmds.length > 0) latestCommands = nextCmds;
-        if (typeof reviewJson.openCodeInstructions === 'string' && reviewJson.openCodeInstructions.trim()) {
-          improvementNotes = `${diagnosis}\n\n${reviewJson.openCodeInstructions.trim()}`;
-        } else {
-          improvementNotes = diagnosis;
-        }
         emitExchange({
           round,
           actor: 'openrouter',
           phase: 'review',
-          summary: `OpenRouter diagnosed issues (${diagnosis.slice(0, 140)}) and updated ${applied.length} file(s).`,
-          artifactsReferenced: applied,
+          summary: `OpenRouter reviewer sent ${findings.length || 1} finding(s) to OpenCode for correction (${diagnosis.slice(0, 120)}).`,
+          artifactsReferenced: currentFiles.slice(0, 8),
           errorsDetected: failedCmds.map((f) => `${f.command} (exit ${f.exitCode})`),
         });
       }
 
-      if (openCodeSessionId || openCodeUsed) {
-        await runOpenCodeRound(
+      callbacks?.onStage?.('agents_working', 'Applying corrections.');
+      const correctionPrompt = formatCorrectionMessage({
+        round,
+        planHash: planValidation?.planHash ?? 'baseline',
+        diagnosis,
+        findings,
+        commandFailures: failedCmds.map((f) => `${f.command} (exit ${f.exitCode})`),
+        instructions: correctionInstructions,
+        workspaceFiles: currentFiles,
+      });
+
+      const corrResult = await this.executionService.sendCorrectionMessage({
+        workspaceId: workspace.id,
+        sessionId: openCodeSessionId,
+        auth,
+        prompt: correctionPrompt,
+        autoApplySafeFiles: true,
+        sanitizeFilePath: sanitizeBuildRelativePath,
+      });
+      openCodeProposedFilesCount += corrResult.proposedFilesCount;
+      openCodeAppliedFilesCount += corrResult.appliedFiles.length;
+      warnings.push(...corrResult.warnings);
+      for (const rel of corrResult.appliedFiles) {
+        const full = path.resolve(workspaceDir, rel);
+        const stat = await fs.stat(full).catch(() => null);
+        artifactMap.set(rel, {
+          path: rel,
+          sizeBytes: stat?.size ?? 0,
+          action: 'modified',
+          appliedBy: 'opencode',
+        });
+      }
+      if (corrResult.error) {
+        openCodeError = corrResult.error;
+        executionErrors.push(`OpenCode (round ${round}): ${corrResult.error}`);
+      } else {
+        openCodeUsed = true;
+        emitExchange({
           round,
-          'improve',
-          [
-            `BUILD MODE — Collaborative Round ${round} (Improve & Fix).`,
-            `Review / Errors:\n${improvementNotes.slice(0, 1800)}`,
-            `Current workspace files: ${Array.from(artifactMap.keys()).join(', ')}.`,
-            'Apply minimal, targeted fixes to resolve the reported failures and preserve working tests.',
-          ].join('\n\n')
-        );
+          actor: 'opencode',
+          phase: 'improve',
+          summary: `OpenCode applied ${corrResult.appliedFiles.length} correction file(s) in Round ${round}.`,
+          artifactsReferenced: corrResult.appliedFiles,
+          errorsDetected: [],
+        });
       }
 
-      callbacks?.onStage?.('testing_verification', `Round ${round}: Re-running tests and build verification.`);
+      callbacks?.onStage?.('testing_verification', 'Running tests.');
       setSpecialist('testing_qa', {
         status: 'running',
         outputSummary: `Re-running workspace verification commands (Round ${round}).`,
@@ -1311,6 +1214,8 @@ export class BuildAgentService {
         outputSummary: 'No failed build or test commands required debugging.',
       });
     }
+
+    callbacks?.onStage?.('testing_verification', 'Completing final checks.');
 
     // ===== Automated Security & Code Review Pass =====
     const workspaceFileList = await this.listWorkspaceFiles(workspaceDir);
@@ -1372,16 +1277,40 @@ export class BuildAgentService {
     const buildPassed = buildRun && buildCmds.every((c) => c.status === 'passed');
     const finalFailures = lastRoundCommands.filter((c) => c.status === 'failed');
 
-    const isOpenRouterAuthFailure = Boolean(openRouterError && /\b(401|403|user not found|unauthorized|invalid.*key)\b/i.test(openRouterError));
+    const isOpenRouterAuthFailure = Boolean(
+      openRouterError && /\b(401|403|user not found|unauthorized|invalid.*key)\b/i.test(openRouterError)
+    );
+    const isNoFreeModel = Boolean(
+      hasConfiguredProvider &&
+        openRouterError &&
+        /no configured free model|no eligible.*model|spending ceiling/i.test(openRouterError)
+    );
+    const openRouterDiagnosis = !hasConfiguredProvider
+      ? 'OpenRouter API key is missing (set OPENROUTER_API_KEY in Settings → A. OpenRouter).'
+      : isOpenRouterAuthFailure
+        ? 'OpenRouter authentication failed (HTTP 401/403). Update OPENROUTER_API_KEY in Settings → A. OpenRouter.'
+        : isNoFreeModel
+          ? 'No eligible free OpenRouter model is currently available under the free-only policy.'
+          : openRouterError
+            ? `OpenRouter failed: ${openRouterError}`
+            : openRouterStatusReason;
+    const ocHealth = openCodeHealth as OpenCodeHealthStatus | null;
+    const openCodeDiagnosis = openCodeError
+      ? `OpenCode failed: ${openCodeError}`
+      : ocHealth && !ocHealth.enabled
+        ? 'OpenCode is disabled in runtime configuration.'
+        : ocHealth && !ocHealth.available
+          ? ocHealth.reason
+          : openCodeStatusReason;
+
     let buildStatus: BuildVerificationStatus;
     if (isExplainOnly && openRouterUsed) {
       buildStatus = 'verified_passing';
     } else if (finalArtifacts.length === 0 && !openRouterUsed && !openCodeUsed) {
       buildStatus = 'blocked';
       unresolvedIssues.push(
-        isOpenRouterAuthFailure
-          ? 'OpenRouter rejected the configured OPENROUTER_API_KEY (HTTP 401/403). Save a valid OpenRouter API key in Settings → A. OpenRouter and retry.'
-          : 'Neither OpenRouter nor OpenCode is currently available to generate project files. Configure OPENROUTER_API_KEY in Settings → A. OpenRouter and check Settings → B. Internal Runtime.'
+        `OpenRouter: ${openRouterDiagnosis}`,
+        `OpenCode: ${openCodeDiagnosis}`
       );
     } else if (finalFailures.length > 0 || !securityAudit.passed) {
       buildStatus = 'build_failed';
@@ -1413,14 +1342,14 @@ export class BuildAgentService {
     if (!projectSummary) {
       projectSummary =
         buildStatus === 'verified_passing'
-          ? `Built and verified ${finalArtifacts.length} project file(s) in an isolated workspace.`
+          ? openRouterUsed
+            ? `Built and verified ${finalArtifacts.length} project file(s) in an isolated workspace.`
+            : `Built and verified ${finalArtifacts.length} project file(s) using the internal OpenCode runtime (OpenRouter skipped: ${openRouterDiagnosis}).`
           : buildStatus === 'build_failed'
             ? `Generated ${finalArtifacts.length} project file(s), but verification reported failures requiring review.`
             : buildStatus === 'files_generated_untested'
               ? `Generated ${finalArtifacts.length} project file(s), but automated verification did not complete.`
-              : isOpenRouterAuthFailure
-                ? 'Build failed because OpenRouter rejected OPENROUTER_API_KEY (HTTP 401/403). Update your key in Settings and retry.'
-                : 'Build could not execute because no AI provider or internal OpenCode runtime was available.';
+              : `Build blocked — ${openRouterDiagnosis} ${openCodeDiagnosis}`;
     }
 
     return {
@@ -1456,6 +1385,10 @@ export class BuildAgentService {
       ...(openCodeSessionId ? { openCodeSessionId } : {}),
       openCodeProposedFilesCount,
       openCodeAppliedFilesCount,
+      ...(implementationPlan ? { implementationPlan } : {}),
+      ...(planValidation ? { planValidation } : {}),
+      ...(openCodeHandoff ? { openCodeHandoff } : {}),
+      ...(planningRun ? { planningRun } : {}),
       ...(openRouterError ? { openRouterError } : {}),
       ...(openCodeError ? { openCodeError } : {}),
       warnings: Array.from(new Set(warnings)),

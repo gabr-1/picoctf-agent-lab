@@ -18,6 +18,7 @@ export interface OpenEditorTab {
   content: string;
   savedContent: string;
   saving?: boolean;
+  readOnly?: boolean;
 }
 
 interface CodeEditorPanelProps {
@@ -327,7 +328,7 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
     );
   }
 
-  const isDirty = activeTab.content !== activeTab.savedContent;
+  const isDirty = !activeTab.readOnly && activeTab.content !== activeTab.savedContent;
   const errCount = fileDiagnostics.filter((d) => d.severity === 'error').length;
   const warnCount = fileDiagnostics.filter((d) => d.severity === 'warning').length;
 
@@ -408,19 +409,23 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
               <Download className="h-3.5 w-3.5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => onSaveFile(activeTab.path)}
-            disabled={!isDirty || activeTab.saving}
-            className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition ${
-              isDirty
-                ? 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
-                : 'border border-slate-800 bg-slate-900/60 text-slate-500'
-            }`}
-          >
-            <Save className="h-3 w-3" />
-            {activeTab.saving ? 'Saving' : isDirty ? 'Save' : 'Saved'}
-          </button>
+          {activeTab.readOnly ? (
+            <span className="px-2 py-1 text-[11px] text-slate-500">Read-only</span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onSaveFile(activeTab.path)}
+              disabled={!isDirty || activeTab.saving}
+              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                isDirty
+                  ? 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                  : 'border border-slate-800 bg-slate-900/60 text-slate-500'
+              }`}
+            >
+              <Save className="h-3 w-3" />
+              {activeTab.saving ? 'Saving' : isDirty ? 'Save' : 'Saved'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -558,8 +563,17 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
           <textarea
             ref={textareaRef}
             value={activeTab.content}
-            onChange={(e) => onChangeContent(activeTab.path, e.target.value)}
-            onKeyDown={handleKeyDown}
+            readOnly={activeTab.readOnly}
+            onChange={(e) => {
+              if (!activeTab.readOnly) onChangeContent(activeTab.path, e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (activeTab.readOnly && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                return;
+              }
+              handleKeyDown(e);
+            }}
             onScroll={syncScroll}
             onClick={updateCursor}
             onKeyUp={updateCursor}
@@ -609,8 +623,8 @@ export const CodeEditorPanel: React.FC<CodeEditorPanelProps> = ({
           <span className={warnCount > 0 ? 'text-amber-400' : 'text-slate-500'}>
             {warnCount} warn
           </span>
-          <span className={isDirty ? 'text-amber-300' : 'text-emerald-400'}>
-            {isDirty ? 'Unsaved' : 'Saved'}
+          <span className={activeTab.readOnly ? 'text-slate-400' : isDirty ? 'text-amber-300' : 'text-emerald-400'}>
+            {activeTab.readOnly ? 'Read-only' : isDirty ? 'Unsaved' : 'Saved'}
           </span>
         </div>
       </div>

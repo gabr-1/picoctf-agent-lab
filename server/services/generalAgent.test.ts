@@ -35,6 +35,7 @@ import { ChallengeSolveService } from './ChallengeSolveService.js';
 import { DualAgentOrchestratorService } from './DualAgentOrchestratorService.js';
 import { EvidenceWorkspaceService } from './EvidenceWorkspaceService.js';
 import { ModelUsageLedger } from './ModelUsageLedger.js';
+import type { OpenCodeExecutionService } from './OpenCodeExecutionService.js';
 import { ProjectPreviewService } from './ProjectPreviewService.js';
 import { selectGeneralSpecialists } from './specialists/GeneralSpecialists.js';
 import { VerificationEngineService } from './VerificationEngineService.js';
@@ -164,12 +165,89 @@ async function createTestHarness(
   });
   await solveService.init();
 
+  const mockExecutionService = {
+    handoffValidatedPlan: async (params: {
+      plan: { taskId: string; workspaceId: string; originalRequest: string };
+      validation: { planHash: string };
+      autoApplySafeFiles: boolean;
+    }) => {
+      const wsDir = await store.resolveWorkspacePath(params.plan.workspaceId);
+      const appliedFiles: string[] = [];
+      if (wsDir && params.autoApplySafeFiles) {
+        await fs.mkdir(wsDir, { recursive: true });
+        if (/dark mode/i.test(params.plan.originalRequest)) {
+          await fs.writeFile(
+            path.join(wsDir, 'styles.css'),
+            'body.dark { background: #050811; color: #f8fafc; }\n',
+            'utf-8'
+          );
+          appliedFiles.push('styles.css');
+        } else {
+          await fs.writeFile(
+            path.join(wsDir, 'index.html'),
+            '<!doctype html><html><body><h1>School Hub</h1></body></html>\n',
+            'utf-8'
+          );
+          await fs.writeFile(
+            path.join(wsDir, 'app.test.mjs'),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\ntest('index exists', () => { assert.match(fs.readFileSync('index.html','utf8'), /School Hub/); });\n",
+            'utf-8'
+          );
+          appliedFiles.push('index.html', 'app.test.mjs');
+        }
+      }
+      return {
+        used: true,
+        health: {
+          enabled: true,
+          available: true,
+          mode: 'managed' as const,
+          connectionMode: 'internal' as const,
+          reason: 'Mocked OpenCode ready.',
+          checkedAt: new Date().toISOString(),
+        },
+        sessionId: 'oc_mock_gen',
+        handoff: {
+          taskId: params.plan.taskId,
+          workspaceId: params.plan.workspaceId,
+          sessionId: 'oc_mock_gen',
+          planHash: params.validation.planHash,
+          initialMessageDelivered: true,
+          duplicatePrevented: false,
+          deliveredAt: new Date().toISOString(),
+        },
+        responseText: 'OpenCode executed validated plan.',
+        proposals: [],
+        proposedFilesCount: appliedFiles.length,
+        appliedFiles,
+        warnings: [],
+      };
+    },
+    sendCorrectionMessage: async () => ({
+      used: true,
+      health: null,
+      handoff: {
+        taskId: 'corr',
+        workspaceId: 'ws',
+        planHash: 'corr',
+        initialMessageDelivered: true,
+        duplicatePrevented: false,
+      },
+      responseText: 'No corrections needed.',
+      proposals: [],
+      proposedFilesCount: 0,
+      appliedFiles: [],
+      warnings: [],
+    }),
+  } as unknown as OpenCodeExecutionService;
+
   const previewService = new ProjectPreviewService(store);
   const analystRouter = new AnalystRouterService({ store, registry, usageLedger });
   const buildAgent = new BuildAgentService({
     store,
     stage5Store,
     registry,
+    executionService: mockExecutionService,
     terminalService,
     usageLedger,
   });
@@ -547,11 +625,12 @@ describe('B345T 44 General-Purpose Autonomous AI Development Platform', () => {
   it('renders B345T 44 general-purpose UI components without mode dropdowns', () => {
     const appHtml = renderToStaticMarkup(React.createElement(App));
     assert.match(appHtml, /B345T 44/);
-    assert.match(appHtml, />Home</);
+    assert.match(appHtml, />CLI Workspace</);
+    assert.match(appHtml, />Auto Task</);
     assert.match(appHtml, />Projects</);
     assert.match(appHtml, />History</);
     assert.match(appHtml, />Settings</);
-    assert.match(appHtml, />Technical Details</);
+    assert.match(appHtml, />Diagnostics</);
     assert.match(appHtml, />New Task</);
 
     const composerHtml = renderToStaticMarkup(

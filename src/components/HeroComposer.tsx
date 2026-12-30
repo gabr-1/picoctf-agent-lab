@@ -160,7 +160,7 @@ export function HeroComposer({
       </h1>
 
       <p className="mt-3 max-w-xl text-sm leading-relaxed text-slate-400 sm:text-[15px]">
-        One composer routes automatically to the isolated AI Studio Builder, the CTF Challenge Lab, or the conversational Assistant.
+        Describe what you want to build, fix, or investigate. The workspace opens automatically.
       </p>
 
       <div className="mt-8 w-full rounded-2xl border border-white/10 bg-[#080e1c]/95 shadow-[0_24px_64px_-28px_rgba(0,0,0,0.75)] transition-colors duration-150 focus-within:border-cyan-400/45">

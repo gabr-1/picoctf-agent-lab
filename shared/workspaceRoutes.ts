@@ -2,6 +2,8 @@ import type { PublicDualTaskResult, WorkspaceHandoff, WorkspaceHandoffType } fro
 
 export type AppPrimaryNav =
   | 'home'
+  | 'cli'
+  | 'workspace'
   | 'builder'
   | 'lab'
   | 'assistant'
@@ -15,6 +17,7 @@ export type AppDetailsTab = 'platforms' | 'orchestration' | 'architecture';
 
 export interface ParsedAppRoute {
   nav: AppPrimaryNav;
+  workspaceType?: 'project' | 'challenge';
   projectId: string | null;
   challengeId: string | null;
   conversationId: string | null;
@@ -33,6 +36,21 @@ function sanitizeSegment(raw: string | undefined): string | null {
   }
 }
 
+export function buildWorkspaceRoute(opts?: {
+  projectId?: string | null;
+  challengeId?: string | null;
+}): string {
+  const safeProject = opts?.projectId ? sanitizeSegment(opts.projectId) : null;
+  if (safeProject) {
+    return `/workspace/projects/${encodeURIComponent(safeProject)}`;
+  }
+  const safeChallenge = opts?.challengeId ? sanitizeSegment(opts.challengeId) : null;
+  if (safeChallenge) {
+    return `/workspace/challenges/${encodeURIComponent(safeChallenge)}`;
+  }
+  return '/workspace';
+}
+
 export function buildBuilderRoute(projectId?: string | null): string {
   const safe = projectId ? sanitizeSegment(projectId) : null;
   return safe ? `/builder/projects/${encodeURIComponent(safe)}` : '/builder';
@@ -48,6 +66,11 @@ export function buildAssistantRoute(conversationId?: string | null): string {
   return safe ? `/assistant/conversations/${encodeURIComponent(safe)}` : '/assistant';
 }
 
+export function buildCliRoute(challengeId?: string | null): string {
+  const safe = challengeId ? sanitizeSegment(challengeId) : null;
+  return safe ? `/cli/${encodeURIComponent(safe)}` : '/cli';
+}
+
 export function buildNavRoute(
   nav: AppPrimaryNav,
   ids?: {
@@ -60,6 +83,13 @@ export function buildNavRoute(
   switch (nav) {
     case 'home':
       return '/';
+    case 'cli':
+      return buildCliRoute(ids?.challengeId);
+    case 'workspace':
+      return buildWorkspaceRoute({
+        projectId: ids?.projectId,
+        challengeId: ids?.challengeId,
+      });
     case 'builder':
       return buildBuilderRoute(ids?.projectId);
     case 'lab':
@@ -91,10 +121,67 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
 
   const [head, second, third] = parts;
 
+  if (head === 'cli') {
+    return {
+      nav: 'cli',
+      workspaceType: 'challenge',
+      projectId: null,
+      challengeId: sanitizeSegment(second),
+      conversationId: null,
+    };
+  }
+
+  if (head === 'workspace') {
+    if (second === 'projects') {
+      return {
+        nav: 'workspace',
+        workspaceType: 'project',
+        projectId: sanitizeSegment(third),
+        challengeId: null,
+        conversationId: null,
+      };
+    }
+    if (second === 'challenges') {
+      return {
+        nav: 'workspace',
+        workspaceType: 'challenge',
+        projectId: null,
+        challengeId: sanitizeSegment(third),
+        conversationId: null,
+      };
+    }
+    const seg = sanitizeSegment(second);
+    if (seg && seg.startsWith('prj_')) {
+      return {
+        nav: 'workspace',
+        workspaceType: 'project',
+        projectId: seg,
+        challengeId: null,
+        conversationId: null,
+      };
+    }
+    if (seg && seg.startsWith('chal_')) {
+      return {
+        nav: 'workspace',
+        workspaceType: 'challenge',
+        projectId: null,
+        challengeId: seg,
+        conversationId: null,
+      };
+    }
+    return {
+      nav: 'workspace',
+      projectId: null,
+      challengeId: null,
+      conversationId: null,
+    };
+  }
+
   if (head === 'builder') {
     if (second === 'projects') {
       return {
         nav: 'builder',
+        workspaceType: 'project',
         projectId: sanitizeSegment(third),
         challengeId: null,
         conversationId: null,
@@ -102,6 +189,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
     }
     return {
       nav: 'builder',
+      workspaceType: 'project',
       projectId: sanitizeSegment(second),
       challengeId: null,
       conversationId: null,
@@ -112,6 +200,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
     if (second === 'challenges') {
       return {
         nav: 'lab',
+        workspaceType: 'challenge',
         projectId: null,
         challengeId: sanitizeSegment(third),
         conversationId: null,
@@ -119,6 +208,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
     }
     return {
       nav: 'lab',
+      workspaceType: 'challenge',
       projectId: null,
       challengeId: sanitizeSegment(second),
       conversationId: null,

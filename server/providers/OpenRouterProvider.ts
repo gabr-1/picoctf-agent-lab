@@ -270,17 +270,28 @@ export class OpenRouterProvider implements ModelProvider {
       };
     }
 
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+
     try {
       const res = await this.fetchFn(`${OPENROUTER_API_BASE_URL}/auth/key`, {
         headers: { Authorization: `Bearer ${key}` },
+        signal: controller.signal,
       });
       const httpRes = res as Response;
       if (!httpRes.ok) {
-        this.lastError = `OpenRouter authentication check failed with HTTP ${httpRes.status}`;
+        const isAuth = httpRes.status === 401 || httpRes.status === 403;
+        this.lastError = isAuth
+          ? `OpenRouter authentication failed (HTTP ${httpRes.status}). Verify OPENROUTER_API_KEY.`
+          : `OpenRouter authentication check failed with HTTP ${httpRes.status}.`;
         return {
           providerId: this.id,
           ok: false,
-          status: httpRes.status === 401 ? 'invalid' : 'unavailable',
+          status: isAuth ? 'invalid' : 'unavailable',
           message: this.lastError,
           latencyMs: this.nowFn() - started,
           testedAt,
@@ -296,7 +307,11 @@ export class OpenRouterProvider implements ModelProvider {
         testedAt,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Connection failed';
+      const msg = timedOut
+        ? `OpenRouter authentication check timed out after ${this.timeoutMs}ms.`
+        : err instanceof Error
+          ? err.message
+          : 'Connection failed';
       this.lastError = redactProviderSecrets(msg, [key]);
       return {
         providerId: this.id,
@@ -306,6 +321,8 @@ export class OpenRouterProvider implements ModelProvider {
         latencyMs: this.nowFn() - started,
         testedAt,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

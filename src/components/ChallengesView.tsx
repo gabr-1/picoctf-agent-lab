@@ -109,8 +109,8 @@ export function ChallengesView({
     <section className="mx-auto w-full max-w-6xl py-4">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-amber-500/20 pb-5">
         <div>
-          <div className="font-mono text-[11px] font-semibold tracking-wider text-amber-400 uppercase">
-            Platform B · CTF Challenge Lab
+          <div className="text-xs font-medium text-slate-400">
+            Isolated Challenges
           </div>
           <h1 className="mt-1 font-display text-2xl font-semibold tracking-tight text-slate-50">
             Challenges

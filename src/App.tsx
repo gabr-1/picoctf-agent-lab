@@ -64,17 +64,20 @@ import {
 } from './api/client';
 import { ArchitectureView } from './components/ArchitectureView';
 import { AssistantView } from './components/AssistantView';
-import { BuilderWorkspaceView } from './components/BuilderWorkspaceView';
 import {
   ChallengeFormModal,
   type ChallengeModalSubmitPayload,
 } from './components/ChallengeFormModal';
-import { ChallengeLabView } from './components/ChallengeLabView';
 import { ChallengesView } from './components/ChallengesView';
+import {
+  UnifiedWorkspaceView,
+  type UnifiedWorkspaceType,
+} from './components/UnifiedWorkspaceView';
 import {
   HeroComposer,
   type ComposerSubmitPayload,
 } from './components/HeroComposer';
+import { OpenCodeCliWorkspace } from './components/OpenCodeCliWorkspace';
 import { OrchestrationDashboard } from './components/OrchestrationDashboard';
 import { ProjectsView } from './components/ProjectsView';
 import { SettingsView } from './components/SettingsView';
@@ -197,7 +200,11 @@ export function App() {
     typeof window !== 'undefined' ? parseAppRoute(window.location.pathname) : null;
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [primaryNav, setPrimaryNav] = useState<PrimaryNav>(() => initialRoute?.nav ?? 'home');
+  const [primaryNav, setPrimaryNav] = useState<PrimaryNav>(() =>
+    initialRoute && typeof window !== 'undefined' && window.location.pathname !== '/'
+      ? initialRoute.nav
+      : 'cli'
+  );
   const [detailsTab, setDetailsTab] = useState<DetailsTab>(
     () => initialRoute?.detailsTab ?? 'platforms'
   );
@@ -206,6 +213,9 @@ export function App() {
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [failedHandoffTask, setFailedHandoffTask] = useState<PublicDualTaskResult | null>(null);
 
+  const [activeWorkspaceType, setActiveWorkspaceType] = useState<UnifiedWorkspaceType>(() =>
+    initialRoute?.workspaceType ?? (initialRoute?.nav === 'lab' || initialRoute?.challengeId ? 'challenge' : 'project')
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(
     () => initialRoute?.projectId ?? readStorageKey(LAST_PROJECT_STORAGE_KEY)
   );
@@ -708,8 +718,10 @@ export function App() {
         replace
       );
 
-      if (nav === 'projects' || nav === 'builder') void loadProjects();
-      if (nav === 'challenges' || nav === 'lab') void loadChallenges();
+      if (nav === 'projects' || nav === 'builder' || nav === 'workspace') void loadProjects();
+      if (nav === 'challenges' || nav === 'lab' || nav === 'workspace' || nav === 'cli') {
+        void loadChallenges();
+      }
       if (nav === 'history') void loadSolveHistory();
       if (nav === 'settings') void loadSystemConfig();
     },
@@ -732,6 +744,7 @@ export function App() {
     const onPopState = () => {
       const parsed = parseAppRoute(window.location.pathname);
       setPrimaryNav(parsed.nav);
+      if (parsed.workspaceType) setActiveWorkspaceType(parsed.workspaceType);
       if (parsed.detailsTab) setDetailsTab(parsed.detailsTab);
       if (parsed.projectId) {
         setActiveProjectId(parsed.projectId);
@@ -753,14 +766,24 @@ export function App() {
 
   const openBuilderWorkspace = useCallback(
     (workspaceId: string | null) => {
-      navigateTo('builder', workspaceId ? { projectId: workspaceId } : undefined);
+      setActiveWorkspaceType('project');
+      navigateTo('workspace', workspaceId ? { projectId: workspaceId, challengeId: null } : { challengeId: null });
     },
     [navigateTo]
   );
 
   const openChallengeLab = useCallback(
     (challengeId: string | null) => {
-      navigateTo('lab', challengeId ? { challengeId } : undefined);
+      setActiveWorkspaceType('challenge');
+      navigateTo('workspace', challengeId ? { challengeId, projectId: null } : { projectId: null });
+    },
+    [navigateTo]
+  );
+
+  const openCliWorkspace = useCallback(
+    (challengeId: string | null) => {
+      setActiveWorkspaceType('challenge');
+      navigateTo('cli', challengeId ? { challengeId, projectId: null } : { projectId: null });
     },
     [navigateTo]
   );
@@ -1102,7 +1125,11 @@ export function App() {
       } else {
         const created = await createChallenge(cleanPayload);
         setChallenges((prev) => [created, ...prev]);
-        openChallengeLab(created.id);
+        if (primaryNav === 'cli') {
+          openCliWorkspace(created.id);
+        } else {
+          openChallengeLab(created.id);
+        }
       }
       setModalOpen(false);
     } catch (err) {
@@ -1452,25 +1479,27 @@ export function App() {
             <span>B345T 44</span>
           </button>
 
-          {/* Center: 9 unified single-line items */}
+          {/* Center: 8 unified destinations */}
           <nav
-            className="hidden items-center gap-4 overflow-x-auto text-xs font-medium lg:flex xl:gap-5"
+            className="hidden items-center gap-5 overflow-x-auto text-xs font-medium lg:flex xl:gap-6"
             aria-label="Main navigation"
           >
             {(
               [
-                { id: 'home', label: 'Home', activeCls: 'text-slate-50 border-slate-300' },
-                { id: 'builder', label: 'Builder', activeCls: 'text-cyan-300 border-cyan-400' },
-                { id: 'lab', label: 'Challenge Lab', activeCls: 'text-amber-300 border-amber-400' },
-                { id: 'assistant', label: 'Assistant', activeCls: 'text-cyan-300 border-cyan-400' },
-                { id: 'projects', label: 'Projects', activeCls: 'text-cyan-300 border-cyan-400' },
-                { id: 'challenges', label: 'Challenges', activeCls: 'text-amber-300 border-amber-400' },
-                { id: 'history', label: 'History', activeCls: 'text-cyan-300 border-cyan-400' },
-                { id: 'settings', label: 'Settings', activeCls: 'text-cyan-300 border-cyan-400' },
-                { id: 'details', label: 'Technical Details', activeCls: 'text-cyan-300 border-cyan-400' },
-              ] as Array<{ id: PrimaryNav; label: string; activeCls: string }>
+                { id: 'cli', label: 'CLI Workspace' },
+                { id: 'challenges', label: 'Challenges' },
+                { id: 'workspace', label: 'Lab Files' },
+                { id: 'home', label: 'Auto Task' },
+                { id: 'projects', label: 'Projects' },
+                { id: 'assistant', label: 'Assistant' },
+                { id: 'history', label: 'History' },
+                { id: 'settings', label: 'Settings' },
+                { id: 'details', label: 'Diagnostics' },
+              ] as Array<{ id: PrimaryNav; label: string }>
             ).map((item) => {
-              const isActive = primaryNav === item.id;
+              const isActive =
+                primaryNav === item.id ||
+                (item.id === 'workspace' && (primaryNav === 'builder' || primaryNav === 'lab'));
               return (
                 <button
                   key={item.id}
@@ -1478,7 +1507,7 @@ export function App() {
                   onClick={() => navigateTo(item.id)}
                   className={`border-b-2 py-1 transition-colors whitespace-nowrap shrink-0 ${
                     isActive
-                      ? item.activeCls
+                      ? 'border-cyan-400 text-slate-50'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
@@ -1512,35 +1541,38 @@ export function App() {
 
         {mobileMenuOpen ? (
           <div className="border-t border-white/10 bg-[#080d17] px-4 py-3 lg:hidden">
-            <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
               {(
                 [
-                  { id: 'home', label: 'Home' },
-                  { id: 'builder', label: 'Builder' },
-                  { id: 'lab', label: 'Challenge Lab' },
-                  { id: 'assistant', label: 'Assistant' },
-                  { id: 'projects', label: 'Projects' },
+                  { id: 'cli', label: 'CLI Workspace' },
                   { id: 'challenges', label: 'Challenges' },
+                  { id: 'workspace', label: 'Lab Files' },
+                  { id: 'home', label: 'Auto Task' },
+                  { id: 'projects', label: 'Projects' },
+                  { id: 'assistant', label: 'Assistant' },
                   { id: 'history', label: 'History' },
                   { id: 'settings', label: 'Settings' },
-                  { id: 'details', label: 'Technical Details' },
+                  { id: 'details', label: 'Diagnostics' },
                 ] as Array<{ id: PrimaryNav; label: string }>
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigateTo(item.id)}
-                  className={`rounded-lg px-3 py-2 text-left text-sm font-medium ${
-                    primaryNav === item.id
-                      ? item.id === 'lab' || item.id === 'challenges'
-                        ? 'bg-amber-500/15 text-amber-200'
-                        : 'bg-cyan-500/15 text-cyan-200'
-                      : 'text-slate-200 hover:bg-white/5'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+              ).map((item) => {
+                const isActive =
+                  primaryNav === item.id ||
+                  (item.id === 'workspace' && (primaryNav === 'builder' || primaryNav === 'lab'));
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => navigateTo(item.id)}
+                    className={`rounded-lg px-3 py-2 text-left text-sm font-medium ${
+                      isActive
+                        ? 'bg-white/10 text-slate-50'
+                        : 'text-slate-300 hover:bg-white/5'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -1548,8 +1580,13 @@ export function App() {
 
       {/* Main Content */}
       <main
-        className={`relative z-10 mx-auto w-full flex-1 px-4 py-5 sm:px-6 ${
-          primaryNav === 'builder' ? 'max-w-[1600px]' : 'max-w-6xl sm:py-7'
+        className={`relative z-10 mx-auto w-full flex-1 px-4 py-4 sm:px-6 ${
+          primaryNav === 'cli' ||
+          primaryNav === 'workspace' ||
+          primaryNav === 'builder' ||
+          primaryNav === 'lab'
+            ? 'max-w-[1680px]'
+            : 'max-w-6xl sm:py-7'
         }`}
       >
         {authRequired ? (
@@ -1636,7 +1673,22 @@ export function App() {
           </div>
         ) : null}
 
-        {primaryNav === 'home' ? (
+        {primaryNav === 'cli' ? (
+          <OpenCodeCliWorkspace
+            challenges={challenges}
+            selectedChallengeId={activeLabChallengeId ?? challenges[0]?.id ?? null}
+            onSelectChallenge={(id) => openCliWorkspace(id)}
+            onCreateNewChallenge={() => {
+              setEditingChallenge(null);
+              setModalError(null);
+              setModalOpen(true);
+            }}
+            onUploadChallengeFile={handleFileUpload}
+            onOpenFullLab={(id) => openChallengeLab(id)}
+            onOpenSettings={() => navigateTo('settings')}
+            onChallengesChanged={() => void loadChallenges()}
+          />
+        ) : primaryNav === 'home' ? (
           <div className="pb-8">
             <HeroComposer
               key={composerKey}
@@ -1683,14 +1735,11 @@ export function App() {
                 >
                   <div>
                     <span className="font-semibold">
-                      Routed to{' '}
-                      {activeTask.mode === 'SOLVE'
-                        ? 'CTF Challenge Lab'
-                        : activeTask.mode === 'ASSISTANT'
-                          ? 'B345T 44 Assistant'
-                          : activeTask.mode === 'NEEDS_CLARIFICATION'
-                            ? 'Clarification'
-                            : 'AI Studio Builder'}
+                      {activeTask.mode === 'ASSISTANT'
+                        ? 'Routed to Assistant'
+                        : activeTask.mode === 'NEEDS_CLARIFICATION'
+                          ? 'Needs clarification'
+                          : 'Opened in Workspace'}
                     </span>
                     {activeTask.workspaceId && activeTask.workspaceId !== 'pending' ? (
                       <span className="ml-2 font-mono text-[11px] opacity-75">
@@ -1707,7 +1756,7 @@ export function App() {
                         onClick={() => openBuilderWorkspace(activeTask.workspaceId)}
                         className="inline-flex items-center gap-1 rounded-lg bg-cyan-400 px-3 py-1.5 font-semibold text-slate-950 hover:bg-cyan-300"
                       >
-                        <span>Open in Builder</span>
+                        <span>Open Workspace</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                     ) : activeTask.mode === 'SOLVE' &&
@@ -1718,7 +1767,7 @@ export function App() {
                         onClick={() => openChallengeLab(activeTask.workspaceId)}
                         className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-300"
                       >
-                        <span>Open in Challenge Lab</span>
+                        <span>Open Workspace</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                     ) : activeTask.mode === 'ASSISTANT' ? (
@@ -1727,7 +1776,7 @@ export function App() {
                         onClick={() => setPrimaryNav('assistant')}
                         className="inline-flex items-center gap-1 rounded-lg bg-indigo-400 px-3 py-1.5 font-semibold text-slate-950 hover:bg-indigo-300"
                       >
-                        <span>Open in Assistant</span>
+                        <span>Open Assistant</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                     ) : null}
@@ -1771,18 +1820,17 @@ export function App() {
               />
             ) : (
               <section className="mx-auto mt-10 grid max-w-4xl grid-cols-1 gap-4 md:grid-cols-2">
-                {/* Platform A Quick Entry */}
-                <div className="rounded-2xl border border-cyan-500/20 bg-[#080e1c]/80 p-5">
+                <div className="rounded-xl border border-white/[0.08] bg-[#080d18]/90 p-5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">
-                      AI Studio Builder
+                    <span className="text-xs font-semibold text-slate-200">
+                      Recent projects
                     </span>
                     <button
                       type="button"
                       onClick={() => openBuilderWorkspace(activeProjectId ?? projects[0]?.workspaceId ?? null)}
                       className="inline-flex items-center gap-1 text-xs font-medium text-cyan-300 hover:text-cyan-200"
                     >
-                      <span>Open IDE</span>
+                      <span>Open workspace</span>
                       <ArrowRight className="h-3 w-3" />
                     </button>
                   </div>
@@ -1804,23 +1852,22 @@ export function App() {
                     </div>
                   ) : (
                     <p className="mt-3 text-xs text-slate-500">
-                      Build apps with file explorer, code editor, live preview, and confined terminal.
+                      Describe an application above to create a project and open its workspace automatically.
                     </p>
                   )}
                 </div>
 
-                {/* Platform B Quick Entry */}
-                <div className="rounded-2xl border border-amber-500/20 bg-[#090d16]/80 p-5">
+                <div className="rounded-xl border border-white/[0.08] bg-[#080d18]/90 p-5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-semibold tracking-wider text-amber-400 uppercase">
-                      CTF Challenge Lab
+                    <span className="text-xs font-semibold text-slate-200">
+                      Recent challenges
                     </span>
                     <button
                       type="button"
                       onClick={() => openChallengeLab(activeLabChallengeId ?? challenges[0]?.id ?? null)}
                       className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200"
                     >
-                      <span>Open Lab</span>
+                      <span>Open workspace</span>
                       <ArrowRight className="h-3 w-3" />
                     </button>
                   </div>
@@ -1842,58 +1889,29 @@ export function App() {
                     </div>
                   ) : (
                     <p className="mt-3 text-xs text-slate-500">
-                      Analyze isolated cybersecurity challenges with automatic resource acquisition and evidence tracking.
+                      Share an authorized challenge description or upload files to inspect them in an isolated workspace.
                     </p>
                   )}
                 </div>
               </section>
             )}
           </div>
-        ) : primaryNav === 'builder' ? (
-          <BuilderWorkspaceView
-            workspaceId={activeProjectId ?? projects[0]?.workspaceId ?? null}
-            projects={projects}
-            handedOffTask={
-              activeTask &&
-              activeTask.workspaceId === (activeProjectId ?? projects[0]?.workspaceId)
-                ? activeTask
-                : taskHistory.find(
-                    (t) =>
-                      t.workspaceId === (activeProjectId ?? projects[0]?.workspaceId) &&
-                      t.status === 'running'
-                  ) ?? null
+        ) : primaryNav === 'workspace' || primaryNav === 'builder' || primaryNav === 'lab' ? (
+          <UnifiedWorkspaceView
+            workspaceType={
+              primaryNav === 'lab'
+                ? 'challenge'
+                : primaryNav === 'builder'
+                  ? 'project'
+                  : activeWorkspaceType
             }
-            onTaskUpdated={(updated) => {
-              setActiveTask(updated);
-              setTaskHistory((prev) => [
-                updated,
-                ...prev.filter((t) => t.taskId !== updated.taskId),
-              ]);
-            }}
-            onCancelTask={(taskId) => void handleCancelTask(taskId)}
-            onRetryTask={(taskId) => void handleRetryTask(taskId)}
-            onSelectProject={(id) => openBuilderWorkspace(id)}
-            onCreateNewProject={() => {
-              setNewProjectError(null);
-              setNewProjectModalOpen(true);
-            }}
-            onProjectsChanged={() => void loadProjects()}
-          />
-        ) : primaryNav === 'lab' ? (
-          <ChallengeLabView
+            projectId={activeProjectId ?? projects[0]?.workspaceId ?? null}
             challengeId={activeLabChallengeId ?? challenges[0]?.id ?? null}
+            projects={projects}
             challenges={challenges}
+            architecture={architecture}
             selectedModelId={selectedModelId}
-            handedOffTask={
-              activeTask &&
-              activeTask.workspaceId === (activeLabChallengeId ?? challenges[0]?.id)
-                ? activeTask
-                : taskHistory.find(
-                    (t) =>
-                      t.workspaceId === (activeLabChallengeId ?? challenges[0]?.id) &&
-                      t.status === 'running'
-                  ) ?? null
-            }
+            handedOffTask={activeTask}
             onTaskUpdated={(updated) => {
               setActiveTask(updated);
               setTaskHistory((prev) => [
@@ -1901,24 +1919,30 @@ export function App() {
                 ...prev.filter((t) => t.taskId !== updated.taskId),
               ]);
               if (updated.status !== 'running') {
+                void loadProjects();
                 void loadChallenges();
                 void loadSolveHistory();
               }
             }}
             onCancelTask={(taskId) => void handleCancelTask(taskId)}
             onRetryTask={(taskId) => void handleRetryTask(taskId)}
+            onSelectProject={(id) => openBuilderWorkspace(id)}
             onSelectChallenge={(id) => openChallengeLab(id)}
+            onCreateNewProject={() => {
+              setNewProjectError(null);
+              setNewProjectModalOpen(true);
+            }}
             onCreateNewChallenge={() => {
               setEditingChallenge(null);
               setModalError(null);
               setModalOpen(true);
             }}
-            onUploadFile={handleFileUpload}
-            onDeleteFile={handleFileDelete}
+            onUploadChallengeFile={handleFileUpload}
+            onDeleteChallengeFile={handleFileDelete}
             onChallengeUpdated={(updated) =>
               setChallenges((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
             }
-            onBackToChallenges={() => navigateTo('challenges')}
+            onProjectsChanged={() => void loadProjects()}
           />
         ) : primaryNav === 'projects' ? (
           <ProjectsView
@@ -1960,7 +1984,7 @@ export function App() {
               openAssistantConversation(convId)
             }
             onOpenSettings={() => navigateTo('settings')}
-            onOpenBuilder={() => navigateTo('builder')}
+            onOpenBuilder={() => openBuilderWorkspace(activeProjectId ?? projects[0]?.workspaceId ?? null)}
           />
         ) : primaryNav === 'history' ? (
           renderHistoryView()
@@ -2151,7 +2175,13 @@ export function App() {
         </div>
       ) : null}
 
-      {primaryNav !== 'assistant' && primaryNav !== 'builder' && !modalOpen && !newProjectModalOpen ? (
+      {primaryNav !== 'cli' &&
+      primaryNav !== 'assistant' &&
+      primaryNav !== 'workspace' &&
+      primaryNav !== 'builder' &&
+      primaryNav !== 'lab' &&
+      !modalOpen &&
+      !newProjectModalOpen ? (
         <button
           type="button"
           onClick={() => {

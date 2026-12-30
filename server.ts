@@ -28,8 +28,10 @@ import { EvidenceWorkspaceService } from './server/services/EvidenceWorkspaceSer
 import { ModelUsageLedger } from './server/services/ModelUsageLedger.js';
 import { RemoteChallengeAccessService } from './server/services/RemoteChallengeAccessService.js';
 import { VerificationEngineService } from './server/services/VerificationEngineService.js';
+import { OpenCodeExecutionService } from './server/services/OpenCodeExecutionService.js';
 import { OpenCodeRuntimeManager } from './server/services/OpenCodeRuntimeManager.js';
 import { OpenCodeService } from './server/services/OpenCodeService.js';
+import { OpenRouterPlanningService } from './server/services/OpenRouterPlanningService.js';
 import { ProjectPreviewService } from './server/services/ProjectPreviewService.js';
 import { createAssistantRouter } from './server/routes/assistantRouter.js';
 import { createEvidenceRouter } from './server/routes/evidenceRouter.js';
@@ -111,9 +113,6 @@ async function startServer(): Promise<void> {
     registry: providerRegistry,
   });
   providerManager.syncRegistryFromConfig();
-  if (process.env.NODE_ENV !== 'test') {
-    void providerRegistry.refreshAllProviders(false).catch(() => {});
-  }
 
   const accessController = new TerminalAccessController();
   const analysisService = new AgentAnalysisService(store, providerRegistry);
@@ -152,12 +151,72 @@ async function startServer(): Promise<void> {
     builderManager,
   });
 
+  const planningService = new OpenRouterPlanningService({
+    registry: providerRegistry,
+    usageLedger,
+  });
+
+  const executionService = new OpenCodeExecutionService({
+    openCodeService,
+  });
+
+  const syncOpenCodeModelFromCatalogue = () => {
+    const nativeFreeModel = openCodeRuntimeManager.selectVerifiedFreeOpenRouterModel();
+    if (nativeFreeModel) {
+      void openCodeRuntimeManager
+        .configureOpenRouterModel(nativeFreeModel, { restartIfRunning: false })
+        .catch(() => {});
+      return;
+    }
+    if (!planningService.hasExecutableProvider()) return;
+    const selectedModel = planningService.selectEligibleModelId({
+      workspace: {
+        id: 'runtime-sync',
+        title: 'Runtime Coding Model Sync',
+        category: 'General Skills',
+        difficulty: 'easy',
+        points: 0,
+        status: 'in_progress',
+        source: 'B345T 44',
+        description: 'Select verified free OpenRouter coding model for internal OpenCode runtime.',
+        notes: '',
+        flagFormat: '',
+        submittedFlag: '',
+        files: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      prompt: 'Autonomous software engineering, file editing, debugging, and unit testing.',
+      preferredModel: process.env.OPENROUTER_DEFAULT_MODEL?.trim() || 'auto',
+    });
+    if (selectedModel) {
+      void openCodeRuntimeManager
+        .configureOpenRouterModel(selectedModel, { restartIfRunning: false })
+        .catch(() => {});
+    }
+  };
+
   if (process.env.NODE_ENV !== 'test') {
-    const startPromise = openCodeRuntimeManager
+    void providerRegistry
+      .refreshAllProviders(false)
+      .then(() => {
+        syncOpenCodeModelFromCatalogue();
+      })
+      .catch(() => {});
+  }
+
+  const startOpenCodeInBackground = () => {
+    if (process.env.NODE_ENV === 'test') {
+      void openCodeService.getHealthStatus(true).catch(() => {});
+      return;
+    }
+    syncOpenCodeModelFromCatalogue();
+    void openCodeRuntimeManager
       .start()
       .then((rt) => {
+        syncOpenCodeModelFromCatalogue();
         console.log(
-          `[OpenCodeRuntime] state=${rt.state} installed=${rt.installed} version=${rt.binaryVersion ?? 'none'} url=${rt.serverUrl ?? 'none'}`
+          `[OpenCodeRuntime] state=${rt.state} installed=${rt.installed} version=${rt.binaryVersion ?? 'none'} url=${rt.serverUrl ?? 'none'} model=${openCodeRuntimeManager.getConfiguredOpenRouterModel() ?? rt.openRouterModel ?? 'unset'} nativeFreeModels=${rt.nativeCatalogToolcallFreeCount ?? 0}`
         );
         openCodeService.resetCache();
         return openCodeService.getHealthStatus(true);
@@ -168,13 +227,7 @@ async function startServer(): Promise<void> {
           err instanceof Error ? err.message : String(err)
         );
       });
-    await Promise.race([
-      startPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, 6000)),
-    ]);
-  } else {
-    void openCodeService.getHealthStatus(true).catch(() => {});
-  }
+  };
 
   const intelligenceService = new ChallengeIntelligenceService({
     store,
@@ -259,6 +312,8 @@ async function startServer(): Promise<void> {
     stage5Store,
     registry: providerRegistry,
     openCodeService,
+    planningService,
+    executionService,
     terminalService,
     usageLedger,
     builderManager,
@@ -297,6 +352,8 @@ async function startServer(): Promise<void> {
     buildAgent,
     solveService,
     providerRegistry,
+    planningService,
+    executionService,
     terminalService,
     previewService,
     builderManager,
@@ -384,23 +441,48 @@ async function startServer(): Promise<void> {
     });
   }
 
+  let shuttingDown = false;
   const handleShutdown = () => {
-    void Promise.all([
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, 4000);
+    forceExitTimer.unref?.();
+    httpServer.closeAllConnections?.();
+    void Promise.allSettled([
       openCodeRuntimeManager.shutdown(),
       previewService.shutdownAll(),
       terminalService.shutdown(),
       closePool(),
     ]).finally(() => {
-      httpServer.close(() => process.exit(0));
+      httpServer.close(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      });
     });
   };
   process.once('SIGTERM', handleShutdown);
   process.once('SIGINT', handleShutdown);
 
+  httpServer.on('error', (err) => {
+    console.error('B345T 44 HTTP server error:', err);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      'B345T 44 unhandled promise rejection:',
+      reason instanceof Error ? reason.stack ?? reason.message : String(reason)
+    );
+  });
+
   httpServer.listen(PORT, HOST, () => {
     console.log(
       `B345T 44 server running on http://${HOST}:${PORT} (persistence=${store.driverName}, terminal=${terminalService.getActiveDriver().kind}, configValid=${envReport.valid})`
     );
+    // Start OpenCode asynchronously after port 3000 is ready so heavy cold-start
+    // CPU/RAM does not delay or destabilize server pre-warming.
+    setTimeout(startOpenCodeInBackground, 250).unref?.();
   });
 }
 

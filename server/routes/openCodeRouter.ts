@@ -74,13 +74,30 @@ export function createOpenCodeRouter(
     try {
       const auth = getRequestTerminalAuth(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const agent =
+        body.agent === 'build' || body.agent === 'plan' ? body.agent : undefined;
       const session = await service.createSession({
         challengeId: paramStr(req.params.challengeId),
         auth,
         title: typeof body.title === 'string' ? body.title : undefined,
         model: typeof body.model === 'string' ? body.model : undefined,
+        agent,
       });
       res.status(201).json({ session });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  router.delete('/:challengeId/sessions/:sessionId', async (req, res) => {
+    try {
+      const auth = getRequestTerminalAuth(req);
+      const result = await service.deleteSession({
+        challengeId: paramStr(req.params.challengeId),
+        sessionId: paramStr(req.params.sessionId),
+        auth,
+      });
+      res.json(result);
     } catch (err) {
       handleError(res, err);
     }
@@ -91,12 +108,15 @@ export function createOpenCodeRouter(
       const auth = getRequestTerminalAuth(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      const agent =
+        body.agent === 'build' || body.agent === 'plan' ? body.agent : undefined;
       const result = await service.sendMessage({
         challengeId: paramStr(req.params.challengeId),
         sessionId: paramStr(req.params.sessionId),
         auth,
         prompt,
         model: typeof body.model === 'string' ? body.model : undefined,
+        agent,
       });
       res.status(201).json(result);
     } catch (err) {
@@ -108,6 +128,8 @@ export function createOpenCodeRouter(
     const auth = getRequestTerminalAuth(req);
     const body = (req.body ?? {}) as Record<string, unknown>;
     const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+    const agent =
+      body.agent === 'build' || body.agent === 'plan' ? body.agent : undefined;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -126,6 +148,7 @@ export function createOpenCodeRouter(
         auth,
         prompt,
         model: typeof body.model === 'string' ? body.model : undefined,
+        agent,
         onChunk: (chunk) => writeEvent('chunk', { text: chunk }),
       });
       writeEvent('done', result);
