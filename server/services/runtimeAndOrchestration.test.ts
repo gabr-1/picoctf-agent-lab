@@ -361,6 +361,15 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       env: isolatedEnv,
     });
     await runtimeManager.start();
+    // CI has no real provider account. Seed an isolated test-only auth entry so
+    // the native OpenCode runtime reports a configured provider while inference
+    // remains intercepted by the deterministic fetch fixture below.
+    await fs.mkdir(path.dirname(runtimeManager.getAuthStorePath()), { recursive: true });
+    await fs.writeFile(
+      runtimeManager.getAuthStorePath(),
+      JSON.stringify({ opencode: { type: 'api', key: 'b345t-ci-test-only' } }),
+      { mode: 0o600 }
+    );
     const openCodeService = new OpenCodeService({
       store,
       openCodeStore,
