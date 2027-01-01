@@ -38,6 +38,48 @@ function setRunningInternalState(manager: OpenCodeRuntimeManager, port = 45999):
   mgr.lastConfiguredModel = 'openrouter/example-free-model';
 }
 
+test('missing native OpenCode provider credentials are classified as unauthenticated', async () => {
+  const { dir, configDir } = await createTempRuntime();
+  try {
+    await fs.writeFile(
+      path.join(configDir, 'opencode.jsonc'),
+      JSON.stringify({ model: 'opencode/big-pickle' }),
+      'utf-8'
+    );
+    const mgr = new OpenCodeRuntimeManager({
+      rootDir: dir,
+      dataDir: dir,
+      autoRestart: false,
+      env: { OPENCODE_INTERNAL_RUNTIME: 'true' },
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/config')) return jsonRes({ model: 'opencode/big-pickle' });
+        if (url.endsWith('/provider')) {
+          return jsonRes({
+            connected: [],
+            all: [{
+              id: 'opencode',
+              name: 'OpenCode',
+              models: {
+                'big-pickle': { name: 'Big Pickle', status: 'active', cost: { input: 0, output: 0 } },
+              },
+            }],
+          });
+        }
+        return jsonRes({}, 404);
+      },
+    });
+    setRunningInternalState(mgr);
+    const diagnostics = await mgr.inspectNativeConfigDiagnostics();
+    assert.equal(diagnostics.modelStatus, 'unauthenticated');
+    assert.equal(diagnostics.setupRequired, true);
+    assert.ok(diagnostics.issues.some((issue) => issue.code === 'AUTH_MISSING'));
+    assert.deepEqual(diagnostics.credentialedProviderIDs, []);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('offline diagnostics never leak stale connectedProviders or modelAvailable', async () => {
   const { dir, configDir } = await createTempRuntime();
   try {
