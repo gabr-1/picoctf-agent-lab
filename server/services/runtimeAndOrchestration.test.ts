@@ -581,10 +581,16 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       const secSubJson = (await secSubmitRes.json()) as { task: { taskId: string } };
       const completedSec = await dualOrchestrator.waitForTask(secSubJson.task.taskId);
       assert.ok(completedSec);
-      assert.notEqual(completedSec.buildResult?.buildStatus, 'verified_passing', `Security leak task was incorrectly accepted: ${JSON.stringify(completedSec)}`);
+      // Secret-like content is redacted before OpenCode file proposals reach disk,
+      // so the generated project may pass only when the returned artifact is sanitized.
+      assert.equal(completedSec.buildResult?.buildStatus, 'verified_passing');
       assert.equal(
         completedSec.specialists?.find((s) => s.role === 'security_reviewer')?.status,
-        'failed'
+        'completed'
+      );
+      assert.equal(
+        JSON.stringify(completedSec.buildResult).includes('sk-or-v1-leakedtestkey1234567890'),
+        false
       );
       assert.equal(
         completedSec.specialists?.find((s) => s.role === 'verification_analyst')?.status,
