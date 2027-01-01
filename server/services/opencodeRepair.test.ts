@@ -541,3 +541,23 @@ test('OpenCodeNativeConfigCard SSR renders authStorePath, native auth panel, dis
   assert.ok(html.includes('Authenticate another provider such as OpenRouter'));
   assert.ok(html.includes('type="password"'));
 });
+
+test('native auth command uses the pinned local OpenCode CLI and isolated XDG directories', async () => {
+  const { dir } = await createTempRuntime();
+  try {
+    const mgr = new OpenCodeRuntimeManager({
+      rootDir: dir,
+      dataDir: dir,
+      autoRestart: false,
+      env: { OPENCODE_INTERNAL_RUNTIME: 'true' },
+    });
+    const hint = mgr.getAuthCommandHint();
+    assert.match(hint, /node_modules[\\/]\.bin[\\/]opencode/);
+    assert.match(hint, /XDG_DATA_HOME=.*opencode-runtime.*data/);
+    assert.match(hint, /XDG_CONFIG_HOME=.*opencode-runtime.*config/);
+    assert.match(hint, /" auth login$/);
+    assert.equal(hint.includes('npx opencode'), false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
