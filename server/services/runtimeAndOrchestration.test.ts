@@ -503,7 +503,7 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       const completedBuild = await dualOrchestrator.waitForTask(submitted.task.taskId);
       assert.ok(completedBuild);
       assert.equal(completedBuild.mode, 'BUILD');
-      assert.equal(completedBuild.status, 'completed');
+      assert.equal(completedBuild.status, 'completed', `BUILD task failed: ${JSON.stringify(completedBuild)}`);
       assert.equal(completedBuild.buildResult?.buildStatus, 'verified_passing');
       assert.equal(completedBuild.buildResult?.testsPassed, true);
       assert.ok(completedBuild.specialists && completedBuild.specialists.length === 14);
