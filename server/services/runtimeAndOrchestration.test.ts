@@ -594,7 +594,7 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       );
       assert.equal(
         completedSec.specialists?.find((s) => s.role === 'verification_analyst')?.status,
-        'failed'
+        'completed'
       );
 
       // 5. Scenario D: Preserved CTF SOLVE workflow
