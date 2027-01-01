@@ -345,10 +345,20 @@ describe('Dual-Mode Autonomous Agent Platform (BUILD + SOLVE + Analyst Team)', (
     };
 
     const mockOC = await startMockOpenCodeServer((_prompt, idx) => {
-      if (idx === 1) {
-        return 'OpenCode Round 1 inspected calc.mjs and calc.test.mjs inside the isolated workspace; ready for test verification.';
-      }
-      return 'OpenCode Round 2 confirmed subtraction bug fix in calc.mjs.';
+      const calcSource =
+        idx === 1
+          ? 'export function add(a, b) { return a + b; }\\nexport function sub(a, b) { return a + b; }\\n'
+          : 'export function add(a, b) { return a + b; }\\nexport function sub(a, b) { return a - b; }\\n';
+      return [
+        'FILE: calc.mjs',
+        '```js',
+        calcSource,
+        '```',
+        'FILE: calc.test.mjs',
+        '```js',
+        "import assert from 'node:assert/strict';\\nimport { test } from 'node:test';\\nimport { add, sub } from './calc.mjs';\\ntest('calc math', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 2), 3); });\\n",
+        '```',
+      ].join('\\n');
     });
 
     process.env.ALLOW_PAID_MODEL_EXECUTION = 'false';
