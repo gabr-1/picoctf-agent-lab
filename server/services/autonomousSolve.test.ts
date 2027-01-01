@@ -188,7 +188,7 @@ async function createMockOpenCodeServer(opts?: {
       return;
     }
 
-    if (req.method === 'POST' && url.endsWith('/session')) {
+    if (req.method === 'POST' && url.split('?')[0].endsWith('/session')) {
       res.writeHead(200);
       res.end(JSON.stringify({ id: 'oc_remote_sess_1', title: 'Solve session' }));
       return;
