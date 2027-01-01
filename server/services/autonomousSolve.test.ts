@@ -172,6 +172,16 @@ async function createMockOpenCodeServer(opts?: {
       return;
     }
 
+    if (req.method === 'GET' && url.includes('/provider')) {
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        connected: ['opencode'],
+        default: { opencode: 'opencode-test-model' },
+        all: [{ id: 'opencode', models: { 'opencode-test-model': { status: 'active' } } }],
+      }));
+      return;
+    }
+
     if (req.method === 'GET' && url.includes('/config')) {
       res.writeHead(200);
       res.end(JSON.stringify({ model: 'opencode-test-model' }));
