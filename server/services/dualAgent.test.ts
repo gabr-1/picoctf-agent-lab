@@ -120,7 +120,23 @@ async function startMockOpenCodeServer(replyFn: (prompt: string, idx: number) =>
       return;
     }
 
-    if (req.method === 'POST' && url === '/session') {
+    if (req.method === 'GET' && url.split('?')[0] === '/provider') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({
+        connected: ['opencode'],
+        default: { opencode: 'test-model' },
+        all: [{ id: 'opencode', models: { 'test-model': { status: 'active' } } }],
+      }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.split('?')[0] === '/config') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ model: 'opencode/test-model' }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.split('?')[0] === '/session') {
       res.statusCode = 200;
       res.end(JSON.stringify({ id: 'remote_sess_dual_1', title: 'Dual Mode Session' }));
       return;
