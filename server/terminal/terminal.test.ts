@@ -631,10 +631,19 @@ describe('Stage 2 & 2.5 Terminal Sandbox, Security Hardening & Architecture', ()
     // In Codespaces/AI Studio preview without Docker daemon, tools must not claim availability
     const dockerPresent = await driver.isAvailable();
     if (!dockerPresent) {
-      const probed = await driver.probeTools();
-      assert.equal(Object.values(probed).every((v) => v === false), true);
-      const statuses = driver.getToolStatuses({ python3: true }, probed);
-      assert.equal(statuses.every((s) => s.availableInActiveDriver === false), true);
+      // Pin the unavailable-daemon state for this assertion. Docker can become
+      // available between separate probes on hosted runners, which would make
+      // the old check nondeterministic.
+      const originalIsAvailable = driver.isAvailable.bind(driver);
+      driver.isAvailable = async () => false;
+      try {
+        const probed = await driver.probeTools();
+        assert.equal(Object.values(probed).every((v) => v === false), true);
+        const statuses = driver.getToolStatuses({ python3: true }, probed);
+        assert.equal(statuses.every((s) => s.availableInActiveDriver === false), true);
+      } finally {
+        driver.isAvailable = originalIsAvailable;
+      }
     }
 
     // Verify hardened container flags for persistent sessions
