@@ -540,7 +540,7 @@ describe('Dual-Mode Autonomous Agent Platform (BUILD + SOLVE + Analyst Team)', (
       const doneBuild = await dualOrchestrator.waitForTask(startedBuild.taskId);
       assert.ok(doneBuild);
       assert.equal(doneBuild.mode, 'BUILD');
-      assert.equal(doneBuild.status, 'completed');
+      assert.equal(doneBuild.status, 'completed', `BUILD task failed: ${JSON.stringify(doneBuild)}`);
       assert.ok(doneBuild.buildResult);
       assert.equal(doneBuild.buildResult.openRouterUsed, true);
       assert.equal(doneBuild.buildResult.openCodeUsed, true);
