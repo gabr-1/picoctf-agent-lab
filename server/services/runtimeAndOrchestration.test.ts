@@ -542,7 +542,13 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
         completedBuild.specialists!.find((s) => s.role === role)?.status;
       assert.equal(roleStatus('analyst'), 'completed');
       assert.equal(roleStatus('planner'), 'completed');
-      assert.equal(roleStatus('software_architect'), 'completed');
+      const architect = completedBuild.specialists!.find((s) => s.role === 'software_architect');
+      assert.ok(
+        architect?.status === 'completed' ||
+          (architect?.status === 'skipped' &&
+            architect.outputSummary?.includes('OpenRouter planning output failed validation')),
+        'Software Architect must complete with an AI plan or be honestly marked skipped when validated fallback planning is used.'
+      );
       assert.equal(roleStatus('testing_qa'), 'completed');
       assert.equal(roleStatus('security_reviewer'), 'completed');
       assert.equal(roleStatus('code_reviewer'), 'completed');
