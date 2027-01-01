@@ -349,7 +349,7 @@ describe('Cloud Shell & Linux Host Environment Detection and Config Security', (
         assert.doesNotMatch(settingsHtml, new RegExp(secretOpenRouter));
 
         const appHtml = renderToStaticMarkup(React.createElement(App));
-        assert.match(appHtml, />Technical Details</);
+        assert.match(appHtml, />Settings</);
       } finally {
         await terminalSvc.shutdown();
         await new Promise<void>((resolve) => server.close(() => resolve()));
