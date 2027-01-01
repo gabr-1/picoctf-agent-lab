@@ -228,6 +228,7 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
 
     const registry = new ProviderRegistry();
     let scenario: 'passing_build' | 'debug_loop' | 'secret_leak' | 'ctf_solve' = 'passing_build';
+    const openCodeMessageCounts = new Map<string, number>();
 
     const { provider } = createMockOpenRouterProvider((promptText, callIndex) => {
       if (promptText.includes('Classify the user request')) {
@@ -377,15 +378,45 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       fetchFn: async (input, init) => {
         const url = typeof input === 'string' ? input : input.toString();
         if (/\/session(?:\/[^/]+)?\/message(?:\?|$)/.test(url) && (init?.method ?? 'GET') === 'POST') {
+          const round = (openCodeMessageCounts.get(scenario) ?? 0) + 1;
+          openCodeMessageCounts.set(scenario, round);
+          let text = `OpenCode reviewed workspace for scenario=${scenario}.`;
+          if (scenario === 'passing_build') {
+            text = [
+              'FILE: math.mjs',
+              '```js',
+              'export function add(a, b) { return a + b; }',
+              '```',
+              'FILE: math.test.mjs',
+              '```js',
+              "import assert from 'node:assert/strict';\\nimport { test } from 'node:test';\\nimport { add } from './math.mjs';\\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
+              '```',
+            ].join('\\n');
+          } else if (scenario === 'debug_loop') {
+            text = [
+              'FILE: math.mjs',
+              '```js',
+              round === 1
+                ? 'export function add(a, b) { return a - b; }'
+                : 'export function add(a, b) { return a + b; }',
+              '```',
+              'FILE: math.test.mjs',
+              '```js',
+              "import assert from 'node:assert/strict';\\nimport { test } from 'node:test';\\nimport { add } from './math.mjs';\\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
+              '```',
+            ].join('\\n');
+          } else if (scenario === 'secret_leak') {
+            text = [
+              'FILE: config.mjs',
+              '```js',
+              "export const API_KEY = 'sk-or-v1-leakedtestkey1234567890';",
+              '```',
+            ].join('\\n');
+          }
           return new Response(
             JSON.stringify({
               info: { modelID: 'opencode/deterministic-test' },
-              parts: [
-                {
-                  type: 'text',
-                  text: `OpenCode reviewed workspace for scenario=${scenario} and verified proposed file layout.`,
-                },
-              ],
+              parts: [{ type: 'text', text }],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
