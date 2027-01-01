@@ -389,9 +389,9 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
               '```',
               'FILE: math.test.mjs',
               '```js',
-              "import assert from 'node:assert/strict';\\nimport { test } from 'node:test';\\nimport { add } from './math.mjs';\\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
+              "import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { add } from './math.mjs';\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
               '```',
-            ].join('\\n');
+            ].join('\n');
           } else if (scenario === 'debug_loop') {
             text = [
               'FILE: math.mjs',
@@ -402,16 +402,16 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
               '```',
               'FILE: math.test.mjs',
               '```js',
-              "import assert from 'node:assert/strict';\\nimport { test } from 'node:test';\\nimport { add } from './math.mjs';\\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
+              "import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { add } from './math.mjs';\ntest('adds numbers', () => { assert.equal(add(2, 3), 5); });",
               '```',
-            ].join('\\n');
+            ].join('\n');
           } else if (scenario === 'secret_leak') {
             text = [
               'FILE: config.mjs',
               '```js',
               "export const API_KEY = 'sk-or-v1-leakedtestkey1234567890';",
               '```',
-            ].join('\\n');
+            ].join('\n');
           }
           return new Response(
             JSON.stringify({
