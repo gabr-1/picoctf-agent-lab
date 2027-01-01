@@ -399,11 +399,9 @@ export function buildDeterministicBaselinePlan(params: {
       'Invalid or empty inputs are handled gracefully without crashing.',
       ...(wantsPersistence ? ['State persists cleanly across page reloads.'] : []),
     ],
-    testingPlan: [
-      'Run syntax checks on all generated JavaScript/TypeScript files (node --check).',
-      'Run automated unit tests (node --test) covering core CRUD/logic and edge cases.',
-      ...(wantsWebUi ? ['Ensure index.html loads cleanly for live preview.'] : []),
-    ],
+    testingPlan: decision.suggestedStack?.some((item) => /python/i.test(item))
+      ? ['python -m unittest discover']
+      : ['node --test'],
     securityRequirements: [
       'No hardcoded secrets, API keys, or .env files written into the workspace.',
       'Avoid unsafe innerHTML/eval sinks; use safe DOM text rendering and input validation.',
