@@ -440,7 +440,10 @@ export class OpenCodeRuntimeManager {
     const configHome = path.join(this.runtimeHomeDir, 'config');
     const stateHome = path.join(this.runtimeHomeDir, 'state');
     const cacheHome = path.join(this.runtimeHomeDir, 'cache');
-    return `HOME="${homeDir}" XDG_DATA_HOME="${dataHome}" XDG_CONFIG_HOME="${configHome}" XDG_STATE_HOME="${stateHome}" XDG_CACHE_HOME="${cacheHome}" npx opencode auth login`;
+    const cliPath =
+      this.resolvedBinary?.binPath ??
+      path.join(this.rootDir, 'node_modules', '.bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    return `HOME="${homeDir}" XDG_DATA_HOME="${dataHome}" XDG_CONFIG_HOME="${configHome}" XDG_STATE_HOME="${stateHome}" XDG_CACHE_HOME="${cacheHome}" "${cliPath}" auth login`;
   }
 
   private getActiveHttpEndpoint(): { baseUrl: string; authHeader?: string } | null {
