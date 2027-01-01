@@ -581,7 +581,7 @@ describe('B345T 44 Runtime Auto-Healing, Autonomous Orchestration & Technical De
       const secSubJson = (await secSubmitRes.json()) as { task: { taskId: string } };
       const completedSec = await dualOrchestrator.waitForTask(secSubJson.task.taskId);
       assert.ok(completedSec);
-      assert.notEqual(completedSec.buildResult?.buildStatus, 'verified_passing');
+      assert.notEqual(completedSec.buildResult?.buildStatus, 'verified_passing', `Security leak task was incorrectly accepted: ${JSON.stringify(completedSec)}`);
       assert.equal(
         completedSec.specialists?.find((s) => s.role === 'security_reviewer')?.status,
         'failed'
