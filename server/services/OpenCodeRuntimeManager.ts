@@ -197,6 +197,7 @@ function emptyApiProbes(): OpenCodeApiProbeSummary {
     unauthenticatedRejected: false,
   };
 }
+
 function isCompatibleOpenCodeVersion(version: string | undefined): boolean {
   if (!version) return false;
   const match = version.match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -396,7 +397,8 @@ export class OpenCodeRuntimeManager {
   }
 
   private getActiveSecrets(): string[] {
-    return [      this.internalPassword,
+    return [
+      this.internalPassword,
       this.targetEnv.OPENROUTER_API_KEY ?? '',
       this.targetEnv.OPENCODE_PASSWORD ?? '',
       this.targetEnv.TERMINAL_ACCESS_TOKEN ?? '',
@@ -595,7 +597,8 @@ export class OpenCodeRuntimeManager {
     await this.probeRunningServer().catch(() => {});
     const diagnostics = await this.inspectNativeConfigDiagnostics();
     return {
-      ok: true,      providerID,
+      ok: true,
+      providerID,
       action: 'set',
       message: `Saved "${providerID}" credentials to OpenCode's isolated auth.json store. Run Verify Model Response to test authentication.`,
       diagnostics,
@@ -794,7 +797,8 @@ export class OpenCodeRuntimeManager {
       const json = (await res.json()) as {
         connected?: unknown;
         default?: Record<string, unknown>;
-        all?: Array<{          id?: unknown;
+        all?: Array<{
+          id?: unknown;
           name?: unknown;
           models?: Record<
             string,
@@ -993,7 +997,8 @@ export class OpenCodeRuntimeManager {
     const configuredRef = OpenCodeRuntimeManager.splitOpenCodeModelRef(configuredModel);
 
     if (!configuredModel) {
-      modelStatus = 'unconfigured';      issues.push({
+      modelStatus = 'unconfigured';
+      issues.push({
         code: 'UNCONFIGURED',
         severity: 'warning',
         field: 'model',
@@ -1192,7 +1197,8 @@ export class OpenCodeRuntimeManager {
     const suffix = crypto.randomBytes(3).toString('hex');
     const fileName = `opencode.jsonc.backup.${stamp}.${suffix}.jsonc`;
     const backupPath = this.assertConfinedConfigPath(path.join(backupsDir, fileName));
-    await fs.writeFile(backupPath, raw, { encoding: 'utf-8', mode: 0o600 });    return {
+    await fs.writeFile(backupPath, raw, { encoding: 'utf-8', mode: 0o600 });
+    return {
       backupCreated: true,
       backupFileName: fileName,
       sizeBytes: Buffer.byteLength(raw, 'utf-8'),
@@ -1391,7 +1397,8 @@ export class OpenCodeRuntimeManager {
         message: `Cannot verify model: ${reason}`,
         error: reason,
         errorCategory: 'unconfigured',
-        recoveryAction: buildRecoveryAction('unconfigured'),      };
+        recoveryAction: buildRecoveryAction('unconfigured'),
+      };
       this.lastVerificationResult = result;
       return { ...result, diagnostics: preDiag };
     }
@@ -1590,7 +1597,8 @@ export class OpenCodeRuntimeManager {
         checkedAt: new Date().toISOString(),
         model: preDiag.configuredModel,
         latencyMs,
-        message: `Verification failed for ${preDiag.configuredModel}.`,        error: errMsg,
+        message: `Verification failed for ${preDiag.configuredModel}.`,
+        error: errMsg,
         errorCategory,
         recoveryAction: buildRecoveryAction(errorCategory, targetRef.providerID),
       };
@@ -1789,7 +1797,8 @@ export class OpenCodeRuntimeManager {
     if (!formatted) return false;
     const changed = formatted !== this.openRouterModel;
     this.openRouterModel = formatted;
-    return changed;  }
+    return changed;
+  }
 
   public async probeHostingCapabilities(): Promise<HostingCapabilitiesReport> {
     const runtimeEnvironment = detectEnvKind(this.targetEnv);
@@ -1988,7 +1997,8 @@ export class OpenCodeRuntimeManager {
 
     // Never inherit NODE_TEST_CONTEXT so nested checks run cleanly
     delete safe.NODE_TEST_CONTEXT;
-    return safe;  }
+    return safe;
+  }
 
   private async ensureRuntimeDirectories(): Promise<void> {
     await Promise.all([
@@ -2187,7 +2197,8 @@ export class OpenCodeRuntimeManager {
       this.lastError = `${this.lastError ?? 'OpenCode server crashed.'} Reached max auto-restart limit (${this.maxAutoRestarts}).`;
       return;
     }
-    this.restartCount += 1;    const delay = Math.min(MIN_BACKOFF_MS * 2 ** (this.restartCount - 1), MAX_BACKOFF_MS);
+    this.restartCount += 1;
+    const delay = Math.min(MIN_BACKOFF_MS * 2 ** (this.restartCount - 1), MAX_BACKOFF_MS);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
       if (!this.shuttingDown && !this.suppressAutoRestart) {
@@ -2386,7 +2397,8 @@ export class OpenCodeRuntimeManager {
                       context: typeof meta.limit?.context === 'number' ? meta.limit.context : 0,
                       name: typeof meta.name === 'string' ? meta.name : modelId,
                     });
-                  }                }
+                  }
+                }
               }
               this.lastNativeCatalogFreeCount = freeCount;
               this.lastNativeCatalogToolcallFreeCount = freeToolModels.length;
@@ -2585,7 +2597,8 @@ export class OpenCodeRuntimeManager {
       ...(configuredModel ? { configuredModel } : {}),
       providerConfigured,
       modelAvailable,
-      setupRequired,      nativeConfigPath: this.getNativeConfigPath(),
+      setupRequired,
+      nativeConfigPath: this.getNativeConfigPath(),
       ...(this.lastSuccessfulModelResponseAt
         ? { lastSuccessfulModelResponseAt: this.lastSuccessfulModelResponseAt }
         : {}),
