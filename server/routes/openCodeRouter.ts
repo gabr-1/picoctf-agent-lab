@@ -8,8 +8,17 @@ import {
   OpenCodeServiceError,
 } from '../services/OpenCodeService.js';
 
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+
 function paramStr(value: string | string[] | undefined): string {
   return Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
+}
+
+function sanitizeClientRequestId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 80) return undefined;
+  return /^[a-zA-Z0-9._:-]+$/.test(trimmed) ? trimmed : undefined;
 }
 
 function handleError(res: express.Response, err: unknown): void {
@@ -44,12 +53,27 @@ export function createOpenCodeRouter(
     }
   });
 
+  router.use((req, res, next) => {
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+      const originCheck = accessController.validateHttpOrigin(req);
+      if (!originCheck.ok) {
+        res.status(403).json({ error: originCheck.reason || 'Untrusted request Origin.' });
+        return;
+      }
+    }
+    next();
+  });
+
   router.use('/:challengeId', (req, res, next) => {
     const cid = paramStr(req.params.challengeId);
     if (cid !== 'status' && cid.startsWith('prj_')) {
       res.status(403).json({
         error: 'Cross-platform access blocked: Builder workspaces belong in AI Studio Builder.',
       });
+      return;
+    }
+    if (cid !== 'status' && !SAFE_ID_REGEX.test(cid)) {
+      res.status(400).json({ error: 'Invalid challengeId.' });
       return;
     }
     next();
@@ -90,11 +114,16 @@ export function createOpenCodeRouter(
   });
 
   router.delete('/:challengeId/sessions/:sessionId', async (req, res) => {
+    const sessionId = paramStr(req.params.sessionId);
+    if (!SAFE_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid sessionId.' });
+      return;
+    }
     try {
       const auth = getRequestTerminalAuth(req);
       const result = await service.deleteSession({
         challengeId: paramStr(req.params.challengeId),
-        sessionId: paramStr(req.params.sessionId),
+        sessionId,
         auth,
       });
       res.json(result);
@@ -104,6 +133,11 @@ export function createOpenCodeRouter(
   });
 
   router.post('/:challengeId/sessions/:sessionId/messages', async (req, res) => {
+    const sessionId = paramStr(req.params.sessionId);
+    if (!SAFE_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid sessionId.' });
+      return;
+    }
     try {
       const auth = getRequestTerminalAuth(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -112,11 +146,12 @@ export function createOpenCodeRouter(
         body.agent === 'build' || body.agent === 'plan' ? body.agent : undefined;
       const result = await service.sendMessage({
         challengeId: paramStr(req.params.challengeId),
-        sessionId: paramStr(req.params.sessionId),
+        sessionId,
         auth,
         prompt,
         model: typeof body.model === 'string' ? body.model : undefined,
         agent,
+        clientRequestId: sanitizeClientRequestId(body.clientRequestId),
       });
       res.status(201).json(result);
     } catch (err) {
@@ -125,6 +160,11 @@ export function createOpenCodeRouter(
   });
 
   router.post('/:challengeId/sessions/:sessionId/messages/stream', async (req, res) => {
+    const sessionId = paramStr(req.params.sessionId);
+    if (!SAFE_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid sessionId.' });
+      return;
+    }
     const auth = getRequestTerminalAuth(req);
     const body = (req.body ?? {}) as Record<string, unknown>;
     const prompt = typeof body.prompt === 'string' ? body.prompt : '';
@@ -144,11 +184,12 @@ export function createOpenCodeRouter(
     try {
       const result = await service.sendMessage({
         challengeId: paramStr(req.params.challengeId),
-        sessionId: paramStr(req.params.sessionId),
+        sessionId,
         auth,
         prompt,
         model: typeof body.model === 'string' ? body.model : undefined,
         agent,
+        clientRequestId: sanitizeClientRequestId(body.clientRequestId),
         onChunk: (chunk) => writeEvent('chunk', { text: chunk }),
       });
       writeEvent('done', result);
@@ -162,12 +203,17 @@ export function createOpenCodeRouter(
   });
 
   router.post('/:challengeId/proposals/:proposalId/approve', async (req, res) => {
+    const proposalId = paramStr(req.params.proposalId);
+    if (!SAFE_ID_REGEX.test(proposalId)) {
+      res.status(400).json({ error: 'Invalid proposalId.' });
+      return;
+    }
     try {
       const auth = getRequestTerminalAuth(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const outcome = await service.approveProposal({
         challengeId: paramStr(req.params.challengeId),
-        proposalId: paramStr(req.params.proposalId),
+        proposalId,
         auth,
         decisionNote: typeof body.decisionNote === 'string' ? body.decisionNote : undefined,
       });
@@ -178,12 +224,17 @@ export function createOpenCodeRouter(
   });
 
   router.post('/:challengeId/proposals/:proposalId/reject', async (req, res) => {
+    const proposalId = paramStr(req.params.proposalId);
+    if (!SAFE_ID_REGEX.test(proposalId)) {
+      res.status(400).json({ error: 'Invalid proposalId.' });
+      return;
+    }
     try {
       const auth = getRequestTerminalAuth(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const outcome = await service.rejectProposal({
         challengeId: paramStr(req.params.challengeId),
-        proposalId: paramStr(req.params.proposalId),
+        proposalId,
         auth,
         decisionNote: typeof body.decisionNote === 'string' ? body.decisionNote : undefined,
       });

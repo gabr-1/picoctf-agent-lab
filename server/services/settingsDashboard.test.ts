@@ -23,15 +23,17 @@ function getVarValue(report: SystemConfigurationReport, key: string): string | n
 }
 
 describe('Settings Dashboard: Navigation, 5 Sections, Persistence, Redaction, and Strict Pricing', () => {
-  it('renders permanent Settings nav item in App alongside Solve, History, and Technical Details', () => {
+  it('renders permanent Settings nav item in App alongside CTF Agent, Challenges, Assistant, and History', () => {
     const html = renderToStaticMarkup(React.createElement(App));
-    assert.match(html, />Home</);
-    assert.match(html, />Projects</);
+    assert.match(html, />CTF Agent</);
+    assert.match(html, />Challenges</);
+    assert.match(html, />Assistant</);
     assert.match(html, />History</);
     assert.match(html, />Settings</);
-    assert.match(html, />Technical Details</);
-    assert.match(html, />New Task</);
-    assert.doesNotMatch(html, /New Challenge/);
+    assert.match(html, />New Challenge</);
+    assert.doesNotMatch(html, />Projects</);
+    assert.doesNotMatch(html, />Technical Details</);
+    assert.doesNotMatch(html, />New Task</);
   });
 
   it('renders all 5 Settings sections, masks secrets, and never classifies undocumented pricing as Verified Free', async () => {

@@ -12,11 +12,11 @@ import type {
   AgentAnalyzeResponse,
   ArchitectureOverviewResponse,
   Challenge,
+  ExecutionMode,
   PublicModelDescriptor,
   TerminalHistoryEntry,
   TerminalStatusResponse,
 } from '@shared/types';
-import type { ExecutionMode } from './HeroComposer';
 
 interface AgentActivityFeedProps {
   challenge: Challenge;

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   Challenge,
   EvidenceNotebookEntry,
+  FlagVerificationRecord,
   SolutionExplanationReport,
   TerminalHistoryEntry,
   VerificationAndReportsResponse,
@@ -200,6 +201,7 @@ export class VerificationEngineService {
   private readonly runManager?: AgentRunManager;
   private readonly usageLedger?: ModelUsageLedger;
   private readonly terminalService?: SandboxTerminalService;
+  private readonly trustedFlagHashes = new Map<string, string>();
 
   constructor(params: {
     store: ChallengeStore;
@@ -209,6 +211,7 @@ export class VerificationEngineService {
     usageLedger?: ModelUsageLedger;
     terminalService?: SandboxTerminalService;
     routerOptions?: IntelligentRouterOptions;
+    trustedFlagHashes?: Record<string, string>;
   }) {
     this.store = params.store;
     this.workspaceStore = params.workspaceStore;
@@ -217,6 +220,44 @@ export class VerificationEngineService {
     this.usageLedger = params.usageLedger;
     this.terminalService = params.terminalService;
     this.router = new IntelligentModelRouter(this.registry, params.routerOptions);
+    this.loadTrustedFlagHashesFromEnv();
+    if (params.trustedFlagHashes) {
+      for (const [cid, hash] of Object.entries(params.trustedFlagHashes)) {
+        this.setTrustedFlagHashForChallenge(cid, hash);
+      }
+    }
+  }
+
+  private loadTrustedFlagHashesFromEnv(): void {
+    const raw = (process.env.CTF_TRUSTED_FLAG_HASHES_JSON ?? '').trim();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [cid, hash] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof hash === 'string' && /^[a-f0-9]{64}$/i.test(hash.trim())) {
+            this.trustedFlagHashes.set(cid, hash.trim().toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // Malformed env JSON leaves trusted verifier safely unconfigured
+    }
+  }
+
+  public setTrustedFlagHashForChallenge(challengeId: string, sha256Hex: string): void {
+    const clean = sha256Hex.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(clean)) {
+      throw new VerificationEngineError(
+        'Trusted flag hash must be a 64-character hexadecimal SHA-256 digest.',
+        400
+      );
+    }
+    this.trustedFlagHashes.set(challengeId, clean);
+  }
+
+  public hasTrustedFlagVerifier(challengeId: string): boolean {
+    return this.trustedFlagHashes.has(challengeId);
   }
 
   public isAiAvailable(): boolean {
@@ -248,8 +289,90 @@ export class VerificationEngineService {
     return {
       assessments: record.verificationAssessments,
       reports: record.reports,
+      flagVerifications: record.flagVerifications ?? [],
+      trustedVerifierConfigured: this.hasTrustedFlagVerifier(challengeId),
       aiAvailable: this.isAiAvailable(),
     };
+  }
+
+  /**
+   * Checks a candidate flag strictly against a server-side SHA-256 trusted verifier.
+   * Never exposes stored hashes, never trusts AI output or challenge notes as ground truth,
+   * and honestly returns `verification_unavailable` when no server verifier is configured.
+   */
+  public async verifyCandidateFlag(params: {
+    challengeId: string;
+    auth: TerminalAuthContext;
+    candidateFlag: string;
+    candidateSource?: string;
+  }): Promise<FlagVerificationRecord> {
+    const challenge = await this.authorizeChallenge(params.challengeId, params.auth);
+    const cleanFlag = params.candidateFlag.trim().slice(0, 256);
+    if (!cleanFlag) {
+      throw new VerificationEngineError('Candidate flag is required.', 400);
+    }
+
+    const expectedHex = this.trustedFlagHashes.get(challenge.id);
+    const now = new Date().toISOString();
+    let record: FlagVerificationRecord;
+
+    if (!expectedHex) {
+      record = {
+        id: `fv_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        challengeId: challenge.id,
+        candidateFlag: cleanFlag,
+        status: 'verification_unavailable',
+        verified: false,
+        verifierSource: 'none',
+        ...(params.candidateSource?.trim()
+          ? { candidateSource: params.candidateSource.trim().slice(0, 80) }
+          : {}),
+        explanation:
+          'No trusted server-side flag verifier is configured for this challenge. Agent output and challenge notes are never treated as ground truth; configure CTF_TRUSTED_FLAG_HASHES_JSON on the server or submit to the official competition platform.',
+        checkedAt: now,
+      };
+    } else {
+      const candidateHash = crypto.createHash('sha256').update(cleanFlag, 'utf8').digest();
+      const expectedHash = Buffer.from(expectedHex, 'hex');
+      const matched =
+        candidateHash.length === expectedHash.length &&
+        crypto.timingSafeEqual(candidateHash, expectedHash);
+      record = {
+        id: `fv_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        challengeId: challenge.id,
+        candidateFlag: cleanFlag,
+        status: matched ? 'verified' : 'rejected',
+        verified: matched,
+        verifierSource: 'server_sha256_verifier',
+        ...(params.candidateSource?.trim()
+          ? { candidateSource: params.candidateSource.trim().slice(0, 80) }
+          : {}),
+        explanation: matched
+          ? 'Candidate flag matched the trusted server-side SHA-256 verifier using constant-time comparison.'
+          : 'Candidate flag did not match the trusted server-side SHA-256 verifier.',
+        checkedAt: now,
+      };
+    }
+
+    await this.workspaceStore.mutateRecord(params.auth.ownerId, challenge.id, (rec) => {
+      if (!Array.isArray(rec.flagVerifications)) {
+        rec.flagVerifications = [];
+      }
+      rec.flagVerifications.unshift(record);
+      rec.flagVerifications = rec.flagVerifications.slice(0, 50);
+      rec.timelineEvents.push({
+        id: `tl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        challengeId: challenge.id,
+        timestamp: now,
+        source: 'verification',
+        eventType: 'verification_completed',
+        title: `Candidate flag check: ${record.status}`,
+        detail: record.explanation,
+        actor: params.auth.ownerId,
+      });
+    });
+
+    return record;
   }
 
   public async runIndependentVerification(params: {

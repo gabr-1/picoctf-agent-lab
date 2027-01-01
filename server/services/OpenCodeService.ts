@@ -483,6 +483,18 @@ export class OpenCodeService {
   private readonly builderManager?: BuilderWorkspaceManager;
   private cachedHealth: OpenCodeHealthStatus | null = null;
   private cachedAtMs = 0;
+  private lastSuccessfulModelResponseAt: string | undefined;
+  private lastModelError: string | undefined;
+  private readonly activeSessionRequests = new Set<string>();
+  private readonly recentRequestResults = new Map<
+    string,
+    {
+      session: OpenCodeSession;
+      userMessage: OpenCodeMessage;
+      assistantMessage: OpenCodeMessage;
+      createdProposals: OpenCodeProposal[];
+    }
+  >();
 
   constructor(options: OpenCodeServiceOptions) {
     this.store = options.store;
@@ -538,10 +550,21 @@ export class OpenCodeService {
         serverUrl: managed.serverUrl,
         password: managed.password,
         cliPath: explicitCli || managed.cliPath || '',
-        defaultModel: defaultModel || managed.openRouterModel,
+        defaultModel: defaultModel || managed.configuredModel,
         managedInternally: true,
+        connectedProviders: managed.connectedProviders,
+        configuredModel: managed.configuredModel,
+        providerConfigured: managed.providerConfigured,
+        modelAvailable: managed.modelAvailable,
+        setupRequired: managed.setupRequired,
+        nativeConfigPath: managed.nativeConfigPath,
+        lastSuccessfulModelResponseAt:
+          managed.lastSuccessfulModelResponseAt ?? this.lastSuccessfulModelResponseAt,
+        lastModelError: managed.lastModelError ?? this.lastModelError,
+        inFlightRequests: managed.inFlightRequests,
+        lastSessionActivityAt: managed.lastSessionActivityAt,
         openRouterProviderConnected: managed.openRouterProviderConnected,
-        openRouterModel: managed.openRouterModel,
+        openRouterModel: managed.configuredModel,
       };
     }
 
@@ -557,10 +580,21 @@ export class OpenCodeService {
       serverUrl: explicitUrl,
       password: explicitPassword,
       cliPath: explicitCli || managed?.cliPath || '',
-      defaultModel: defaultModel || managed?.openRouterModel,
+      defaultModel: defaultModel || managed?.configuredModel,
       managedInternally: this.isInternalRuntimePreferred(),
+      connectedProviders: managed?.connectedProviders,
+      configuredModel: defaultModel || managed?.configuredModel,
+      providerConfigured: managed?.providerConfigured,
+      modelAvailable: managed?.modelAvailable,
+      setupRequired: managed?.setupRequired,
+      nativeConfigPath: managed?.nativeConfigPath,
+      lastSuccessfulModelResponseAt:
+        managed?.lastSuccessfulModelResponseAt ?? this.lastSuccessfulModelResponseAt,
+      lastModelError: managed?.lastModelError ?? this.lastModelError,
+      inFlightRequests: managed?.inFlightRequests ?? this.activeSessionRequests.size,
+      lastSessionActivityAt: managed?.lastSessionActivityAt,
       openRouterProviderConnected: false,
-      openRouterModel: managed?.openRouterModel,
+      openRouterModel: defaultModel || managed?.configuredModel,
     };
   }
 
@@ -675,21 +709,95 @@ export class OpenCodeService {
             } catch {
               // Ignore non-JSON health body when status is 200 and not HTML
             }
+            let nativeProviders: string[] | undefined = cfg.connectedProviders;
+            let nativeConfiguredModel: string | undefined = cfg.configuredModel;
+            let nativeProviderConfigured: boolean | undefined = cfg.providerConfigured;
+            let nativeModelAvailable: boolean | undefined = cfg.modelAvailable;
+            let nativeSetupRequired: boolean | undefined = cfg.setupRequired;
+
+            if (!cfg.managedInternally) {
+              try {
+                const provRes = await this.fetchFn(`${cfg.serverUrl}/provider`, {
+                  method: 'GET',
+                  headers,
+                  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+                });
+                const provType = (provRes.headers.get('content-type') ?? '').toLowerCase();
+                if (provRes.ok && provType.includes('application/json')) {
+                  const provJson = (await provRes.json()) as {
+                    connected?: unknown;
+                    default?: Record<string, unknown>;
+                    all?: Array<{ id?: unknown; models?: Record<string, { status?: unknown }> }>;
+                  };
+                  const list = Array.isArray(provJson.connected)
+                    ? provJson.connected.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                    : [];
+                  nativeProviders = [...new Set(list)];
+                  nativeProviderConfigured = nativeProviders.length > 0;
+                  nativeSetupRequired = !nativeProviderConfigured;
+                  const defaults = provJson.default && typeof provJson.default === 'object' ? provJson.default : {};
+                  const all = Array.isArray(provJson.all) ? provJson.all : [];
+                  nativeModelAvailable =
+                    nativeProviderConfigured &&
+                    nativeProviders.some((pid) => {
+                      if (typeof defaults[pid] === 'string' && defaults[pid]) return true;
+                      const match = all.find((p) => p?.id === pid);
+                      return Boolean(
+                        match?.models &&
+                          Object.values(match.models).some((m) => m && m.status !== 'deprecated')
+                      );
+                    });
+                }
+              } catch {
+                // Leave undefined when /provider cannot be reached on external server
+              }
+              try {
+                const cfgRes = await this.fetchFn(`${cfg.serverUrl}/config`, {
+                  method: 'GET',
+                  headers,
+                  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+                });
+                const cfgType = (cfgRes.headers.get('content-type') ?? '').toLowerCase();
+                if (cfgRes.ok && cfgType.includes('application/json')) {
+                  const cfgJson = (await cfgRes.json()) as { model?: unknown };
+                  if (typeof cfgJson.model === 'string' && cfgJson.model.trim()) {
+                    nativeConfiguredModel = cfgJson.model.trim();
+                  }
+                }
+              } catch {
+                // Optional probe
+              }
+            }
+
             const modeDesc = cfg.managedInternally
-              ? `Connected to internal managed OpenCode server (${safeUrl ?? '127.0.0.1'}).`
+              ? `OpenCode runtime is running locally (${safeUrl ?? '127.0.0.1'}).`
               : connectionMode === 'remote'
                 ? `Connected to remote OpenCode HTTP server (${safeUrl ?? 'configured'}).`
                 : runtimeEnvironment === 'cloud-run'
                   ? `Connected to Cloud Run OpenCode sidecar (${safeUrl ?? 'http://127.0.0.1:4096'}).`
                   : `Connected to local OpenCode HTTP server (${safeUrl ?? 'configured'} / same runtime).`;
+
+            const readinessSuffix =
+              nativeProviderConfigured === false
+                ? " No native provider is configured. Configure a provider in OpenCode's native config (opencode.jsonc) or via 'opencode auth login'."
+                : nativeProviderConfigured === true && nativeModelAvailable === false
+                  ? ` Provider(s) connected (${(nativeProviders ?? []).join(', ')}), but no usable model is available. Set a valid model in OpenCode's native config.`
+                  : nativeProviderConfigured === true && cfg.lastSuccessfulModelResponseAt
+                    ? ` Native provider(s) connected (${(nativeProviders ?? []).join(', ')}) with verified model response.`
+                    : nativeProviderConfigured === true
+                      ? ` Native provider(s) connected (${(nativeProviders ?? []).join(', ')}). Human approval required for file changes.`
+                      : ' Human approval required for all file changes.';
+
             this.cachedHealth = {
               enabled: true,
               available: true,
               mode: 'http-server',
               ...(safeUrl ? { serverUrl: safeUrl } : {}),
               ...(version ? { version } : {}),
-              ...(cfg.defaultModel ? { model: cfg.defaultModel } : {}),
-              reason: `${modeDesc} Human approval required for all file changes.`,
+              ...(nativeConfiguredModel || cfg.defaultModel
+                ? { model: nativeConfiguredModel || cfg.defaultModel }
+                : {}),
+              reason: `${modeDesc}${readinessSuffix}`,
               aiCommandExecutionEnabled: false,
               autoApplyDisabled: true,
               checkedAt,
@@ -698,8 +806,28 @@ export class OpenCodeService {
               authConfigured,
               managedInternally: cfg.managedInternally,
               apiCompatible: true,
-              openRouterProviderConnected: cfg.openRouterProviderConnected,
-              ...(cfg.openRouterModel ? { openRouterModel: cfg.openRouterModel } : {}),
+              ...(nativeProviders !== undefined ? { connectedProviders: nativeProviders } : {}),
+              ...(nativeConfiguredModel ? { configuredModel: nativeConfiguredModel } : {}),
+              ...(nativeProviderConfigured !== undefined
+                ? { providerConfigured: nativeProviderConfigured }
+                : {}),
+              ...(nativeModelAvailable !== undefined
+                ? { modelAvailable: nativeModelAvailable }
+                : {}),
+              ...(nativeSetupRequired !== undefined ? { setupRequired: nativeSetupRequired } : {}),
+              ...(cfg.nativeConfigPath ? { nativeConfigPath: cfg.nativeConfigPath } : {}),
+              ...(cfg.lastSuccessfulModelResponseAt
+                ? { lastSuccessfulModelResponseAt: cfg.lastSuccessfulModelResponseAt }
+                : {}),
+              ...(cfg.lastModelError ? { lastModelError: cfg.lastModelError } : {}),
+              inFlightRequests: cfg.inFlightRequests ?? this.activeSessionRequests.size,
+              ...(cfg.lastSessionActivityAt
+                ? { lastSessionActivityAt: cfg.lastSessionActivityAt }
+                : {}),
+              openRouterProviderConnected: nativeProviders
+                ? nativeProviders.includes('openrouter')
+                : cfg.openRouterProviderConnected,
+              ...(nativeConfiguredModel ? { openRouterModel: nativeConfiguredModel } : {}),
             };
             this.cachedAtMs = Date.now();
             return this.cachedHealth;
@@ -1229,6 +1357,7 @@ export class OpenCodeService {
     prompt: string;
     model?: string;
     agent?: 'build' | 'plan';
+    clientRequestId?: string;
     onChunk?: (chunk: string) => void;
   }): Promise<{
     session: OpenCodeSession;
@@ -1253,6 +1382,37 @@ export class OpenCodeService {
       throw new OpenCodeServiceError('OpenCode session not found in this challenge.', 404);
     }
 
+    const cleanRequestId =
+      typeof params.clientRequestId === 'string' && params.clientRequestId.trim()
+        ? params.clientRequestId.trim().slice(0, 80)
+        : undefined;
+    const idempotencyKey = cleanRequestId
+      ? `${params.auth.ownerId}:${challenge.id}:${existingSession.sessionId}:${cleanRequestId}`
+      : undefined;
+
+    if (idempotencyKey) {
+      const cached = this.recentRequestResults.get(idempotencyKey);
+      if (cached) {
+        if (params.onChunk && cached.assistantMessage.content) {
+          params.onChunk(cached.assistantMessage.content);
+        }
+        return cached;
+      }
+    }
+
+    const lockKey = `${existingSession.sessionId}`;
+    if (this.activeSessionRequests.has(lockKey)) {
+      throw new OpenCodeServiceError(
+        'A request is already running in this session. Wait for it to finish or reconnect.',
+        409
+      );
+    }
+
+    this.activeSessionRequests.add(lockKey);
+    this.runtimeManager?.beginModelRequest();
+    this.runtimeManager?.recordSessionActivity();
+
+    try {
     const nowUser = new Date().toISOString();
     const userMessage: OpenCodeMessage = {
       id: `ocm_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -1292,13 +1452,22 @@ export class OpenCodeService {
     let toolCalls: OpenCodeToolCallSummary[] = [];
     const modifiedFiles: string[] = [];
     let streamedAnyChunk = false;
-    let resolvedModel = params.model?.trim() || existingSession.model || cfg.defaultModel;
+    let resolvedModel =
+      params.model?.trim() || existingSession.model || cfg.defaultModel || status.configuredModel;
     const modelRef = OpenCodeRuntimeManager.splitOpenCodeModelRef(resolvedModel);
     let nextRemoteSessionId = existingSession.remoteSessionId;
     const warnings: string[] = [];
     const callTimeoutMs = getOpenCodeCallTimeoutMs();
 
-    if (status.available && status.mode === 'http-server' && cfg.serverUrl) {
+    const providerMissing = status.available && status.providerConfigured === false;
+    if (providerMissing) {
+      warnings.push(
+        "OpenCode runtime is running, but no native provider is configured. Configure a provider in OpenCode's native config (opencode.jsonc) or via 'opencode auth login'."
+      );
+      this.lastModelError =
+        'No native provider configured in OpenCode (setup required).';
+      this.runtimeManager?.recordModelResponseOutcome(false, this.lastModelError);
+    } else if (status.available && status.mode === 'http-server' && cfg.serverUrl) {
       const buildHeaders = (password?: string): Record<string, string> => {
         const h: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -1516,6 +1685,8 @@ export class OpenCodeService {
         }
         if (extracted.assistantError) {
           warnings.push(`OpenCode provider/agent error: ${extracted.assistantError}`);
+          this.lastModelError = redactAllSecrets(extracted.assistantError).slice(0, 300);
+          this.runtimeManager?.recordModelResponseOutcome(false, this.lastModelError);
         }
 
         // Fetch real native workspace file diffs recorded by OpenCode on disk
@@ -1551,7 +1722,10 @@ export class OpenCodeService {
       } catch (err) {
         this.resetCache();
         const msg = err instanceof Error ? err.message : 'OpenCode HTTP request failed.';
-        warnings.push(`OpenCode server call fell back gracefully: ${redactAllSecrets(msg)}`);
+        const redacted = redactAllSecrets(msg);
+        this.lastModelError = redacted.slice(0, 300);
+        this.runtimeManager?.recordModelResponseOutcome(false, this.lastModelError);
+        warnings.push(`OpenCode server call failed: ${redacted}`);
       } finally {
         eventAbort.abort();
       }
@@ -1610,19 +1784,40 @@ export class OpenCodeService {
       }
     }
 
+    const hasModelOutput =
+      Boolean(replyText) || modifiedFiles.length > 0 || toolCalls.length > 0;
+    const hasProviderError = warnings.some((w) =>
+      /provider\/agent error|server call failed|no native provider is configured/i.test(w)
+    );
+    if (hasModelOutput && !hasProviderError && status.available) {
+      this.lastSuccessfulModelResponseAt = new Date().toISOString();
+      this.lastModelError = undefined;
+      this.runtimeManager?.recordModelResponseOutcome(true);
+    }
+
     if (!replyText && modifiedFiles.length === 0 && toolCalls.length === 0) {
-      warnings.push(
-        status.available
-          ? 'OpenCode returned an empty response; displaying bounded local guidance.'
-          : status.reason
-      );
-      replyText = [
-        `OpenCode internal workspace runtime is currently ${status.mode}.`,
-        `Workspace scope: "${challenge.title}" (${challenge.category}).`,
-        `Workspace files scanned (secrets excluded): ${includedFiles.length > 0 ? includedFiles.join(', ') : 'none yet'}.`,
-        '',
-        'You can inspect Runtime Diagnostics in Settings -> Internal Runtime Status or restart the internal OpenCode runtime from there if a transient issue occurred.',
-      ].join('\n');
+      if (providerMissing) {
+        replyText = [
+          `OpenCode runtime${status.version ? ` v${status.version}` : ''} is running, but no native provider is configured.`,
+          '',
+          "Setup required: configure a provider and model directly in OpenCode's native configuration (opencode.jsonc) or via `opencode auth login`.",
+          "The B345T 44 Assistant's OpenRouter API key is separate and is not used by the CTF Agent.",
+          ...(cfg.nativeConfigPath ? ['', `Native config path: ${cfg.nativeConfigPath}`] : []),
+        ].join('\n');
+      } else {
+        warnings.push(
+          status.available
+            ? 'OpenCode returned an empty response; verify your native OpenCode provider and model configuration.'
+            : status.reason
+        );
+        replyText = [
+          `OpenCode internal workspace runtime is currently ${status.mode}.`,
+          `Workspace scope: "${challenge.title}" (${challenge.category}).`,
+          `Workspace files scanned (secrets excluded): ${includedFiles.length > 0 ? includedFiles.join(', ') : 'none yet'}.`,
+          '',
+          'Inspect Settings -> CTF Agent (OpenCode Runtime) to verify native provider and model readiness.',
+        ].join('\n');
+      }
     } else if (!replyText && modifiedFiles.length > 0) {
       replyText = `OpenCode updated ${modifiedFiles.length} workspace file(s) using native tools: ${modifiedFiles.join(', ')}.`;
     }
@@ -1681,12 +1876,28 @@ export class OpenCodeService {
       updatedSession = target;
     });
 
-    return {
+    const responsePayload = {
       session: updatedSession,
       userMessage,
       assistantMessage,
       createdProposals,
     };
+
+    if (idempotencyKey) {
+      this.recentRequestResults.set(idempotencyKey, responsePayload);
+      if (this.recentRequestResults.size > 100) {
+        const oldestKey = this.recentRequestResults.keys().next().value;
+        if (oldestKey) {
+          this.recentRequestResults.delete(oldestKey);
+        }
+      }
+    }
+
+    return responsePayload;
+    } finally {
+      this.activeSessionRequests.delete(lockKey);
+      this.runtimeManager?.endModelRequest();
+    }
   }
 
   public async approveProposal(params: {

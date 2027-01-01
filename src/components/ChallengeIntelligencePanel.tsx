@@ -235,6 +235,8 @@ export function ChallengeIntelligencePanel({
             </span>
             <span aria-hidden="true">·</span>
             <span>Auto-execution disabled</span>
+            <span aria-hidden="true">·</span>
+            <span>Hypotheses stay separate from verified findings</span>
           </div>
         </div>
 

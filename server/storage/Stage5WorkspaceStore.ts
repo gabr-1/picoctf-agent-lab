@@ -5,6 +5,7 @@ import type {
   ChallengeProfile,
   EvidenceNotebookEntry,
   EvidenceRelationship,
+  FlagVerificationRecord,
   HypothesisRecord,
   InvestigationPlan,
   InvestigationTimelineEntry,
@@ -38,6 +39,7 @@ export interface Stage5WorkspaceRecord {
   learningProgress: ChallengeLearningState;
   verificationAssessments: VerificationAssessment[];
   reports: SolutionExplanationReport[];
+  flagVerifications?: FlagVerificationRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -70,6 +72,7 @@ function createEmptyRecord(ownerId: string, challengeId: string): Stage5Workspac
     learningProgress: createEmptyLearningProgress(),
     verificationAssessments: [],
     reports: [],
+    flagVerifications: [],
     createdAt: now,
     updatedAt: now,
   };

@@ -7,9 +7,8 @@ import { describe, it } from 'node:test';
 import express from 'express';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { Challenge, ModelsCatalogueResponse } from '../../shared/types.js';
+import type { Challenge } from '../../shared/types.js';
 import { App } from '../../src/App.js';
-import { HeroComposer } from '../../src/components/HeroComposer.js';
 import type { ModelProvider } from '../interfaces/models.js';
 import { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import { createAgentsRouter } from '../routes/agentsRouter.js';
@@ -61,97 +60,19 @@ function createUnconfiguredProvider(): ModelProvider {
 }
 
 describe('Navbar Simplification & Central Composer Acceptance', () => {
-  it('renders consolidated 3-zone navbar without New Challenge while preserving Solve, History, Technical Details, and New Solve', () => {
+  it('renders dedicated 5-destination CTF Agent navbar with New Challenge CTA', () => {
     const html = renderToStaticMarkup(React.createElement(App));
 
-    assert.doesNotMatch(html, /New Challenge/);
-    assert.match(html, />CLI Workspace</);
-    assert.match(html, />Auto Task</);
-    assert.match(html, />Projects</);
+    assert.match(html, />CTF Agent</);
+    assert.match(html, />Challenges</);
+    assert.match(html, />Assistant</);
     assert.match(html, />History</);
     assert.match(html, />Settings</);
-    assert.match(html, />Diagnostics</);
-    assert.match(html, />New Task</);
-    assert.match(html, /OpenRouter Chat/);
-  });
-
-  it('renders simplified HeroComposer with description input, file attach, Solve button, and validation states without manual selectors', () => {
-    const existingChallenge: Challenge = {
-      id: 'chal_existing_1',
-      title: 'Existing Forensics Workspace',
-      category: 'Forensics',
-      difficulty: 'easy',
-      points: 100,
-      status: 'in_progress',
-      source: 'Authorized Lab',
-      description: 'Inspect disk header.',
-      notes: '',
-      flagFormat: 'picoCTF{...}',
-      submittedFlag: '',
-      files: [],
-      createdAt: '2026-12-10T10:00:00.000Z',
-      updatedAt: '2026-12-10T10:00:00.000Z',
-    };
-
-    const catalogue: ModelsCatalogueResponse = {
-      models: [
-        {
-          id: 'meta/llama-3:free',
-          providerId: 'openrouter',
-          displayName: 'Llama 3 Free',
-          tier: 'free',
-          isFree: true,
-          contextLength: 32768,
-          capabilities: ['triage', 'reasoning'],
-          enabled: true,
-          notes: 'Test model',
-        },
-      ],
-      totalCount: 1,
-      filteredCount: 1,
-      limit: 60,
-      offset: 0,
-      freeOnlyDefault: true,
-      lastUpdatedAt: null,
-      stale: false,
-      providers: [],
-    };
-
-    const idleHtml = renderToStaticMarkup(
-      React.createElement(HeroComposer, {
-        challenges: [existingChallenge],
-        modelsCatalogue: catalogue,
-        submitting: false,
-        progressMessage: null,
-        error: null,
-        onSubmit: async () => {},
-      })
-    );
-
-    assert.match(idleHtml, /aria-label="Describe what you want to build, fix, or analyze"/);
-    assert.match(idleHtml, /Attach Files/);
-    assert.match(idleHtml, />Run Agent</);
-    assert.doesNotMatch(idleHtml, /Guided Mode/);
-    assert.doesNotMatch(idleHtml, /Agent Mode \(Approval Gated\)/);
-    assert.doesNotMatch(idleHtml, /Auto-Detect \(Free-First\)/);
-
-    const submittingHtml = renderToStaticMarkup(
-      React.createElement(HeroComposer, {
-        challenges: [existingChallenge],
-        modelsCatalogue: catalogue,
-        submitting: true,
-        progressMessage: 'Launching autonomous investigation & verification...',
-        error: 'Simulated validation feedback',
-        onSubmit: async () => {},
-      })
-    );
-
-    assert.match(submittingHtml, /Starting\.\.\./);
-    assert.match(
-      submittingHtml,
-      /Launching autonomous investigation &amp; verification\.\.\./
-    );
-    assert.match(submittingHtml, /Simulated validation feedback/);
+    assert.match(html, />New Challenge</);
+    assert.doesNotMatch(html, />Auto Task</);
+    assert.doesNotMatch(html, />Projects</);
+    assert.doesNotMatch(html, />Diagnostics</);
+    assert.doesNotMatch(html, />New Task</);
   });
 
   it('creates challenges via existing API, runs Guided and Agent workflows, and keeps existing workspaces accessible', async () => {
@@ -281,11 +202,11 @@ describe('Navbar Simplification & Central Composer Acceptance', () => {
       const detailRes = await fetch(`${base}/api/challenges/${created.id}`);
       assert.equal(detailRes.status, 200);
 
-      // 5. Source audit guard: no duplicate challenge creation route or New Challenge navbar item
+      // 5. Source audit guard: single challenge creation flow via ChallengeFormModal
       const appSource = await fs.readFile(path.join(process.cwd(), 'src/App.tsx'), 'utf-8');
-      assert.doesNotMatch(appSource, /New Challenge/);
+      assert.match(appSource, /New Challenge/);
       const createMatches = appSource.match(/createChallenge\(/g) ?? [];
-      assert.ok(createMatches.length >= 1 && createMatches.length <= 2, 'Only modal (and optional composer) reuse createChallenge API');
+      assert.equal(createMatches.length, 1, 'Only ChallengeFormModal calls createChallenge API');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await terminalService.shutdown();

@@ -38,7 +38,10 @@ import type {
   IntegrationStatusDashboard,
   OrchestratorArchitectureTelemetry,
 } from '../../shared/types.js';
-import type { OpenCodeRuntimeManager } from '../services/OpenCodeRuntimeManager.js';
+import {
+  OpenCodeConfigError,
+  type OpenCodeRuntimeManager,
+} from '../services/OpenCodeRuntimeManager.js';
 import type { SandboxTerminalService } from '../terminal/SandboxTerminalService.js';
 
 export interface SystemRouterOptions {
@@ -847,11 +850,7 @@ export function createSystemRouter(
         const refreshResult = await registry.refreshAllProviders(true).catch(() => ({
           warnings: [] as string[],
         }));
-        if (openCodeRuntimeManager) {
-          void openCodeRuntimeManager.syncEnvironment().then(() => {
-            openCodeService?.resetCache();
-          }).catch(() => {});
-        }
+        // Strict provider separation: B345T 44 Assistant's OPENROUTER_API_KEY does not restart or reconfigure OpenCode.
         const report = await buildReport();
         res.setHeader('Cache-Control', 'no-store');
         res.json({
@@ -895,11 +894,7 @@ export function createSystemRouter(
         }
 
         registry.registerProvider(new OpenRouterProvider({ apiKey: '' }));
-        if (openCodeRuntimeManager) {
-          void openCodeRuntimeManager.syncEnvironment().then(() => {
-            openCodeService?.resetCache();
-          }).catch(() => {});
-        }
+        // Strict provider separation: clearing Assistant's OPENROUTER_API_KEY does not affect OpenCode.
         const report = await buildReport();
         res.setHeader('Cache-Control', 'no-store');
         res.json({
@@ -1113,20 +1108,42 @@ export function createSystemRouter(
 
       const ocInstalled = Boolean(rtStatus?.installed);
       const ocConfigured = Boolean(rtStatus?.authConfigured || ocHealth?.authConfigured);
-      const ocRunning = Boolean(rtStatus?.state === 'running' || (ocHealth?.available && ocHealth.mode === 'http-server'));
-      const ocConnected = Boolean(ocHealth?.available || (rtStatus?.state === 'running' && rtStatus.apiProbes.globalHealth));
-      const ocTested = Boolean(rtStatus?.apiCompatible && rtStatus.apiProbes.unauthenticatedRejected);
+      // When the internal runtime manager is attached, trust its live state — never let a
+      // stale cached OpenCodeService health check report "connected" while bootstrapping/crashed/stopped.
+      const ocRunning = rtStatus
+        ? rtStatus.state === 'running' ||
+          (rtStatus.state === 'external' &&
+            Boolean(ocHealth?.available && ocHealth.mode === 'http-server'))
+        : Boolean(ocHealth?.available && ocHealth.mode === 'http-server');
+      const ocConnected = rtStatus
+        ? (rtStatus.state === 'running' && rtStatus.apiProbes.globalHealth) ||
+          (rtStatus.state === 'external' && Boolean(ocHealth?.available))
+        : Boolean(ocHealth?.available);
+      const ocConnectedProviders = ocRunning
+        ? (rtStatus?.connectedProviders ?? ocHealth?.connectedProviders ?? [])
+        : [];
+      const ocConfiguredModel = rtStatus?.configuredModel ?? ocHealth?.configuredModel ?? ocHealth?.model;
+      const ocProviderConfigured = ocRunning && ocConnectedProviders.length > 0;
+      const ocModelAvailable = ocRunning && Boolean(rtStatus?.modelAvailable ?? ocHealth?.modelAvailable);
+      const ocSetupRequired = !ocRunning || !ocProviderConfigured || !ocModelAvailable;
+      const ocLastVerifiedResponse =
+        rtStatus?.lastSuccessfulModelResponseAt ?? ocHealth?.lastSuccessfulModelResponseAt;
+      const ocLastModelError = rtStatus?.lastModelError ?? ocHealth?.lastModelError;
+      const ocTested = Boolean(ocLastVerifiedResponse);
+      // Never mark OpenCode as tested_successfully merely because its HTTP server is running
       const ocBadge: IntegrationBadgeState = ocTested
         ? 'tested_successfully'
-        : ocConnected
+        : ocRunning && ocProviderConfigured && ocModelAvailable
           ? 'connected'
-          : ocRunning
-            ? 'running'
-            : ocConfigured && ocInstalled
-              ? 'configured'
-              : ocInstalled
-                ? 'installed'
-                : 'unavailable';
+          : ocRunning && ocProviderConfigured
+            ? 'configured'
+            : ocRunning
+              ? 'running'
+              : ocConfigured && ocInstalled
+                ? 'configured'
+                : ocInstalled
+                  ? 'installed'
+                  : 'unavailable';
 
       const orAuthTested = Boolean(managedOr?.lastTestOk === true);
       const orBadge: IntegrationBadgeState =
@@ -1184,9 +1201,29 @@ export function createSystemRouter(
           },
           serverUrl: rtStatus?.serverUrl ?? ocHealth?.serverUrl,
           authMode: rtStatus?.authMode ?? (ocHealth?.authConfigured ? 'configured' : 'none'),
+          connectedProviders: ocConnectedProviders,
+          ...(ocConfiguredModel ? { configuredModel: ocConfiguredModel } : {}),
+          providerConfigured: ocProviderConfigured,
+          modelAvailable: ocModelAvailable,
+          setupRequired: ocSetupRequired,
+          ...(rtStatus?.nativeConfigPath ?? ocHealth?.nativeConfigPath
+            ? { nativeConfigPath: rtStatus?.nativeConfigPath ?? ocHealth?.nativeConfigPath }
+            : {}),
+          ...(ocLastVerifiedResponse
+            ? { lastSuccessfulModelResponseAt: ocLastVerifiedResponse }
+            : {}),
+          ...(ocLastModelError ? { lastModelError: ocLastModelError } : {}),
           openRouterProviderConnected: Boolean(
             rtStatus?.openRouterProviderConnected ?? ocHealth?.openRouterProviderConnected
           ),
+          ...(rtStatus?.state ? { state: rtStatus.state } : {}),
+          inFlightRequests: rtStatus?.inFlightRequests ?? ocHealth?.inFlightRequests ?? 0,
+          ...(rtStatus?.lastSessionActivityAt ?? ocHealth?.lastSessionActivityAt
+            ? {
+                lastSessionActivityAt:
+                  rtStatus?.lastSessionActivityAt ?? ocHealth?.lastSessionActivityAt,
+              }
+            : {}),
           restartCount: rtStatus?.restartCount ?? 0,
           credentialRotatedAt: rtStatus?.credentialRotatedAt,
           lastHealthCheckAt: rtStatus?.lastHealthCheckAt ?? ocHealth?.checkedAt,
@@ -1205,14 +1242,14 @@ export function createSystemRouter(
           maxModelCallsPerRun: Number.isFinite(maxCallsRaw) && maxCallsRaw >= 1 ? Math.round(maxCallsRaw) : 8,
           lastUpdatedAt: orSummary?.lastUpdatedAt ?? null,
           reason: orAuthInvalid
-            ? managedOr?.statusDetail || 'OPENROUTER_API_KEY was rejected by OpenRouter (HTTP 401). Update your API key in Settings.'
+            ? managedOr?.statusDetail || 'B345T 44 Assistant OPENROUTER_API_KEY was rejected by OpenRouter (HTTP 401). Update the Assistant key in Settings.'
             : orConnected && orAuthTested
-              ? `Connected and authenticated with OpenRouter (${orModelsCount} models catalogued).`
+              ? `B345T 44 Assistant connected and authenticated with OpenRouter (${orModelsCount} models catalogued).`
               : orConnected
-                ? `OpenRouter catalogue loaded (${orModelsCount} models). Test API key in Settings to verify authentication.`
+                ? `B345T 44 Assistant OpenRouter catalogue loaded (${orModelsCount} models). Test API key in Settings to verify authentication.`
                 : orConfigured
-                  ? orSummary?.lastError || 'OPENROUTER_API_KEY configured; refresh or test connection to verify.'
-                  : 'OPENROUTER_API_KEY is not configured in backend settings.',
+                  ? orSummary?.lastError || 'B345T 44 Assistant OPENROUTER_API_KEY configured; refresh or test connection to verify.'
+                  : 'B345T 44 Assistant OPENROUTER_API_KEY is not configured in backend settings (does not affect CTF Agent / OpenCode).',
         },
         workspaceStorage: {
           badge: storageWritable ? 'tested_successfully' : 'unavailable',
@@ -1247,6 +1284,54 @@ export function createSystemRouter(
       });
     }
   });
+
+  router.post(
+    '/integrations/opencode/start',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const runtime = await openCodeRuntimeManager.start();
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: runtime.state === 'running' || runtime.state === 'external', runtime });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to start internal OpenCode runtime.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/opencode/stop',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const runtime = await openCodeRuntimeManager.stop();
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: runtime.state === 'stopped', runtime });
+      } catch (err) {
+        res.status(500).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to stop internal OpenCode runtime.'
+          ),
+        });
+      }
+    }
+  );
 
   router.post(
     '/integrations/opencode/restart',
@@ -1294,6 +1379,176 @@ export function createSystemRouter(
         res.status(500).json({
           error: redactProviderSecrets(
             err instanceof Error ? err.message : 'Failed to rotate internal OpenCode credentials.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.get('/integrations/opencode/config', requireAuthIfConfigured, async (_req, res) => {
+    if (!openCodeRuntimeManager) {
+      res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+      return;
+    }
+    try {
+      const diagnostics = await openCodeRuntimeManager.inspectNativeConfigDiagnostics();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(diagnostics);
+    } catch (err) {
+      const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+      res.status(status).json({
+        error: redactProviderSecrets(
+          err instanceof Error ? err.message : 'Failed to inspect OpenCode native configuration.'
+        ),
+      });
+    }
+  });
+
+  router.post(
+    '/integrations/opencode/config/backup',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const backup = await openCodeRuntimeManager.backupNativeConfig();
+        const diagnostics = await openCodeRuntimeManager.inspectNativeConfigDiagnostics();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: backup.backupCreated,
+          ...backup,
+          message: backup.backupCreated
+            ? `Backup created: ${backup.backupFileName}`
+            : 'No existing opencode.jsonc file found to back up.',
+          diagnostics,
+        });
+      } catch (err) {
+        const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+        res.status(status).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to back up OpenCode native configuration.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.put(
+    '/integrations/opencode/config',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const result = await openCodeRuntimeManager.applyNativeModelConfig({
+          providerID: typeof body.providerID === 'string' ? body.providerID : '',
+          modelID: typeof body.modelID === 'string' ? body.modelID : '',
+          setSmallModel: body.setSmallModel !== false,
+          removeEmptyLegacyProviders: body.removeEmptyLegacyProviders === true,
+          allowPaid: body.allowPaid === true,
+          confirmReplace: body.confirmReplace === true,
+        });
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+        res.status(status).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to update OpenCode native configuration.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/opencode/verify-model',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (_req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      try {
+        const result = await openCodeRuntimeManager.verifyConfiguredModel();
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+        res.status(status).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to verify OpenCode native model.'
+          ),
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/opencode/auth',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const providerID = typeof body.providerID === 'string' ? body.providerID : '';
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+      try {
+        const result = await openCodeRuntimeManager.setProviderCredential(providerID, apiKey);
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+        const rawMessage =
+          err instanceof Error ? err.message : 'Failed to save OpenCode provider credential.';
+        const scrubbed =
+          apiKey.trim().length >= 6
+            ? rawMessage.split(apiKey.trim()).join('[REDACTED_SECRET]')
+            : rawMessage;
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(status).json({
+          error: redactProviderSecrets(scrubbed),
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/integrations/opencode/auth/:providerID',
+    requireAuthIfConfigured,
+    requireSameOriginIfConfigured,
+    async (req, res) => {
+      if (!openCodeRuntimeManager) {
+        res.status(400).json({ error: 'Internal OpenCode runtime manager is not active.' });
+        return;
+      }
+      const providerID =
+        typeof req.params.providerID === 'string' ? req.params.providerID : '';
+      try {
+        const result = await openCodeRuntimeManager.removeProviderCredential(providerID);
+        openCodeService?.resetCache();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof OpenCodeConfigError ? err.statusCode : 500;
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(status).json({
+          error: redactProviderSecrets(
+            err instanceof Error ? err.message : 'Failed to remove OpenCode provider credential.'
           ),
         });
       }

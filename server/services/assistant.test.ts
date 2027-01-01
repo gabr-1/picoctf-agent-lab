@@ -600,13 +600,15 @@ describe('B345T 44 Assistant — dynamic model selection, streaming, security, a
 
   it('renders Assistant nav, AssistantView states, AssistantSettingsCard, and removes unnecessary model selectors in audit views', () => {
     const appHtml = renderToStaticMarkup(React.createElement(App));
+    assert.match(appHtml, />CTF Agent</);
+    assert.match(appHtml, />Challenges</);
     assert.match(appHtml, />Assistant</);
-    assert.match(appHtml, /aria-label="Open B345T 44 Assistant"/);
-    assert.match(appHtml, />Home</);
-    assert.match(appHtml, />Projects</);
     assert.match(appHtml, />History</);
     assert.match(appHtml, />Settings</);
-    assert.match(appHtml, />Technical Details</);
+    assert.match(appHtml, />New Challenge</);
+    assert.doesNotMatch(appHtml, />Home</);
+    assert.doesNotMatch(appHtml, />Projects</);
+    assert.doesNotMatch(appHtml, />Technical Details</);
 
     const unconfiguredStatus: AssistantStatusSummary = {
       available: false,

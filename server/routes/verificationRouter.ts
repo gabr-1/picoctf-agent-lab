@@ -21,6 +21,16 @@ export function createVerificationRouter(
 ): express.Router {
   const router = express.Router();
   router.use(accessController.requireHttpAuth);
+  router.use((req, res, next) => {
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+      const originCheck = accessController.validateHttpOrigin(req);
+      if (!originCheck.ok) {
+        res.status(403).json({ error: originCheck.reason || 'Untrusted request Origin.' });
+        return;
+      }
+    }
+    next();
+  });
 
   router.get('/:challengeId', async (req, res) => {
     const challengeId = paramStr(req.params.challengeId);
@@ -70,6 +80,39 @@ export function createVerificationRouter(
     }
   });
 
+  router.post('/:challengeId/verify-flag', async (req, res) => {
+    const challengeId = paramStr(req.params.challengeId);
+    if (!SAFE_ID_REGEX.test(challengeId)) {
+      res.status(400).json({ error: 'Invalid challengeId.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body.candidateFlag !== 'string' || !body.candidateFlag.trim()) {
+      res.status(400).json({ error: 'candidateFlag must be a non-empty string.' });
+      return;
+    }
+    try {
+      const auth = getRequestTerminalAuth(req);
+      const verification = await service.verifyCandidateFlag({
+        challengeId,
+        auth,
+        candidateFlag: body.candidateFlag,
+        candidateSource: typeof body.candidateSource === 'string' ? body.candidateSource : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        verification,
+        trustedVerifierConfigured: service.hasTrustedFlagVerifier(challengeId),
+      });
+    } catch (err) {
+      if (err instanceof VerificationEngineError) {
+        res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to verify candidate flag.' });
+    }
+  });
+
   router.post('/:challengeId/reports', async (req, res) => {
     const challengeId = paramStr(req.params.challengeId);
     if (!SAFE_ID_REGEX.test(challengeId)) {
@@ -103,6 +146,7 @@ export function createVerificationRouter(
         reportId,
         auth,
       });
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.send(report.markdownExport);

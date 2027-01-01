@@ -510,9 +510,13 @@ describe('OpenRouter Intelligence Team + OpenCode CLI Architecture', () => {
     assert.equal(fake.getApproveCalls(), 0);
   });
 
-  it('writes OpenCode config with env-var reference and never leaks raw secrets', async () => {
+  it('enforces strict provider separation: never injects Assistant OPENROUTER_API_KEY and preserves existing opencode.jsonc', async () => {
     assert.equal(
-      OpenCodeRuntimeManager.formatOpenCodeModelId('meta-llama/llama-3.3-70b-instruct:free'),
+      OpenCodeRuntimeManager.formatOpenCodeModelId('anthropic/claude-sonnet-4'),
+      'anthropic/claude-sonnet-4'
+    );
+    assert.equal(
+      OpenCodeRuntimeManager.formatOpenCodeModelId('openrouter/meta-llama/llama-3.3-70b-instruct:free'),
       'openrouter/meta-llama/llama-3.3-70b-instruct:free'
     );
     assert.equal(
@@ -526,30 +530,60 @@ describe('OpenRouter Intelligence Team + OpenCode CLI Architecture', () => {
       const rt = new OpenCodeRuntimeManager({
         rootDir: tmpDir,
         dataDir: tmpDir,
-        env: { OPENROUTER_API_KEY: secret } as NodeJS.ProcessEnv,
+        env: { OPENROUTER_API_KEY: secret, PATH: process.env.PATH } as NodeJS.ProcessEnv,
       });
-      await rt.configureOpenRouterModel('meta-llama/llama-3.3-70b-instruct:free', {
+
+      const spawnEnv = (
+        rt as unknown as { buildSanitizedSpawnEnv: () => NodeJS.ProcessEnv }
+      ).buildSanitizedSpawnEnv();
+      assert.equal(spawnEnv.OPENROUTER_API_KEY, undefined);
+
+      const cfgPath = path.join(tmpDir, 'opencode-runtime', 'config', 'opencode', 'opencode.jsonc');
+      await (
+        rt as unknown as { writeManagedOpenCodeConfig: () => Promise<void> }
+      ).writeManagedOpenCodeConfig();
+      const initialRaw = await fs.readFile(cfgPath, 'utf-8');
+      assert.ok(!initialRaw.includes('{env:OPENROUTER_API_KEY}'));
+      assert.ok(!initialRaw.includes(secret));
+      assert.ok(!initialRaw.includes('"openrouter"'));
+
+      const userNativeConfig = JSON.stringify(
+        {
+          $schema: 'https://opencode.ai/config.json',
+          model: 'anthropic/claude-sonnet-4',
+          provider: { anthropic: { options: { baseURL: 'https://api.anthropic.com' } } },
+        },
+        null,
+        2
+      );
+      await fs.writeFile(cfgPath, userNativeConfig, 'utf-8');
+      await rt.configureOpenRouterModel('openrouter/meta-llama/llama-3.3-70b-instruct:free', {
         restartIfRunning: false,
       });
-      const cfgPath = path.join(tmpDir, 'opencode-runtime', 'config', 'opencode', 'opencode.jsonc');
-      const raw = await fs.readFile(cfgPath, 'utf-8');
-      assert.ok(raw.includes('{env:OPENROUTER_API_KEY}'));
-      assert.ok(raw.includes('openrouter/meta-llama/llama-3.3-70b-instruct:free'));
-      assert.ok(!raw.includes(secret), 'Raw API key must NEVER be written to opencode.jsonc');
+      await (
+        rt as unknown as { writeManagedOpenCodeConfig: () => Promise<void> }
+      ).writeManagedOpenCodeConfig();
+      const preservedRaw = await fs.readFile(cfgPath, 'utf-8');
+      assert.equal(preservedRaw, userNativeConfig);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 
-  it('splits native model refs and selects only verified zero-cost tool-calling models from OpenCode /provider', async () => {
+  it('splits native model refs for any provider and selects only verified zero-cost tool-calling models from OpenCode /provider', async () => {
+    assert.deepEqual(
+      OpenCodeRuntimeManager.splitOpenCodeModelRef('anthropic/claude-sonnet-4'),
+      { providerID: 'anthropic', modelID: 'claude-sonnet-4' }
+    );
     assert.deepEqual(
       OpenCodeRuntimeManager.splitOpenCodeModelRef('nvidia/nemotron-3.5-super-vl:free'),
-      { providerID: 'openrouter', modelID: 'nvidia/nemotron-3.5-super-vl:free' }
+      { providerID: 'nvidia', modelID: 'nemotron-3.5-super-vl:free' }
     );
     assert.deepEqual(
       OpenCodeRuntimeManager.splitOpenCodeModelRef('openrouter/meta-llama/llama-3.3-70b-instruct:free'),
       { providerID: 'openrouter', modelID: 'meta-llama/llama-3.3-70b-instruct:free' }
     );
+    assert.equal(OpenCodeRuntimeManager.splitOpenCodeModelRef('bare-model-id'), undefined);
     assert.equal(OpenCodeRuntimeManager.formatOpenCodeModelId('openrouter/auto'), undefined);
     assert.equal(OpenCodeRuntimeManager.splitOpenCodeModelRef('auto'), undefined);
     assert.equal(OpenCodeRuntimeManager.splitOpenCodeModelRef('openrouter/auto'), undefined);
@@ -981,7 +1015,7 @@ describe('OpenRouter Intelligence Team + OpenCode CLI Architecture', () => {
     }
   });
 
-  it('renders OpenCodeCliWorkspace with CLI Workspace and OpenRouter Chat controls', () => {
+  it('renders OpenCodeCliWorkspace as dedicated CTF Agent workspace with Terminal, Files, and Evidence tabs', () => {
     const html = renderToStaticMarkup(
       React.createElement(OpenCodeCliWorkspace, {
         challenges: [
@@ -1000,12 +1034,174 @@ describe('OpenRouter Intelligence Team + OpenCode CLI Architecture', () => {
       })
     );
 
-    assert.match(html, /CLI Workspace/);
+    assert.match(html, /CTF Agent/);
     assert.match(html, /Disconnect &amp; delete/);
     assert.match(html, /Sync files/);
-    assert.match(html, /EXPERT AGENT/);
-    assert.match(html, /OpenRouter Chat/);
+    assert.match(html, /Terminal/);
+    assert.match(html, /Files \(0\)/);
+    assert.match(html, /Evidence/);
     assert.match(html, /shift\+tab/);
     assert.match(html, /ctrl\+p/);
+    assert.doesNotMatch(html, /OpenRouter Chat/);
+    assert.doesNotMatch(html, /Start Preview/);
+    assert.doesNotMatch(html, /Visual Edit/);
+    assert.doesNotMatch(html, /Application Problems/);
+  });
+
+  it('reports setup-required when OpenCode has no native provider and routes natively when configured (without OPENROUTER_API_KEY)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'b345t-oc-native-sep-'));
+    let connectedProviders: string[] = [];
+    let messageRequests = 0;
+    let lastCapturedModel: unknown = null;
+
+    const mockServer = http.createServer((req, res) => {
+      if (req.url === '/global/health' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ healthy: true, version: '1.19.6' }));
+        return;
+      }
+      if (req.url === '/config' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            connectedProviders.length > 0 ? { model: 'anthropic/claude-sonnet-4' } : {}
+          )
+        );
+        return;
+      }
+      if (req.url === '/provider' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            all: [
+              {
+                id: 'anthropic',
+                models: {
+                  'claude-sonnet-4': { id: 'claude-sonnet-4', status: 'active' },
+                },
+              },
+            ],
+            default: { anthropic: 'claude-sonnet-4' },
+            connected: connectedProviders,
+          })
+        );
+        return;
+      }
+      if (req.url?.startsWith('/session?') && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'ses_native_1' }));
+        return;
+      }
+      if (req.url?.includes('/message?') && req.method === 'POST') {
+        messageRequests += 1;
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as { model?: unknown };
+          lastCapturedModel = parsed.model;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              info: { providerID: 'anthropic', modelID: 'claude-sonnet-4' },
+              parts: [{ type: 'text', text: 'Native Anthropic response.' }],
+            })
+          );
+        });
+        return;
+      }
+      if (req.url?.includes('/diff?') && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (req.url?.startsWith('/event?')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const timer = setTimeout(() => res.end(), 1000);
+        req.on('close', () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = mockServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const store = new JsonFileChallengeStore(tmpDir);
+      await store.init();
+      const openCodeStore = new OpenCodeWorkspaceStore(tmpDir);
+      await openCodeStore.init();
+
+      const ctf = await store.create({
+        ownerId: 'alice',
+        title: 'Provider Separation Test',
+        category: 'General Skills',
+        difficulty: 'easy',
+        points: 100,
+        source: 'CTF',
+        description: 'Verify native provider routing.',
+      });
+
+      const oc = new OpenCodeService({
+        store,
+        openCodeStore,
+        enabled: true,
+        serverUrl: url,
+      });
+      const auth = { authenticated: true, ownerId: 'alice', via: 'local-dev' as const };
+
+      const h1 = await oc.getHealthStatus(true);
+      assert.equal(h1.available, true);
+      assert.equal(h1.providerConfigured, false);
+      assert.equal(h1.modelAvailable, false);
+      assert.equal(h1.setupRequired, true);
+      assert.equal(h1.lastSuccessfulModelResponseAt, undefined);
+      assert.doesNotMatch(h1.reason, /OPENROUTER_API_KEY/);
+
+      const sess = await oc.createSession({ challengeId: ctf.id, auth });
+      const blockedReply = await oc.sendMessage({
+        challengeId: ctf.id,
+        sessionId: sess.sessionId,
+        auth,
+        prompt: 'Analyze challenge',
+      });
+      assert.equal(messageRequests, 0, 'Must not send message when no native provider is configured');
+      assert.match(blockedReply.assistantMessage.content, /no native provider is configured/i);
+      assert.doesNotMatch(blockedReply.assistantMessage.content, /OPENROUTER_API_KEY/);
+
+      connectedProviders = ['anthropic'];
+      oc.resetCache();
+      const h2 = await oc.getHealthStatus(true);
+      assert.equal(h2.available, true);
+      assert.equal(h2.providerConfigured, true);
+      assert.equal(h2.modelAvailable, true);
+      assert.equal(h2.setupRequired, false);
+      assert.deepEqual(h2.connectedProviders, ['anthropic']);
+      assert.equal(h2.configuredModel, 'anthropic/claude-sonnet-4');
+      assert.equal(h2.lastSuccessfulModelResponseAt, undefined);
+
+      const okReply = await oc.sendMessage({
+        challengeId: ctf.id,
+        sessionId: sess.sessionId,
+        auth,
+        prompt: 'Analyze challenge',
+      });
+      assert.equal(messageRequests, 1);
+      assert.deepEqual(lastCapturedModel, {
+        providerID: 'anthropic',
+        modelID: 'claude-sonnet-4',
+      });
+      assert.equal(okReply.assistantMessage.content, 'Native Anthropic response.');
+
+      oc.resetCache();
+      const h3 = await oc.getHealthStatus(true);
+      assert.ok(h3.lastSuccessfulModelResponseAt, 'Verified timestamp should be set only after real output');
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

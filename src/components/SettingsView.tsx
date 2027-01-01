@@ -59,6 +59,7 @@ import {
 } from '@/api/client';
 import { DEFAULT_UI_PREFERENCES, type UiPreferences, type UiThemePreference } from '@/preferences';
 import { IntegrationStatusCard } from './IntegrationStatusCard';
+import { OpenCodeNativeConfigCard } from './OpenCodeNativeConfigCard';
 import { AssistantSettingsCard } from './AssistantSettingsCard';
 import { AccountSyncCard } from './AccountSyncCard';
 
@@ -917,7 +918,7 @@ export function SettingsView({
               </h1>
             </div>
             <p className="mt-1 max-w-3xl text-sm text-slate-400">
-              Manage OpenRouter credentials, inspect the self-managed internal OpenCode runtime, set model routing &amp; spending limits, and review execution safety.
+              Manage B345T 44 Assistant OpenRouter credentials separately from the CTF Agent&apos;s native OpenCode CLI provider configuration, set Assistant model limits, and review execution safety.
             </p>
           </div>
 
@@ -1039,7 +1040,7 @@ export function SettingsView({
 
       <AssistantSettingsCard />
 
-      {/* ===== A. OpenRouter Configuration ===== */}
+      {/* ===== A. B345T 44 Assistant — OpenRouter Configuration ===== */}
       <section
         id="settings-openrouter"
         className="scroll-mt-20 rounded-xl border border-white/10 bg-[#0b1120]/90 p-6"
@@ -1048,7 +1049,7 @@ export function SettingsView({
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-cyan-300" />
             <h2 className="font-display text-base font-semibold text-white">
-              A. OpenRouter Configuration
+              A. B345T 44 Assistant — OpenRouter Configuration
             </h2>
           </div>
           <span
@@ -1063,7 +1064,7 @@ export function SettingsView({
         </div>
 
         <p className="mt-2.5 text-xs leading-relaxed text-slate-400">
-          Store or rotate your OpenRouter API key strictly on the backend. Saved keys are masked, never returned to the browser, never stored in{' '}
+          Configures <strong className="text-slate-200">only</strong> the B345T 44 Assistant (independent of the CTF Agent / OpenCode CLI). The CTF Agent uses OpenCode&apos;s own native provider configuration and never reads or falls back to this key. Saved keys are masked, never returned to the browser, never stored in{' '}
           <code className="font-mono text-slate-300">localStorage</code>, and never overwritten by an empty field.
         </p>
 
@@ -1177,8 +1178,9 @@ export function SettingsView({
         ) : null}
       </section>
 
-      {/* ===== B. Internal Runtime Status ===== */}
-      <div id="settings-runtime" className="scroll-mt-20">
+      {/* ===== B. CTF Agent Native OpenCode Config & Runtime Status ===== */}
+      <div id="settings-runtime" className="scroll-mt-20 space-y-6">
+        <OpenCodeNativeConfigCard />
         <IntegrationStatusCard />
       </div>
 

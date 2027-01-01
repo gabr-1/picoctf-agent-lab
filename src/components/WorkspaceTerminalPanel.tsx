@@ -32,6 +32,8 @@ import {
 interface WorkspaceTerminalPanelProps {
   challengeId: string;
   policyRefreshTrigger?: number;
+  embedded?: boolean;
+  visible?: boolean;
   onMetadataSync?: (
     status: TerminalStatusResponse | null,
     history: TerminalHistoryEntry[]
@@ -84,6 +86,8 @@ function normalizeTerminalText(text: string): string {
 export function WorkspaceTerminalPanel({
   challengeId,
   policyRefreshTrigger = 0,
+  embedded = false,
+  visible = true,
   onMetadataSync,
 }: WorkspaceTerminalPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -131,6 +135,29 @@ export function WorkspaceTerminalPanel({
   useEffect(() => {
     onMetadataSyncRef.current = onMetadataSync;
   }, [onMetadataSync]);
+
+  // Refit xterm when returning from another tab while keeping the WebSocket session alive
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setTimeout(() => {
+      const fitAddon = fitAddonRef.current;
+      const term = terminalRef.current;
+      if (fitAddon && term) {
+        try {
+          fitAddon.fit();
+          const activeWs = wsRef.current;
+          if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+            activeWs.send(
+              JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows })
+            );
+          }
+        } catch {
+          // Ignore resize before mount
+        }
+      }
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
 
   const refreshMetadata = useCallback(async () => {
     try {
@@ -209,9 +236,9 @@ export function WorkspaceTerminalPanel({
         fontSize: 13,
         lineHeight: 1.35,
         theme: {
-          background: '#0b111a',
+          background: embedded ? '#050912' : '#0b111a',
           foreground: '#e2e8f0',
-          cursor: '#38bdf8',
+          cursor: '#60a5fa',
           selectionBackground: '#1e3a5f',
           black: '#1e293b',
           red: '#f87171',
@@ -511,7 +538,7 @@ export function WorkspaceTerminalPanel({
       terminalRef.current = null;
       fitAddonRef.current = null;
     };
-  }, [challengeId, reconnectToken, refreshMetadata, activeAuthToken, authPromptNeeded]);
+  }, [challengeId, reconnectToken, refreshMetadata, activeAuthToken, authPromptNeeded, embedded]);
 
   const handleClear = () => {
     const term = terminalRef.current;
@@ -556,14 +583,24 @@ export function WorkspaceTerminalPanel({
   const toolSummary = terminalStatus?.toolSummary;
 
   return (
-    <section className="overflow-hidden rounded-xl border border-white/10 bg-[#0b1120]/90 backdrop-blur-md">
+    <section
+      className={
+        embedded
+          ? 'flex h-full min-h-0 flex-col bg-[#050912]'
+          : 'overflow-hidden rounded-xl border border-white/10 bg-[#0b1120]/90 backdrop-blur-md'
+      }
+    >
       {/* Terminal Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] ${
+          embedded ? 'bg-[#080e1a] px-4 py-2.5' : 'border-white/10 px-5 py-3.5'
+        }`}
+      >
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <TerminalSquare className="h-4 w-4 text-cyan-300" />
-            <h2 className="font-display text-base font-semibold text-white">
-              Educational Workspace Terminal
+            <TerminalSquare className={`h-4 w-4 ${embedded ? 'text-blue-400' : 'text-cyan-300'}`} />
+            <h2 className={`font-display font-semibold text-white ${embedded ? 'text-sm' : 'text-base'}`}>
+              {embedded ? 'Execution Terminal' : 'Educational Workspace Terminal'}
             </h2>
             <span className="text-slate-600" aria-hidden="true">
               ·
@@ -615,6 +652,9 @@ export function WorkspaceTerminalPanel({
                     : executesHost
                       ? ''
                       : ' (Preview Sandbox - No Real Host Shell)'}
+            <span className="ml-2 text-slate-500">
+              · Manual sandbox terminal (separate from OpenCode tool execution)
+            </span>
           </p>
           <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
             <span className="text-slate-500">Terminal Allowed Targets:</span>
@@ -695,18 +735,20 @@ export function WorkspaceTerminalPanel({
             Clear
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setExpandedHeight((prev) => !prev);
-              setTimeout(() => fitAddonRef.current?.fit(), 50);
-            }}
-            aria-label={expandedHeight ? 'Compact terminal height' : 'Expand terminal height'}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
-          >
-            {expandedHeight ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            {expandedHeight ? 'Compact' : 'Expand'}
-          </button>
+          {!embedded ? (
+            <button
+              type="button"
+              onClick={() => {
+                setExpandedHeight((prev) => !prev);
+                setTimeout(() => fitAddonRef.current?.fit(), 50);
+              }}
+              aria-label={expandedHeight ? 'Compact terminal height' : 'Expand terminal height'}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
+            >
+              {expandedHeight ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              {expandedHeight ? 'Compact' : 'Expand'}
+            </button>
+          ) : null}
 
           <button
             type="button"
@@ -856,16 +898,24 @@ export function WorkspaceTerminalPanel({
         </form>
       ) : null}
 
-      {/* Dark Linux xterm.js Canvas (drag vertical edge or click Expand to resize) */}
-      <div className="bg-[#060a12] p-3">
+      {/* Dark Linux xterm.js Canvas (drag vertical edge or click Expand to resize when standalone) */}
+      <div className={embedded ? 'min-h-0 flex-1 bg-[#050912] p-2.5' : 'bg-[#060a12] p-3'}>
         <div
           ref={containerRef}
-          className={`${expandedHeight ? 'h-[34rem]' : 'h-80'} min-h-[14rem] w-full resize-y overflow-hidden`}
+          className={
+            embedded
+              ? 'h-full min-h-[16rem] w-full overflow-hidden'
+              : `${expandedHeight ? 'h-[34rem]' : 'h-80'} min-h-[14rem] w-full resize-y overflow-hidden`
+          }
           aria-label="Isolated workspace Linux terminal"
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#070b14] px-5 py-2.5 text-xs text-slate-400">
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#070c16] text-slate-400 ${
+          embedded ? 'px-4 py-1.5 text-[11px]' : 'px-5 py-2.5 text-xs'
+        }`}
+      >
         <span>
           Manual workspace inspection only. AI-proposed command execution remains disabled unless explicitly approved.
         </span>

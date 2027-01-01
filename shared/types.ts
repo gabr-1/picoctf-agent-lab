@@ -15,6 +15,8 @@ export type ChallengeDifficulty = (typeof CHALLENGE_DIFFICULTIES)[number];
 export const CHALLENGE_STATUSES = ['unsolved', 'in_progress', 'solved'] as const;
 export type ChallengeStatus = (typeof CHALLENGE_STATUSES)[number];
 
+export type ExecutionMode = 'guided' | 'agent' | 'solve';
+
 export interface ChallengeFile {
   id: string;
   originalName: string;
@@ -1311,9 +1313,25 @@ export interface SolutionExplanationReport {
   markdownExport: string;
 }
 
+export type FlagVerificationStatus = 'verified' | 'rejected' | 'verification_unavailable';
+
+export interface FlagVerificationRecord {
+  id: string;
+  challengeId: string;
+  candidateFlag: string;
+  status: FlagVerificationStatus;
+  verified: boolean;
+  verifierSource: 'server_sha256_verifier' | 'none';
+  candidateSource?: string;
+  explanation: string;
+  checkedAt: string;
+}
+
 export interface VerificationAndReportsResponse {
   assessments: VerificationAssessment[];
   reports: SolutionExplanationReport[];
+  flagVerifications?: FlagVerificationRecord[];
+  trustedVerifierConfigured?: boolean;
   aiAvailable: boolean;
 }
 
@@ -1338,7 +1356,19 @@ export interface OpenCodeHealthStatus {
   authConfigured?: boolean;
   managedInternally?: boolean;
   apiCompatible?: boolean;
+  connectedProviders?: string[];
+  configuredModel?: string;
+  providerConfigured?: boolean;
+  modelAvailable?: boolean;
+  setupRequired?: boolean;
+  nativeConfigPath?: string;
+  lastSuccessfulModelResponseAt?: string;
+  lastModelError?: string;
+  inFlightRequests?: number;
+  lastSessionActivityAt?: string;
+  /** @deprecated Legacy alias reflecting OpenCode's native OpenRouter provider only (never Assistant key). */
   openRouterProviderConnected?: boolean;
+  /** @deprecated Legacy alias for configuredModel. */
   openRouterModel?: string;
 }
 
@@ -1400,7 +1430,17 @@ export interface OpenCodeRuntimeStatus {
   authConfigured: boolean;
   apiCompatible: boolean;
   apiProbes: OpenCodeApiProbeSummary;
+  connectedProviders?: string[];
+  configuredModel?: string;
+  providerConfigured?: boolean;
+  modelAvailable?: boolean;
+  setupRequired?: boolean;
+  nativeConfigPath?: string;
+  lastSuccessfulModelResponseAt?: string;
+  lastModelError?: string;
+  /** @deprecated Legacy alias reflecting OpenCode's native OpenRouter provider only (never Assistant key). */
   openRouterProviderConnected: boolean;
+  /** @deprecated Legacy alias for configuredModel. */
   openRouterModel?: string;
   openRouterConfigWritten?: boolean;
   nativeCatalogFreeCount?: number;
@@ -1411,6 +1451,8 @@ export interface OpenCodeRuntimeStatus {
   lastStartedAt?: string;
   lastHealthCheckAt?: string;
   lastError?: string;
+  inFlightRequests?: number;
+  lastSessionActivityAt?: string;
   reason: string;
   hosting: HostingCapabilitiesReport;
 }
@@ -1438,7 +1480,19 @@ export interface IntegrationStatusDashboard {
     apiProbes: OpenCodeApiProbeSummary;
     serverUrl?: string;
     authMode: 'auto_generated' | 'configured' | 'none';
+    connectedProviders?: string[];
+    configuredModel?: string;
+    providerConfigured?: boolean;
+    modelAvailable?: boolean;
+    setupRequired?: boolean;
+    nativeConfigPath?: string;
+    lastSuccessfulModelResponseAt?: string;
+    lastModelError?: string;
+    /** @deprecated Legacy alias reflecting OpenCode's native OpenRouter provider only (never Assistant key). */
     openRouterProviderConnected: boolean;
+    state?: OpenCodeRuntimeState;
+    inFlightRequests?: number;
+    lastSessionActivityAt?: string;
     restartCount: number;
     credentialRotatedAt?: string;
     lastHealthCheckAt?: string;
@@ -1553,6 +1607,149 @@ export interface OpenCodeWorkspaceResponse {
   status: OpenCodeHealthStatus;
   sessions: OpenCodeSession[];
   activeSessionId: string | null;
+}
+
+// ===== PHASE 5: NATIVE OPENCODE PROVIDER SETUP & CONFIG RECOVERY =====
+
+export interface OpenCodeNativeModelOption {
+  fullId: string;
+  providerID: string;
+  modelID: string;
+  name: string;
+  status: string;
+  isFree: boolean;
+  costInput?: number;
+  costOutput?: number;
+  contextLimit?: number;
+  toolcall: boolean;
+  reasoning: boolean;
+}
+
+export interface OpenCodeNativeProviderOption {
+  id: string;
+  name: string;
+  connected: boolean;
+  hasStoredCredential: boolean;
+  defaultModel?: string;
+  modelsCount: number;
+  freeModelsCount: number;
+  models: OpenCodeNativeModelOption[];
+}
+
+export type OpenCodeModelStatus =
+  | 'verified'
+  | 'catalog_only'
+  | 'unauthenticated'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'unconfigured'
+  | 'invalid';
+
+export type OpenCodeVerifyErrorCategory =
+  | 'runtime_unavailable'
+  | 'unconfigured'
+  | 'unauthenticated'
+  | 'rate_limited'
+  | 'model_unavailable'
+  | 'timeout'
+  | 'upstream_error';
+
+export type OpenCodeConfigIssueCode =
+  | 'INVALID_MODEL'
+  | 'MODEL_NOT_FOUND'
+  | 'PROVIDER_NOT_CONNECTED'
+  | 'MODEL_DEPRECATED'
+  | 'UNCONFIGURED'
+  | 'AUTH_MISSING'
+  | 'AUTH_EXPIRED'
+  | 'RATE_LIMITED'
+  | 'LEGACY_EMPTY_PROVIDER'
+  | 'PARSE_ERROR';
+
+export interface OpenCodeConfigIssue {
+  code: OpenCodeConfigIssueCode;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  field?: string;
+}
+
+export interface OpenCodeConfigBackupSummary {
+  fileName: string;
+  createdAt: string;
+  sizeBytes: number;
+}
+
+export interface OpenCodeVerifyModelResult {
+  ok: boolean;
+  checkedAt: string;
+  model?: string;
+  latencyMs: number;
+  message: string;
+  responsePreview?: string;
+  error?: string;
+  errorCategory?: OpenCodeVerifyErrorCategory;
+  recoveryAction?: string;
+  diagnostics?: OpenCodeNativeConfigDiagnostics;
+}
+
+export interface OpenCodeNativeConfigDiagnostics {
+  checkedAt: string;
+  configPath: string;
+  authStorePath?: string;
+  runtimeReachable?: boolean;
+  configExists: boolean;
+  validJson: boolean;
+  configuredModel?: string;
+  configuredSmallModel?: string;
+  configuredProviderIDs: string[];
+  emptyLegacyProviderIDs: string[];
+  connectedProviders: string[];
+  credentialedProviderIDs: string[];
+  permissionsSummary: Record<string, string>;
+  providerConfigured: boolean;
+  modelAvailable: boolean;
+  modelStatus?: OpenCodeModelStatus;
+  setupRequired: boolean;
+  recoveryRecommended: boolean;
+  issues: OpenCodeConfigIssue[];
+  providers: OpenCodeNativeProviderOption[];
+  backups: OpenCodeConfigBackupSummary[];
+  authCommandHint: string;
+  lastSuccessfulModelResponseAt?: string;
+  lastModelError?: string;
+  lastVerificationResult?: Omit<OpenCodeVerifyModelResult, 'diagnostics'>;
+}
+
+export interface OpenCodeSetAuthPayload {
+  providerID: string;
+  apiKey: string;
+}
+
+export interface OpenCodeAuthMutationResult {
+  ok: boolean;
+  providerID: string;
+  action: 'set' | 'removed';
+  message: string;
+  diagnostics: OpenCodeNativeConfigDiagnostics;
+}
+
+export interface OpenCodeApplyConfigPayload {
+  providerID: string;
+  modelID: string;
+  setSmallModel?: boolean;
+  removeEmptyLegacyProviders?: boolean;
+  allowPaid?: boolean;
+  confirmReplace: boolean;
+}
+
+export interface OpenCodeApplyConfigResult {
+  ok: boolean;
+  message: string;
+  backupCreated: boolean;
+  backupFileName?: string;
+  restarted: boolean;
+  appliedModel: string;
+  diagnostics: OpenCodeNativeConfigDiagnostics;
 }
 
 // ===== AUTOMATED CHALLENGE SOLVE WORKFLOW CONTRACTS =====

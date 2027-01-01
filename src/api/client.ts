@@ -973,6 +973,27 @@ export async function generateSolutionReport(
   return data.report;
 }
 
+export async function verifyCandidateFlag(
+  challengeId: string,
+  payload: { candidateFlag: string; candidateSource?: string }
+): Promise<{
+  verification: import('@shared/types').FlagVerificationRecord;
+  trustedVerifierConfigured: boolean;
+}> {
+  const res = await authorizedFetch(
+    `/api/verification/${encodeURIComponent(challengeId)}/verify-flag`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJsonResponse<{
+    verification: import('@shared/types').FlagVerificationRecord;
+    trustedVerifierConfigured: boolean;
+  }>(res);
+}
+
 export function getReportMarkdownExportUrl(challengeId: string, reportId: string): string {
   return `/api/verification/${encodeURIComponent(challengeId)}/reports/${encodeURIComponent(reportId)}/export`;
 }
@@ -1149,8 +1170,9 @@ export async function sendOpenCodeMessage(
 export async function streamOpenCodeMessage(
   challengeId: string,
   sessionId: string,
-  payload: { prompt: string; model?: string; agent?: 'build' | 'plan' },
-  onChunk: (chunk: string) => void
+  payload: { prompt: string; model?: string; agent?: 'build' | 'plan'; clientRequestId?: string },
+  onChunk: (chunk: string) => void,
+  options?: { signal?: AbortSignal }
 ): Promise<OpenCodeMessageOutcome> {
   const res = await authorizedFetch(
     `/api/opencode/${encodeURIComponent(challengeId)}/sessions/${encodeURIComponent(sessionId)}/messages/stream`,
@@ -1158,6 +1180,7 @@ export async function streamOpenCodeMessage(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: options?.signal,
     }
   );
 
@@ -1216,7 +1239,7 @@ export async function streamOpenCodeMessage(
     throw new Error(streamError);
   }
   if (!outcome) {
-    throw new Error('OpenCode stream ended before completion payload arrived.');
+    throw new Error('Stream interrupted — check OpenCode runtime status before retrying.');
   }
   return outcome;
 }
@@ -1510,6 +1533,32 @@ export async function fetchIntegrationStatus(
   return parseJsonResponse<import('@shared/types').IntegrationStatusDashboard>(res);
 }
 
+export async function startInternalOpenCode(): Promise<{
+  ok: boolean;
+  runtime: import('@shared/types').OpenCodeRuntimeStatus;
+}> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/start', {
+    method: 'POST',
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    runtime: import('@shared/types').OpenCodeRuntimeStatus;
+  }>(res);
+}
+
+export async function stopInternalOpenCode(): Promise<{
+  ok: boolean;
+  runtime: import('@shared/types').OpenCodeRuntimeStatus;
+}> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/stop', {
+    method: 'POST',
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    runtime: import('@shared/types').OpenCodeRuntimeStatus;
+  }>(res);
+}
+
 export async function restartInternalOpenCode(): Promise<{
   ok: boolean;
   runtime: import('@shared/types').OpenCodeRuntimeStatus;
@@ -1536,6 +1585,78 @@ export async function rotateInternalOpenCodeCredentials(): Promise<{
     message: string;
     runtime: import('@shared/types').OpenCodeRuntimeStatus;
   }>(res);
+}
+
+export async function fetchOpenCodeNativeConfig(): Promise<
+  import('@shared/types').OpenCodeNativeConfigDiagnostics
+> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/config');
+  return parseJsonResponse<import('@shared/types').OpenCodeNativeConfigDiagnostics>(res);
+}
+
+export async function backupOpenCodeNativeConfig(): Promise<{
+  ok: boolean;
+  backupCreated: boolean;
+  backupFileName?: string;
+  sizeBytes?: number;
+  message: string;
+  diagnostics: import('@shared/types').OpenCodeNativeConfigDiagnostics;
+}> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/config/backup', {
+    method: 'POST',
+  });
+  return parseJsonResponse<{
+    ok: boolean;
+    backupCreated: boolean;
+    backupFileName?: string;
+    sizeBytes?: number;
+    message: string;
+    diagnostics: import('@shared/types').OpenCodeNativeConfigDiagnostics;
+  }>(res);
+}
+
+export async function applyOpenCodeNativeConfig(
+  payload: import('@shared/types').OpenCodeApplyConfigPayload
+): Promise<import('@shared/types').OpenCodeApplyConfigResult> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<import('@shared/types').OpenCodeApplyConfigResult>(res);
+}
+
+export async function verifyOpenCodeNativeModel(): Promise<
+  import('@shared/types').OpenCodeVerifyModelResult
+> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/verify-model', {
+    method: 'POST',
+  });
+  return parseJsonResponse<import('@shared/types').OpenCodeVerifyModelResult>(res);
+}
+
+export async function setOpenCodeProviderAuth(
+  providerID: string,
+  apiKey: string
+): Promise<import('@shared/types').OpenCodeAuthMutationResult> {
+  const res = await authorizedFetch('/api/system/integrations/opencode/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ providerID, apiKey }),
+  });
+  return parseJsonResponse<import('@shared/types').OpenCodeAuthMutationResult>(res);
+}
+
+export async function removeOpenCodeProviderAuth(
+  providerID: string
+): Promise<import('@shared/types').OpenCodeAuthMutationResult> {
+  const res = await authorizedFetch(
+    `/api/system/integrations/opencode/auth/${encodeURIComponent(providerID)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+  return parseJsonResponse<import('@shared/types').OpenCodeAuthMutationResult>(res);
 }
 
 export async function fetchOrchestrationArchitecture(

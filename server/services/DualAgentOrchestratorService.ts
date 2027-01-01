@@ -2057,12 +2057,14 @@ export class DualAgentOrchestratorService {
             { label: 'State', value: ocRt?.state ?? (ocHealth?.available ? 'running' : 'stopped') },
             { label: 'Version', value: ocRt?.binaryVersion ?? ocHealth?.version ?? 'Unavailable' },
             {
-              label: 'Coding Model',
-              value: ocRt?.openRouterModel ?? ocHealth?.openRouterModel ?? (orConfigured ? 'Auto (free)' : 'Unset'),
+              label: 'Native Model',
+              value: ocRt?.configuredModel ?? ocHealth?.configuredModel ?? 'Unset',
             },
             {
-              label: 'OpenRouter Config',
-              value: ocRt?.openRouterConfigWritten ? 'Env-ref ready' : 'Pending',
+              label: 'Native Providers',
+              value:
+                (ocRt?.connectedProviders ?? ocHealth?.connectedProviders ?? []).join(', ') ||
+                'None (setup required)',
             },
             {
               label: 'Native Free Models',
@@ -2460,8 +2462,8 @@ export class DualAgentOrchestratorService {
               : {}),
             ...(buildRun.openCodeHandoff?.configuredModel
               ? { configuredModel: buildRun.openCodeHandoff.configuredModel }
-              : buildRun.openCodeHealth?.openRouterModel
-                ? { configuredModel: buildRun.openCodeHealth.openRouterModel }
+              : buildRun.openCodeHealth?.configuredModel
+                ? { configuredModel: buildRun.openCodeHealth.configuredModel }
                 : {}),
             initialPlanDelivered: buildRun.openCodeHandoff?.initialMessageDelivered ?? false,
             duplicatePrevented: buildRun.openCodeHandoff?.duplicatePrevented ?? false,

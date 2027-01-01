@@ -1,27 +1,11 @@
 import type { PublicDualTaskResult, WorkspaceHandoff, WorkspaceHandoffType } from './types.js';
 
-export type AppPrimaryNav =
-  | 'home'
-  | 'cli'
-  | 'workspace'
-  | 'builder'
-  | 'lab'
-  | 'assistant'
-  | 'projects'
-  | 'challenges'
-  | 'history'
-  | 'settings'
-  | 'details';
-
-export type AppDetailsTab = 'platforms' | 'orchestration' | 'architecture';
+export type AppPrimaryNav = 'cli' | 'challenges' | 'assistant' | 'history' | 'settings';
 
 export interface ParsedAppRoute {
   nav: AppPrimaryNav;
-  workspaceType?: 'project' | 'challenge';
-  projectId: string | null;
   challengeId: string | null;
   conversationId: string | null;
-  detailsTab?: AppDetailsTab;
 }
 
 const SAFE_ROUTE_SEGMENT = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -36,24 +20,9 @@ function sanitizeSegment(raw: string | undefined): string | null {
   }
 }
 
-export function buildWorkspaceRoute(opts?: {
-  projectId?: string | null;
-  challengeId?: string | null;
-}): string {
-  const safeProject = opts?.projectId ? sanitizeSegment(opts.projectId) : null;
-  if (safeProject) {
-    return `/workspace/projects/${encodeURIComponent(safeProject)}`;
-  }
-  const safeChallenge = opts?.challengeId ? sanitizeSegment(opts.challengeId) : null;
-  if (safeChallenge) {
-    return `/workspace/challenges/${encodeURIComponent(safeChallenge)}`;
-  }
-  return '/workspace';
-}
-
-export function buildBuilderRoute(projectId?: string | null): string {
-  const safe = projectId ? sanitizeSegment(projectId) : null;
-  return safe ? `/builder/projects/${encodeURIComponent(safe)}` : '/builder';
+export function buildCliRoute(challengeId?: string | null): string {
+  const safe = challengeId ? sanitizeSegment(challengeId) : null;
+  return safe ? `/cli/${encodeURIComponent(safe)}` : '/cli';
 }
 
 export function buildChallengeLabRoute(challengeId?: string | null): string {
@@ -66,48 +35,30 @@ export function buildAssistantRoute(conversationId?: string | null): string {
   return safe ? `/assistant/conversations/${encodeURIComponent(safe)}` : '/assistant';
 }
 
-export function buildCliRoute(challengeId?: string | null): string {
-  const safe = challengeId ? sanitizeSegment(challengeId) : null;
-  return safe ? `/cli/${encodeURIComponent(safe)}` : '/cli';
+/** @deprecated Retained for backend compatibility with DualAgentOrchestratorService handoff records. */
+export function buildBuilderRoute(projectId?: string | null): string {
+  const safe = projectId ? sanitizeSegment(projectId) : null;
+  return safe ? `/builder/projects/${encodeURIComponent(safe)}` : '/builder';
 }
 
 export function buildNavRoute(
   nav: AppPrimaryNav,
   ids?: {
-    projectId?: string | null;
     challengeId?: string | null;
     conversationId?: string | null;
-    detailsTab?: AppDetailsTab;
   }
 ): string {
   switch (nav) {
-    case 'home':
-      return '/';
     case 'cli':
       return buildCliRoute(ids?.challengeId);
-    case 'workspace':
-      return buildWorkspaceRoute({
-        projectId: ids?.projectId,
-        challengeId: ids?.challengeId,
-      });
-    case 'builder':
-      return buildBuilderRoute(ids?.projectId);
-    case 'lab':
-      return buildChallengeLabRoute(ids?.challengeId);
-    case 'assistant':
-      return buildAssistantRoute(ids?.conversationId);
-    case 'projects':
-      return '/projects';
     case 'challenges':
       return '/challenges';
+    case 'assistant':
+      return buildAssistantRoute(ids?.conversationId);
     case 'history':
       return '/history';
     case 'settings':
       return '/settings';
-    case 'details':
-      return ids?.detailsTab && ids.detailsTab !== 'platforms'
-        ? `/details/${ids.detailsTab}`
-        : '/details';
   }
 }
 
@@ -116,7 +67,7 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
   const parts = clean.split('/').filter(Boolean);
 
   if (parts.length === 0) {
-    return { nav: 'home', projectId: null, challengeId: null, conversationId: null };
+    return { nav: 'cli', challengeId: null, conversationId: null };
   }
 
   const [head, second, third] = parts;
@@ -124,139 +75,64 @@ export function parseAppRoute(pathname: string): ParsedAppRoute {
   if (head === 'cli') {
     return {
       nav: 'cli',
-      workspaceType: 'challenge',
-      projectId: null,
       challengeId: sanitizeSegment(second),
       conversationId: null,
     };
   }
 
-  if (head === 'workspace') {
-    if (second === 'projects') {
-      return {
-        nav: 'workspace',
-        workspaceType: 'project',
-        projectId: sanitizeSegment(third),
-        challengeId: null,
-        conversationId: null,
-      };
-    }
-    if (second === 'challenges') {
-      return {
-        nav: 'workspace',
-        workspaceType: 'challenge',
-        projectId: null,
-        challengeId: sanitizeSegment(third),
-        conversationId: null,
-      };
-    }
-    const seg = sanitizeSegment(second);
-    if (seg && seg.startsWith('prj_')) {
-      return {
-        nav: 'workspace',
-        workspaceType: 'project',
-        projectId: seg,
-        challengeId: null,
-        conversationId: null,
-      };
-    }
-    if (seg && seg.startsWith('chal_')) {
-      return {
-        nav: 'workspace',
-        workspaceType: 'challenge',
-        projectId: null,
-        challengeId: seg,
-        conversationId: null,
-      };
-    }
-    return {
-      nav: 'workspace',
-      projectId: null,
-      challengeId: null,
-      conversationId: null,
-    };
-  }
-
-  if (head === 'builder') {
-    if (second === 'projects') {
-      return {
-        nav: 'builder',
-        workspaceType: 'project',
-        projectId: sanitizeSegment(third),
-        challengeId: null,
-        conversationId: null,
-      };
-    }
-    return {
-      nav: 'builder',
-      workspaceType: 'project',
-      projectId: sanitizeSegment(second),
-      challengeId: null,
-      conversationId: null,
-    };
-  }
-
+  // Preserve deep-links to existing challenge workspaces by opening them in CTF Agent.
   if (head === 'challenge-lab' || head === 'lab') {
     if (second === 'challenges') {
       return {
-        nav: 'lab',
-        workspaceType: 'challenge',
-        projectId: null,
+        nav: 'cli',
         challengeId: sanitizeSegment(third),
         conversationId: null,
       };
     }
     return {
-      nav: 'lab',
-      workspaceType: 'challenge',
-      projectId: null,
+      nav: 'cli',
       challengeId: sanitizeSegment(second),
       conversationId: null,
     };
+  }
+
+  if (head === 'workspace' && second === 'challenges') {
+    return {
+      nav: 'cli',
+      challengeId: sanitizeSegment(third),
+      conversationId: null,
+    };
+  }
+
+  if (head === 'challenges') {
+    return { nav: 'challenges', challengeId: null, conversationId: null };
   }
 
   if (head === 'assistant') {
     if (second === 'conversations') {
       return {
         nav: 'assistant',
-        projectId: null,
         challengeId: null,
         conversationId: sanitizeSegment(third),
       };
     }
     return {
       nav: 'assistant',
-      projectId: null,
       challengeId: null,
       conversationId: sanitizeSegment(second),
     };
   }
 
-  if (head === 'projects') {
-    return { nav: 'projects', projectId: null, challengeId: null, conversationId: null };
-  }
-  if (head === 'challenges') {
-    return { nav: 'challenges', projectId: null, challengeId: null, conversationId: null };
-  }
   if (head === 'history') {
-    return { nav: 'history', projectId: null, challengeId: null, conversationId: null };
-  }
-  if (head === 'settings') {
-    return { nav: 'settings', projectId: null, challengeId: null, conversationId: null };
-  }
-  if (head === 'details') {
-    const detailsTab: AppDetailsTab =
-      second === 'orchestration' || second === 'architecture' ? second : 'platforms';
-    return {
-      nav: 'details',
-      projectId: null,
-      challengeId: null,
-      conversationId: null,
-      detailsTab,
-    };
+    return { nav: 'history', challengeId: null, conversationId: null };
   }
 
-  return { nav: 'home', projectId: null, challengeId: null, conversationId: null };
+  if (head === 'settings') {
+    return { nav: 'settings', challengeId: null, conversationId: null };
+  }
+
+  // Obsolete Builder, Projects, Diagnostics, and unknown routes default to CTF Agent.
+  return { nav: 'cli', challengeId: null, conversationId: null };
 }
 
 export function buildHandoffPayload(params: {

@@ -14,10 +14,6 @@ import {
   type PublicModelDescriptor,
 } from '../../shared/types.js';
 import { App } from '../../src/App.js';
-import { HeroComposer } from '../../src/components/HeroComposer.js';
-import { ProjectPreviewPanel } from '../../src/components/ProjectPreviewPanel.js';
-import { ProjectsView } from '../../src/components/ProjectsView.js';
-import { TaskResultPanel } from '../../src/components/TaskResultPanel.js';
 import type { ModelProvider } from '../interfaces/models.js';
 import { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import { createProjectsRouter } from '../routes/projectsRouter.js';
@@ -622,119 +618,18 @@ describe('B345T 44 General-Purpose Autonomous AI Development Platform', () => {
     }
   });
 
-  it('renders B345T 44 general-purpose UI components without mode dropdowns', () => {
+  it('renders dedicated B345T 44 CTF Agent navigation without Builder or Diagnostics items', () => {
     const appHtml = renderToStaticMarkup(React.createElement(App));
     assert.match(appHtml, /B345T 44/);
-    assert.match(appHtml, />CLI Workspace</);
-    assert.match(appHtml, />Auto Task</);
-    assert.match(appHtml, />Projects</);
+    assert.match(appHtml, />CTF Agent</);
+    assert.match(appHtml, />Challenges</);
+    assert.match(appHtml, />Assistant</);
     assert.match(appHtml, />History</);
     assert.match(appHtml, />Settings</);
-    assert.match(appHtml, />Diagnostics</);
-    assert.match(appHtml, />New Task</);
-
-    const composerHtml = renderToStaticMarkup(
-      React.createElement(HeroComposer, { submitting: false, error: null, onSubmit: async () => {} })
-    );
-    assert.doesNotMatch(composerHtml, /<select/);
-    assert.match(composerHtml, /What do you want to build today\?/);
-
-    const projectsHtml = renderToStaticMarkup(
-      React.createElement(ProjectsView, {
-        projects: [
-          {
-            workspaceId: 'ws_1',
-            title: 'School Portal',
-            description: 'Student registration dashboard',
-            category: 'NEW_PROJECT',
-            techStack: ['HTML5', 'JavaScript'],
-            fileCount: 4,
-            taskCount: 2,
-            lastTaskStatus: 'completed',
-            buildStatus: 'verified_passing',
-            previewStatus: 'stopped',
-            createdAt: '2026-12-22T00:00:00.000Z',
-            updatedAt: '2026-12-22T00:00:00.000Z',
-          },
-        ],
-        loading: false,
-        error: null,
-        onRefresh: () => {},
-        onOpenProject: () => {},
-        onNewProject: () => {},
-        onDeleteProject: () => {},
-      })
-    );
-    assert.match(projectsHtml, /School Portal/);
-    assert.match(projectsHtml, /New Project/);
-
-    const previewHtml = renderToStaticMarkup(
-      React.createElement(ProjectPreviewPanel, {
-        workspaceId: 'ws_1',
-        initialPreview: {
-          workspaceId: 'ws_1',
-          status: 'stopped',
-          kind: 'static',
-          entrypoint: 'index.html',
-          logs: [],
-        },
-      })
-    );
-    assert.match(previewHtml, /Live Preview/);
-    assert.match(previewHtml, /Start Preview/);
-
-    const panelHtml = renderToStaticMarkup(
-      React.createElement(TaskResultPanel, {
-        task: {
-          taskId: 't_1',
-          workspaceId: 'ws_1',
-          title: 'School Portal',
-          requestText: 'Build portal',
-          mode: 'BUILD',
-          taskCategory: 'NEW_PROJECT',
-          status: 'completed',
-          stage: 'completed',
-          summary: 'Ready',
-          clarificationHistory: [],
-          startedAt: '2026-12-22T00:00:00.000Z',
-          completedAt: '2026-12-22T00:01:00.000Z',
-          updatedAt: '2026-12-22T00:01:00.000Z',
-          collaborationLog: [],
-          warnings: [],
-          buildResult: {
-            workspaceId: 'ws_1',
-            buildStatus: 'verified_passing',
-            projectSummary: 'Created school portal',
-            techStack: ['HTML5', 'JavaScript'],
-            artifacts: [
-              { path: 'index.html', sizeBytes: 120, action: 'created', appliedBy: 'openrouter' },
-            ],
-            commandsExecuted: [],
-            testsRun: true,
-            testsPassed: true,
-            buildRun: false,
-            buildPassed: false,
-            unresolvedIssues: [],
-            openRouterNotes: [],
-            openCodeNotes: [],
-            collaborationRounds: 1,
-            openRouterUsed: true,
-            openRouterStatusReason: 'Completed',
-            openCodeUsed: false,
-            openCodeStatusReason: 'Disabled',
-            modelsUsed: ['mock/general-dev:free'],
-            totalModelCalls: 1,
-            actualTotalTokens: 100,
-            providerReportedCostUsd: 0,
-            estimatedCostUsd: 0,
-            freeOnlyMode: true,
-            usdCeiling: 0,
-          },
-        },
-        onIterate: () => {},
-      })
-    );
-    assert.match(panelHtml, /Update Project/);
-    assert.match(panelHtml, /Live Preview/);
+    assert.match(appHtml, />New Challenge</);
+    assert.doesNotMatch(appHtml, />Projects</);
+    assert.doesNotMatch(appHtml, />Auto Task</);
+    assert.doesNotMatch(appHtml, />Diagnostics</);
+    assert.doesNotMatch(appHtml, />New Task</);
   });
 });

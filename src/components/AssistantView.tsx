@@ -33,11 +33,11 @@ import {
 } from '@/api/client';
 
 const SUGGESTED_QUESTIONS = [
-  'Which tool should I use to build a website?',
-  'Which model is currently handling my task?',
+  'How do I start analyzing a new CTF challenge?',
+  'Which model is currently handling my request?',
   'What is OpenCode responsible for?',
-  'How do I modify my existing project?',
-  'Why is my preview unavailable?',
+  'How do I organize artifacts and evidence?',
+  'How does flag verification work?',
   'Which model is suitable for conversational assistance?',
 ];
 
@@ -165,7 +165,6 @@ export function AssistantView({
   handedOffTask = null,
   onSelectConversationId,
   onOpenSettings,
-  onOpenBuilder,
   initialStatus = null,
   initialConversations,
   initialConversation = null,
@@ -550,7 +549,7 @@ export function AssistantView({
           </div>
         ) : conversations.length === 0 ? (
           <p className="px-3 py-6 text-center text-xs text-slate-500">
-            Your assistant chats will be saved here separately from project builds.
+            Your assistant chats will be saved here separately from CTF Agent sessions.
           </p>
         ) : (
           <ul className="space-y-1">
@@ -726,21 +725,9 @@ export function AssistantView({
                 How can I help you use B345T 44?
               </h2>
               <p className="mt-2 max-w-lg text-sm leading-relaxed text-slate-400">
-                Ask about building projects, checking previews, understanding errors, what
-                OpenCode handles, or which model is currently selected. To build or edit code,
-                use the{' '}
-                {onOpenBuilder ? (
-                  <button
-                    type="button"
-                    onClick={onOpenBuilder}
-                    className="font-medium text-cyan-300 underline-offset-2 hover:underline"
-                  >
-                    AI Builder on Home
-                  </button>
-                ) : (
-                  <span className="font-medium text-slate-200">AI Builder on Home</span>
-                )}
-                .
+                Ask about CTF methodologies, understanding tool output, what OpenCode handles,
+                or which model is currently selected. Assistant conversations stay separate from
+                CTF Agent execution.
               </p>
 
               <div className="mt-6 grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-2">
@@ -860,7 +847,7 @@ export function AssistantView({
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
               aria-label="Message B345T 44 Assistant"
-              placeholder="Ask about B345T 44 features, your projects, previews, errors, or active models..."
+              placeholder="Ask about B345T 44 features, CTF concepts, errors, or active models..."
               className="max-h-36 min-h-[48px] flex-1 resize-none rounded-xl border border-white/12 bg-slate-950/85 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/55 focus:outline-none"
             />
             {sending ? (

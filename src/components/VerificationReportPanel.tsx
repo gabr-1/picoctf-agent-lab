@@ -19,6 +19,7 @@ import {
   fetchVerificationAndReports,
   generateSolutionReport,
   runIndependentVerification,
+  verifyCandidateFlag,
 } from '@/api/client';
 
 interface VerificationReportPanelProps {
@@ -52,6 +53,8 @@ export function VerificationReportPanel({
   const [verifying, setVerifying] = useState<boolean>(false);
   const [generatingReport, setGeneratingReport] = useState<boolean>(false);
   const [copiedReportId, setCopiedReportId] = useState<string | null>(null);
+  const [candidateFlagInput, setCandidateFlagInput] = useState<string>('');
+  const [checkingFlag, setCheckingFlag] = useState<boolean>(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -139,8 +142,36 @@ export function VerificationReportPanel({
     }
   };
 
+  const handleVerifyFlag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const flag = candidateFlagInput.trim();
+    if (!flag || checkingFlag) return;
+    setCheckingFlag(true);
+    setError(null);
+    try {
+      const res = await verifyCandidateFlag(challenge.id, {
+        candidateFlag: flag,
+        candidateSource: 'manual_operator_input',
+      });
+      setCandidateFlagInput('');
+      setData((prev) => ({
+        assessments: prev?.assessments ?? [],
+        reports: prev?.reports ?? [],
+        flagVerifications: [res.verification, ...(prev?.flagVerifications ?? [])],
+        trustedVerifierConfigured: res.trustedVerifierConfigured,
+        aiAvailable: prev?.aiAvailable ?? false,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to verify candidate flag.');
+    } finally {
+      setCheckingFlag(false);
+    }
+  };
+
   const latestAssessment = data?.assessments[0] ?? null;
   const latestReport = data?.reports[0] ?? null;
+  const flagVerifications = data?.flagVerifications ?? [];
+  const trustedVerifierConfigured = Boolean(data?.trustedVerifierConfigured);
 
   return (
     <section className="space-y-6 rounded-2xl border border-white/10 bg-[#0b1120]/85 p-5 backdrop-blur-md sm:p-6">
@@ -203,6 +234,79 @@ export function VerificationReportPanel({
           </button>
         </div>
       ) : null}
+
+      {/* Trusted Candidate Flag Verification */}
+      <div className="space-y-3 rounded-xl border border-white/10 bg-slate-950/60 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-semibold text-white">
+              Candidate Flag Verification
+            </h3>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Checks against a server-side SHA-256 verifier only. Agent output and notes never auto-verify flags.
+            </p>
+          </div>
+          <span
+            className={`font-mono text-[11px] ${
+              trustedVerifierConfigured ? 'text-emerald-300' : 'text-amber-300'
+            }`}
+          >
+            {trustedVerifierConfigured
+              ? 'Trusted verifier: Configured'
+              : 'Trusted verifier: Unavailable'}
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleVerifyFlag(e)} className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={candidateFlagInput}
+            onChange={(e) => setCandidateFlagInput(e.target.value)}
+            placeholder={challenge.flagFormat || 'FLAG{...}'}
+            aria-label="Candidate flag"
+            className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-[#060911] px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={checkingFlag || !candidateFlagInput.trim()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            {checkingFlag ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+            {checkingFlag ? 'Checking...' : 'Check Flag'}
+          </button>
+        </form>
+
+        {flagVerifications.length > 0 ? (
+          <div className="divide-y divide-white/10 rounded-lg border border-white/10 bg-slate-900/50">
+            {flagVerifications.map((fv) => (
+              <div key={fv.id} className="flex flex-col gap-1 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-slate-100 break-all">{fv.candidateFlag}</span>
+                  <span
+                    className={`font-mono text-[11px] font-medium ${
+                      fv.status === 'verified'
+                        ? 'text-emerald-300'
+                        : fv.status === 'rejected'
+                          ? 'text-rose-300'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {fv.status === 'verified'
+                      ? 'verified'
+                      : fv.status === 'rejected'
+                        ? 'rejected'
+                        : 'verification_unavailable'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">{fv.explanation}</p>
+                <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                  Source: {fv.verifierSource} · {new Date(fv.checkedAt).toLocaleString()}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       {loading ? (
         <div className="space-y-3">

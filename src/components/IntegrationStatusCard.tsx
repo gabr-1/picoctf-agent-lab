@@ -2,10 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   KeyRound,
+  Play,
   RefreshCw,
   RotateCcw,
   Server,
   ShieldCheck,
+  Square,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -16,6 +18,8 @@ import {
   fetchIntegrationStatus,
   restartInternalOpenCode,
   rotateInternalOpenCodeCredentials,
+  startInternalOpenCode,
+  stopInternalOpenCode,
 } from '@/api/client';
 
 interface IntegrationStatusCardProps {
@@ -40,6 +44,8 @@ export function IntegrationStatusCard({ initialStatus = null }: IntegrationStatu
   const [status, setStatus] = useState<IntegrationStatusDashboard | null>(initialStatus);
   const [loading, setLoading] = useState(!initialStatus);
   const [refreshing, setRefreshing] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -86,6 +92,42 @@ export function IntegrationStatusCard({ initialStatus = null }: IntegrationStatu
       cancelled = true;
     };
   }, [initialStatus]);
+
+  const handleStart = async () => {
+    setStarting(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await startInternalOpenCode();
+      setMessage(
+        res.ok
+          ? `Internal OpenCode runtime started (${res.runtime.binaryVersion ?? res.runtime.state}).`
+          : res.runtime.reason
+      );
+      await load(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start OpenCode runtime.');
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setStopping(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await stopInternalOpenCode();
+      setMessage(
+        res.ok ? 'Internal OpenCode runtime stopped cleanly.' : res.runtime.reason
+      );
+      await load(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to stop OpenCode runtime.');
+    } finally {
+      setStopping(false);
+    }
+  };
 
   const handleRestart = async () => {
     setRestarting(true);
@@ -156,12 +198,30 @@ export function IntegrationStatusCard({ initialStatus = null }: IntegrationStatu
           </button>
           <button
             type="button"
-            disabled={restarting}
+            disabled={starting || stopping || restarting || Boolean(status?.openCode.running)}
+            onClick={() => void handleStart()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{starting ? 'Starting...' : 'Start'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={stopping || starting || restarting || !status?.openCode.running}
+            onClick={() => void handleStop()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+          >
+            <Square className="h-3.5 w-3.5" />
+            <span>{stopping ? 'Stopping...' : 'Stop'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={restarting || starting || stopping}
             onClick={() => void handleRestart()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.08] disabled:opacity-50"
           >
             <RotateCcw className={`h-3.5 w-3.5 ${restarting ? 'animate-spin' : ''}`} />
-            <span>{restarting ? 'Restarting...' : 'Restart OpenCode'}</span>
+            <span>{restarting ? 'Restarting...' : 'Restart'}</span>
           </button>
           <button
             type="button"
@@ -210,27 +270,56 @@ export function IntegrationStatusCard({ initialStatus = null }: IntegrationStatu
               <tbody className="divide-y divide-white/[0.05]">
                 <tr>
                   <td className="px-4 py-2.5 font-medium text-slate-100 whitespace-nowrap">
-                    OpenCode CLI &amp; Server
+                    CTF Agent (OpenCode CLI &amp; Server)
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
                     <StatusLabel state={status.openCode.badge} />
                   </td>
                   <td className="px-4 py-2.5 text-slate-300">
                     <div>{status.openCode.reason}</div>
-                    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
-                      <span>Version: {status.openCode.version ?? 'not detected'}</span>
-                      <span>Managed: {status.openCode.managedInternally ? 'Internal' : 'External'}</span>
-                      <span>Auth: {status.openCode.authMode}</span>
-                      <span>Restarts: {status.openCode.restartCount}</span>
+                    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-400 tabular-nums">
+                      <span>Process: {status.openCode.running ? 'Running' : status.openCode.state ?? 'Stopped'}</span>
+                      <span>API: {status.openCode.connected ? 'Available' : 'Unavailable'}</span>
+                      <span>Auth: {status.openCode.configured ? 'Configured' : 'Missing'}</span>
                       <span>
-                        OpenRouter linked: {status.openCode.openRouterProviderConnected ? 'Yes' : 'No'}
+                        Provider: {status.openCode.providerConfigured ? 'Connected' : 'Setup required'}
+                      </span>
+                      <span>
+                        Model: {status.openCode.modelAvailable ? 'Available' : 'Unavailable'}
+                        {status.openCode.configuredModel ? ` (${status.openCode.configuredModel})` : ''}
+                      </span>
+                      <span>In flight: {status.openCode.inFlightRequests ?? 0}</span>
+                      <span>
+                        Verified response:{' '}
+                        {status.openCode.lastSuccessfulModelResponseAt
+                          ? new Date(status.openCode.lastSuccessfulModelResponseAt).toLocaleString()
+                          : 'None yet'}
                       </span>
                     </div>
+                    <div className="mt-0.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                      <span>Version: {status.openCode.version ?? 'not detected'}</span>
+                      <span>Managed: {status.openCode.managedInternally ? 'Internal' : 'External'}</span>
+                      <span>Restarts: {status.openCode.restartCount}</span>
+                      {status.openCode.lastSessionActivityAt ? (
+                        <span>
+                          Last session activity:{' '}
+                          {new Date(status.openCode.lastSessionActivityAt).toLocaleString()}
+                        </span>
+                      ) : null}
+                      {status.openCode.nativeConfigPath ? (
+                        <span className="font-mono">Config: {status.openCode.nativeConfigPath}</span>
+                      ) : null}
+                    </div>
+                    {status.openCode.lastModelError ? (
+                      <p className="mt-1 font-mono text-[11px] text-amber-300">
+                        Last model error: {status.openCode.lastModelError}
+                      </p>
+                    ) : null}
                   </td>
                 </tr>
                 <tr>
                   <td className="px-4 py-2.5 font-medium text-slate-100 whitespace-nowrap">
-                    OpenRouter API
+                    B345T 44 Assistant (OpenRouter API)
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
                     <StatusLabel state={status.openRouter.badge} />
@@ -238,6 +327,7 @@ export function IntegrationStatusCard({ initialStatus = null }: IntegrationStatu
                   <td className="px-4 py-2.5 text-slate-300">
                     <div>{status.openRouter.reason}</div>
                     <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                      <span>Scope: Assistant only (separate from OpenCode)</span>
                       <span>Model: {status.openRouter.selectedModel}</span>
                       <span>Pricing: {status.openRouter.selectedModelPricingStatus}</span>
                       <span>

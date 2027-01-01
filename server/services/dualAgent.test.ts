@@ -5,11 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import express from 'express';
-import React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 import type { PublicDualTaskResult, PublicModelDescriptor } from '../../shared/types.js';
-import { HeroComposer } from '../../src/components/HeroComposer.js';
-import { TaskResultPanel } from '../../src/components/TaskResultPanel.js';
 import type { ModelProvider } from '../interfaces/models.js';
 import { ProviderRegistry } from '../providers/ProviderRegistry.js';
 import { createTasksRouter } from '../routes/tasksRouter.js';
@@ -617,27 +613,6 @@ describe('Dual-Mode Autonomous Agent Platform (BUILD + SOLVE + Analyst Team)', (
       const reloadedList = await reloaded.listTasksForOwner('local-dev', 20);
       assert.ok(reloadedList.some((t) => t.taskId === doneBuild.taskId && t.mode === 'BUILD'));
       assert.ok(reloadedList.some((t) => t.taskId === doneSolve.taskId && t.mode === 'SOLVE'));
-
-      // 5. SSR rendering sanity for HeroComposer + TaskResultPanel (no mode selector dropdown!)
-      const composerHtml = renderToStaticMarkup(
-        React.createElement(HeroComposer, {
-          submitting: false,
-          error: null,
-          onSubmit: async () => {},
-        })
-      );
-      assert.doesNotMatch(composerHtml, /<select/);
-      assert.match(composerHtml, /What do you want to build today\?/);
-
-      const panelHtml = renderToStaticMarkup(
-        React.createElement(TaskResultPanel, {
-          task: doneBuild,
-          defaultDetailsOpen: true,
-        })
-      );
-      assert.match(panelHtml, /New Project/);
-      assert.match(panelHtml, /Collaboration Exchange Log/);
-      assert.match(panelHtml, /calc\.mjs/);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       await new Promise<void>((resolve) => mockOC.server.close(() => resolve()));

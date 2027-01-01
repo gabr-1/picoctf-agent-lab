@@ -85,9 +85,11 @@ export class AssistantContextService {
       if (rt) {
         if (rt.state === 'running') {
           openCodeStatusLabel = `Running internally (${rt.binaryVersion ?? 'ready'})`;
-          openCodeDetail = rt.openRouterProviderConnected
-            ? 'Managed internally on localhost and linked to OpenRouter.'
-            : 'Managed internally on localhost; waiting for OpenRouter API key to link provider.';
+          const nativeProviders = rt.connectedProviders ?? [];
+          openCodeDetail =
+            nativeProviders.length > 0
+              ? `Managed internally on localhost with native provider(s): ${nativeProviders.join(', ')}.`
+              : "Managed internally on localhost; no native provider configured yet (separate from Assistant's OpenRouter key).";
         } else {
           openCodeStatusLabel = `${rt.state.replace(/_/g, ' ')}`;
           openCodeDetail = rt.reason;

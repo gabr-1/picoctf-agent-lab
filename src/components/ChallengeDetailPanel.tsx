@@ -21,6 +21,7 @@ import {
   type Challenge,
   type ChallengeStatus,
   type ChallengeUpdateInput,
+  type ExecutionMode,
   type ModelsCatalogueResponse,
   type PublicModelDescriptor,
   type TerminalHistoryEntry,
@@ -35,7 +36,6 @@ import { AdaptiveLearningPanel } from '@/components/AdaptiveLearningPanel';
 import { AgentActivityFeed } from '@/components/AgentActivityFeed';
 import { ChallengeIntelligencePanel } from '@/components/ChallengeIntelligencePanel';
 import { EvidenceWorkspacePanel } from '@/components/EvidenceWorkspacePanel';
-import type { ExecutionMode } from '@/components/HeroComposer';
 import { OpenCodePanel } from '@/components/OpenCodePanel';
 import { OrchestrationDashboard } from '@/components/OrchestrationDashboard';
 import { VerificationReportPanel } from '@/components/VerificationReportPanel';

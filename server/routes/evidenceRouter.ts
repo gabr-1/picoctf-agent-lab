@@ -16,6 +16,7 @@ import {
   getRequestTerminalAuth,
   type TerminalAccessController,
 } from '../security/terminalAccessControl.js';
+import type { OpenCodeWorkspaceStore } from '../storage/OpenCodeWorkspaceStore.js';
 import {
   EvidenceWorkspaceError,
   type EvidenceSearchFilter,
@@ -41,10 +42,21 @@ function queryStr(val: unknown): string | undefined {
 
 export function createEvidenceRouter(
   service: EvidenceWorkspaceService,
-  accessController: TerminalAccessController
+  accessController: TerminalAccessController,
+  options?: { openCodeStore?: OpenCodeWorkspaceStore }
 ): express.Router {
   const router = express.Router();
   router.use(accessController.requireHttpAuth);
+  router.use((req, res, next) => {
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+      const originCheck = accessController.validateHttpOrigin(req);
+      if (!originCheck.ok) {
+        res.status(403).json({ error: originCheck.reason || 'Untrusted request Origin.' });
+        return;
+      }
+    }
+    next();
+  });
 
   router.get('/:challengeId', async (req, res) => {
     const challengeId = paramStr(req.params.challengeId);
@@ -123,14 +135,20 @@ export function createEvidenceRouter(
     }
     try {
       const auth = getRequestTerminalAuth(req);
-      const result = await service.syncFromAgentRuns(challengeId, auth);
-      res.json(result);
+      const runSync = await service.syncFromAgentRuns(challengeId, auth);
+      const ocSync = options?.openCodeStore
+        ? await service.syncFromOpenCodeSessions(challengeId, auth, options.openCodeStore)
+        : { importedCount: 0, totalCount: runSync.totalCount };
+      res.json({
+        importedCount: runSync.importedCount + ocSync.importedCount,
+        totalCount: ocSync.totalCount,
+      });
     } catch (err) {
       if (err instanceof EvidenceWorkspaceError) {
         res.status(err.statusCode).json({ error: redactProviderSecrets(err.message) });
         return;
       }
-      res.status(500).json({ error: 'Failed to sync evidence from agent runs.' });
+      res.status(500).json({ error: 'Failed to sync evidence from agent runs and OpenCode sessions.' });
     }
   });
 

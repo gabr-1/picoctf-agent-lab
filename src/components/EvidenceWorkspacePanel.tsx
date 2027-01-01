@@ -229,6 +229,8 @@ export function EvidenceWorkspacePanel({
             <span className="font-mono tabular-nums">{hypotheses.length} hypotheses</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">{relationships.length} links</span>
+            <span aria-hidden="true">·</span>
+            <span>Agent findings remain unverified until checked</span>
           </div>
         </div>
 
@@ -239,7 +241,7 @@ export function EvidenceWorkspacePanel({
           className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 disabled:opacity-60 whitespace-nowrap shrink-0"
         >
           {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5 text-cyan-300" />}
-          Sync from Specialist Runs
+          Sync Runs &amp; OpenCode Sessions
         </button>
       </div>
 

@@ -691,11 +691,10 @@ describe('Automatic Workspace Opening & Task Handoff Acceptance Suite', () => {
 
       // Scenario 6: Refresh simulation (URL route parsing + persisted task/handoff restoration across restart)
       const parsedBuilder = parseAppRoute(buildBuilderRoute(prj1Id));
-      assert.equal(parsedBuilder.nav, 'builder');
-      assert.equal(parsedBuilder.projectId, prj1Id);
+      assert.equal(parsedBuilder.nav, 'cli');
 
       const parsedLab = parseAppRoute(buildChallengeLabRoute(chalId));
-      assert.equal(parsedLab.nav, 'lab');
+      assert.equal(parsedLab.nav, 'cli');
       assert.equal(parsedLab.challengeId, chalId);
 
       const parsedAssistant = parseAppRoute(buildAssistantRoute(convId));
@@ -741,8 +740,11 @@ describe('Automatic Workspace Opening & Task Handoff Acceptance Suite', () => {
 
       // App SSR check
       const appHtml = renderToStaticMarkup(React.createElement(App));
-      assert.match(appHtml, /CLI Workspace/);
-      assert.match(appHtml, /OpenRouter Chat/);
+      assert.match(appHtml, /CTF Agent/);
+      assert.match(appHtml, />Challenges</);
+      assert.match(appHtml, />Assistant</);
+      assert.doesNotMatch(appHtml, /OpenRouter Chat/);
+      assert.doesNotMatch(appHtml, />Projects</);
     } finally {
       await h.cleanup();
     }

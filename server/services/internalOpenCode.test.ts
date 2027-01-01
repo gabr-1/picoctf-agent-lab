@@ -143,11 +143,22 @@ describe('Internal OpenCode Runtime Manager — Real Native Binary Verification'
       const dashText = await dashRes.text();
       assert.equal(dashText.includes(oldPassword), false, 'Internal OpenCode password must NEVER leak in API JSON');
       const dash = JSON.parse(dashText) as IntegrationStatusDashboard;
-      assert.equal(dash.openCode.badge, 'tested_successfully');
       assert.equal(dash.openCode.installed, true);
       assert.equal(dash.openCode.running, true);
       assert.equal(dash.openCode.connected, true);
-      assert.equal(dash.openCode.testedSuccessfully, true);
+      // Never tested_successfully solely because HTTP server probes passed
+      assert.equal(dash.openCode.testedSuccessfully, false);
+      assert.ok(
+        ['running', 'configured', 'connected'].includes(dash.openCode.badge),
+        `Unexpected openCode badge: ${dash.openCode.badge}`
+      );
+      if (dash.openCode.providerConfigured) {
+        assert.equal(dash.openCode.badge, dash.openCode.modelAvailable ? 'connected' : 'configured');
+        assert.ok((dash.openCode.connectedProviders ?? []).length > 0);
+      } else {
+        assert.equal(dash.openCode.badge, 'running');
+        assert.equal(dash.openCode.setupRequired, true);
+      }
       assert.equal(dash.openRouter.badge, 'unavailable');
       assert.equal(dash.openRouter.connected, false);
       assert.equal(dash.workspaceStorage.writable, true);
@@ -157,7 +168,9 @@ describe('Internal OpenCode Runtime Manager — Real Native Binary Verification'
         React.createElement(IntegrationStatusCard, { initialStatus: dash })
       );
       assert.match(cardHtml, /Internal Runtime &amp; Integration Status/);
-      assert.match(cardHtml, /Tested successfully/);
+      assert.match(cardHtml, /CTF Agent \(OpenCode CLI &amp; Server\)/);
+      assert.match(cardHtml, /B345T 44 Assistant \(OpenRouter API\)/);
+      assert.match(cardHtml, /Verified response: None yet/);
       assert.match(cardHtml, /Rotate Credentials/);
       assert.equal(cardHtml.includes(oldPassword), false);
 

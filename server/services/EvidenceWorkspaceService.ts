@@ -26,6 +26,7 @@ import {
   tokenizeNormalized,
 } from '../storage/SharedEvidenceStore.js';
 import { Stage5WorkspaceStore } from '../storage/Stage5WorkspaceStore.js';
+import type { OpenCodeWorkspaceStore } from '../storage/OpenCodeWorkspaceStore.js';
 import type { AgentRunManager } from './AgentRunManager.js';
 
 export class EvidenceWorkspaceError extends Error {
@@ -73,15 +74,18 @@ export class EvidenceWorkspaceService {
   private readonly store: ChallengeStore;
   private readonly workspaceStore: Stage5WorkspaceStore;
   private readonly runManager?: AgentRunManager;
+  private readonly openCodeStore?: OpenCodeWorkspaceStore;
 
   constructor(params: {
     store: ChallengeStore;
     workspaceStore: Stage5WorkspaceStore;
     runManager?: AgentRunManager;
+    openCodeStore?: OpenCodeWorkspaceStore;
   }) {
     this.store = params.store;
     this.workspaceStore = params.workspaceStore;
     this.runManager = params.runManager;
+    this.openCodeStore = params.openCodeStore;
   }
 
   private async authorizeChallenge(
@@ -106,6 +110,9 @@ export class EvidenceWorkspaceService {
     const challenge = await this.authorizeChallenge(challengeId, auth);
     if (this.runManager) {
       await this.syncFromAgentRuns(challenge.id, auth);
+    }
+    if (this.openCodeStore) {
+      await this.syncFromOpenCodeSessions(challenge.id, auth, this.openCodeStore);
     }
     const record = await this.workspaceStore.getRecord(auth.ownerId, challenge.id);
     const filtered = this.filterItems(record.evidenceItems, filter);
@@ -213,6 +220,190 @@ export class EvidenceWorkspaceService {
           eventType: 'evidence_synced',
           title: `Synced ${importedCount} specialist evidence item(s)`,
           detail: 'Imported persisted specialist findings into the interactive Evidence Notebook.',
+          actor: auth.ownerId,
+        });
+      }
+      totalCount = rec.evidenceItems.length;
+    });
+
+    return { importedCount, totalCount };
+  }
+
+  /**
+   * Extracts real findings, tool execution summaries, and candidate flags from persisted
+   * OpenCode sessions for this exact (ownerId, challengeId). Every imported item is
+   * classified as `unverified_hypothesis` — agent output is NEVER auto-verified.
+   */
+  public async syncFromOpenCodeSessions(
+    challengeId: string,
+    auth: TerminalAuthContext,
+    storeOverride?: OpenCodeWorkspaceStore
+  ): Promise<{ importedCount: number; totalCount: number }> {
+    const challenge = await this.authorizeChallenge(challengeId, auth);
+    const ocStore = storeOverride ?? this.openCodeStore;
+    if (!ocStore) {
+      const rec = await this.workspaceStore.getRecord(auth.ownerId, challenge.id);
+      return { importedCount: 0, totalCount: rec.evidenceItems.length };
+    }
+
+    const ocRecord = await ocStore.getRecord(auth.ownerId, challenge.id);
+    if (ocRecord.sessions.length === 0) {
+      const rec = await this.workspaceStore.getRecord(auth.ownerId, challenge.id);
+      return { importedCount: 0, totalCount: rec.evidenceItems.length };
+    }
+
+    // Build candidate flag matcher from challenge.flagFormat prefix (when provided) + common CTF wrappers
+    const flagPatterns: RegExp[] = [
+      /\b(?:FLAG|CTF|B345T|PICOCTF|HTB|THM)\{[^}\r\n]{3,160}\}/gi,
+    ];
+    const fmt = (challenge.flagFormat ?? '').trim();
+    if (fmt) {
+      const prefixMatch = fmt.match(/^([A-Za-z0-9_-]{2,24})\{/);
+      if (prefixMatch?.[1]) {
+        const escaped = prefixMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        flagPatterns.unshift(new RegExp(`\\b${escaped}\\{[^}\\r\\n]{3,160}\\}`, 'gi'));
+      }
+    }
+
+    const extractFlags = (text: string): string[] => {
+      const found = new Set<string>();
+      for (const re of flagPatterns) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(text)) !== null) {
+          if (m[0]) found.add(m[0].trim());
+          if (found.size >= 10) break;
+        }
+      }
+      return [...found];
+    };
+
+    let importedCount = 0;
+    let totalCount = 0;
+    const now = new Date().toISOString();
+
+    await this.workspaceStore.mutateRecord(auth.ownerId, challenge.id, (rec) => {
+      const existingKeys = new Set<string>();
+      for (const item of rec.evidenceItems) {
+        existingKeys.add(item.id);
+        existingKeys.add(`claim:${item.claim.trim().toLowerCase()}`);
+      }
+
+      for (const session of ocRecord.sessions) {
+        for (const msg of session.messages) {
+          if (msg.role !== 'assistant') continue;
+          const content = (msg.content ?? '').trim();
+          const toolText = (msg.toolCalls ?? [])
+            .map((t) => `${t.tool}: ${t.title ?? ''} ${t.outputSummary ?? ''}`)
+            .join('\n');
+          const combinedText = `${content}\n${toolText}`;
+
+          // 1. Candidate flags (ALWAYS unverified until checked by a trusted server verifier)
+          for (const candidate of extractFlags(combinedText)) {
+            const stableId = `ocflag_${crypto
+              .createHash('sha256')
+              .update(`${challenge.id}:${candidate}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+            const claim = `Candidate flag detected in OpenCode session: ${candidate}`;
+            const normKey = `claim:${claim.toLowerCase()}`;
+            if (existingKeys.has(stableId) || existingKeys.has(normKey)) {
+              continue;
+            }
+            const entry: EvidenceNotebookEntry = {
+              id: stableId,
+              challengeId: challenge.id,
+              sourceRunId: session.sessionId,
+              sourceTaskId: msg.id,
+              origin: 'specialist_agent',
+              classification: 'unverified_hypothesis',
+              claim,
+              notes:
+                'Automatically extracted from OpenCode output as an unverified candidate. Submit in Verification -> Candidate Flag Verification to check against a trusted verifier.',
+              confidence: 'low',
+              confidenceBasis: `Extracted from OpenCode session "${session.title}" (${session.sessionId}); not independently verified.`,
+              sources: [
+                {
+                  sourceType: 'specialist_finding',
+                  refId: session.sessionId,
+                  label: `OpenCode session ${session.sessionId} (${msg.createdAt})`,
+                  excerpt: candidate.slice(0, 180),
+                },
+              ],
+              linkedStepIds: [],
+              linkedHypothesisIds: [],
+              verifiedByTaskIds: [],
+              contradictsIds: [],
+              createdAt: msg.createdAt || now,
+              updatedAt: now,
+            };
+            rec.evidenceItems.push(entry);
+            existingKeys.add(stableId);
+            existingKeys.add(normKey);
+            importedCount += 1;
+          }
+
+          // 2. Real tool execution provenance observations (skip fallback/error boilerplate)
+          const isRealOutput =
+            Boolean(content) &&
+            !/^OpenCode (?:internal workspace runtime is currently|runtime.*no native provider is configured)/i.test(
+              content
+            );
+          if (msg.toolCalls && msg.toolCalls.length > 0 && isRealOutput) {
+            const toolNames = [...new Set(msg.toolCalls.map((t) => t.tool))].slice(0, 6).join(', ');
+            const claim = `OpenCode session "${session.title}" executed native tool(s): ${toolNames}`;
+            const stableId = `octool_${crypto
+              .createHash('sha256')
+              .update(`${challenge.id}:${session.sessionId}:${msg.id}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+            const normKey = `claim:${claim.toLowerCase()}`;
+            if (!existingKeys.has(stableId) && !existingKeys.has(normKey)) {
+              const entry: EvidenceNotebookEntry = {
+                id: stableId,
+                challengeId: challenge.id,
+                sourceRunId: session.sessionId,
+                sourceTaskId: msg.id,
+                origin: 'specialist_agent',
+                classification: 'unverified_hypothesis',
+                claim,
+                notes: content.slice(0, 500),
+                confidence: 'medium',
+                confidenceBasis: `Recorded from OpenCode native tool execution in session ${session.sessionId}; requires operator review before marking verified.`,
+                sources: [
+                  {
+                    sourceType: 'specialist_finding',
+                    refId: session.sessionId,
+                    label: `OpenCode session ${session.sessionId} (${msg.createdAt})`,
+                    excerpt: toolNames,
+                  },
+                ],
+                linkedStepIds: [],
+                linkedHypothesisIds: [],
+                verifiedByTaskIds: [],
+                contradictsIds: [],
+                createdAt: msg.createdAt || now,
+                updatedAt: now,
+              };
+              rec.evidenceItems.push(entry);
+              existingKeys.add(stableId);
+              existingKeys.add(normKey);
+              importedCount += 1;
+            }
+          }
+        }
+      }
+
+      if (importedCount > 0) {
+        rec.timelineEvents.push({
+          id: `tl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          challengeId: challenge.id,
+          timestamp: now,
+          source: 'evidence_notebook',
+          eventType: 'evidence_synced',
+          title: `Synced ${importedCount} unverified OpenCode evidence item(s)`,
+          detail:
+            'Imported real findings and candidate flags from OpenCode sessions with source provenance. Items remain unverified until checked.',
           actor: auth.ownerId,
         });
       }

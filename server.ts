@@ -160,49 +160,9 @@ async function startServer(): Promise<void> {
     openCodeService,
   });
 
-  const syncOpenCodeModelFromCatalogue = () => {
-    const nativeFreeModel = openCodeRuntimeManager.selectVerifiedFreeOpenRouterModel();
-    if (nativeFreeModel) {
-      void openCodeRuntimeManager
-        .configureOpenRouterModel(nativeFreeModel, { restartIfRunning: false })
-        .catch(() => {});
-      return;
-    }
-    if (!planningService.hasExecutableProvider()) return;
-    const selectedModel = planningService.selectEligibleModelId({
-      workspace: {
-        id: 'runtime-sync',
-        title: 'Runtime Coding Model Sync',
-        category: 'General Skills',
-        difficulty: 'easy',
-        points: 0,
-        status: 'in_progress',
-        source: 'B345T 44',
-        description: 'Select verified free OpenRouter coding model for internal OpenCode runtime.',
-        notes: '',
-        flagFormat: '',
-        submittedFlag: '',
-        files: [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      prompt: 'Autonomous software engineering, file editing, debugging, and unit testing.',
-      preferredModel: process.env.OPENROUTER_DEFAULT_MODEL?.trim() || 'auto',
-    });
-    if (selectedModel) {
-      void openCodeRuntimeManager
-        .configureOpenRouterModel(selectedModel, { restartIfRunning: false })
-        .catch(() => {});
-    }
-  };
-
   if (process.env.NODE_ENV !== 'test') {
-    void providerRegistry
-      .refreshAllProviders(false)
-      .then(() => {
-        syncOpenCodeModelFromCatalogue();
-      })
-      .catch(() => {});
+    // Refresh B345T 44 Assistant's OpenRouter catalogue independently of OpenCode
+    void providerRegistry.refreshAllProviders(false).catch(() => {});
   }
 
   const startOpenCodeInBackground = () => {
@@ -210,13 +170,11 @@ async function startServer(): Promise<void> {
       void openCodeService.getHealthStatus(true).catch(() => {});
       return;
     }
-    syncOpenCodeModelFromCatalogue();
     void openCodeRuntimeManager
       .start()
       .then((rt) => {
-        syncOpenCodeModelFromCatalogue();
         console.log(
-          `[OpenCodeRuntime] state=${rt.state} installed=${rt.installed} version=${rt.binaryVersion ?? 'none'} url=${rt.serverUrl ?? 'none'} model=${openCodeRuntimeManager.getConfiguredOpenRouterModel() ?? rt.openRouterModel ?? 'unset'} nativeFreeModels=${rt.nativeCatalogToolcallFreeCount ?? 0}`
+          `[OpenCodeRuntime] state=${rt.state} installed=${rt.installed} version=${rt.binaryVersion ?? 'none'} url=${rt.serverUrl ?? 'none'} connectedProviders=${(rt.connectedProviders ?? []).join(',') || 'none'} model=${rt.configuredModel ?? 'unset'} setupRequired=${Boolean(rt.setupRequired)}`
         );
         openCodeService.resetCache();
         return openCodeService.getHealthStatus(true);
@@ -242,6 +200,7 @@ async function startServer(): Promise<void> {
     store,
     workspaceStore: stage5Store,
     runManager,
+    openCodeStore,
   });
 
   const learningService = new AdaptiveLearningService({
@@ -402,7 +361,10 @@ async function startServer(): Promise<void> {
     createAgentsRouter(analysisService, accessController, { orchestratorService })
   );
   app.use('/api/intelligence', createIntelligenceRouter(intelligenceService, accessController));
-  app.use('/api/evidence', createEvidenceRouter(evidenceWorkspaceService, accessController));
+  app.use(
+    '/api/evidence',
+    createEvidenceRouter(evidenceWorkspaceService, accessController, { openCodeStore })
+  );
   app.use('/api/learning', createLearningRouter(learningService, accessController));
   app.use('/api/verification', createVerificationRouter(verificationService, accessController));
   app.use('/api/opencode', createOpenCodeRouter(openCodeService, accessController));
